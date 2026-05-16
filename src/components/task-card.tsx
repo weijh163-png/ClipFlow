@@ -113,38 +113,35 @@ function getTimeRemaining(deadline: Date): {
   nextSunday.setDate(thisSunday.getDate() + 7)
 
   if (diff < 0) {
-    const overdueMinutes = Math.floor(-diff / (1000 * 60))
-    const overdueH = Math.floor(overdueMinutes / 60)
-    const overdueM = overdueMinutes % 60
-    const overdueText = overdueH > 0 ? `${overdueH}小时${overdueM > 0 ? overdueM + "分" : ""}` : `${overdueM}分钟`
-    const disp = isToday ? `${timeStr} (已逾期${overdueText})` : `${dateStr} ${dayName} ${timeStr} (已逾期)`
-    return { hours: 0, minutes: 0, text: `已逾期 ${overdueText}`, preciseText: `${dateStr} ${dayName} ${timeStr}`, displayText: disp, status: "overdue", progress: 1 }
+    const overdueMins = Math.floor(-diff / 60000)
+    const oh = Math.floor(overdueMins / 60)
+    const om = overdueMins % 60
+    const overdueText = oh > 0 ? `逾期${oh}h${om > 0 ? om + "m" : ""}` : `逾期${om}m`
+    const disp = isToday ? `${timeStr} (${overdueText})` : `${dateStr} ${dayName} (逾期)`
+    return { hours: 0, minutes: 0, text: `已逾期`, preciseText: `${dateStr} ${dayName} ${timeStr}`, displayText: disp, status: "overdue", progress: 1 }
   }
   if (hours < 1) {
-    const remainMins = Math.ceil(totalMinutes)
-    return { hours: 0, minutes: remainMins, text: `${remainMins}分钟`, preciseText: `今天 ${timeStr}`, displayText: `${timeStr} (${remainMins}分钟)`, status: "urgent", progress: 1 - (totalMinutes / 60) }
+    const rm = Math.ceil(totalMinutes)
+    return { hours: 0, minutes: rm, text: `${rm}分钟`, preciseText: `今天 ${timeStr}`, displayText: `${timeStr} (${rm}m)`, status: "urgent", progress: 1 - (totalMinutes / 60) }
   }
   if (hours < 24 && isToday) {
-    const remainH = Math.floor(hours)
-    const remainM = minutes
-    const remain = remainM > 0 ? `${remainH}小时${remainM}分` : `${remainH}小时`
+    const rh = Math.floor(hours), rm = minutes
+    const remain = rm > 0 ? `${rh}h${rm}m` : `${rh}h`
     return { hours, minutes, text: `${hours}小时`, preciseText: `今天 ${timeStr}`, displayText: `${timeStr} (${remain})`, status: hours < 2 ? "temporary" : "normal", progress: 0 }
   }
   if (isTomorrow) {
-    const remainH = Math.floor(hours)
-    return { hours, minutes, text: `${remainH}小时`, preciseText: `明天 ${timeStr}`, displayText: `明天 ${timeStr} (${remainH}小时)`, status: "normal", progress: 0 }
+    return { hours, minutes, text: `${Math.floor(hours)}小时`, preciseText: `明天 ${timeStr}`, displayText: `明天 ${timeStr}`, status: "normal", progress: 0 }
   }
   if (isDayAfter) {
-    const remainH = Math.floor(hours)
-    return { hours, minutes, text: `${remainH}小时`, preciseText: `后天 ${timeStr}`, displayText: `后天 ${timeStr} (${remainH}小时)`, status: "normal", progress: 0 }
+    return { hours, minutes, text: `${Math.floor(hours)}小时`, preciseText: `后天 ${timeStr}`, displayText: `后天 ${timeStr}`, status: "normal", progress: 0 }
   }
   if (deadline <= thisSunday) {
-    return { hours, minutes, text: `${Math.floor(hours / 24)}天`, preciseText: `${dateStr} ${dayName} ${timeStr}`, displayText: `${dateStr} ${dayName} ${timeStr}`, status: "normal", progress: 0 }
+    return { hours, minutes, text: `${Math.floor(hours/24)}天`, preciseText: `${dateStr} ${dayName} ${timeStr}`, displayText: `${dateStr} ${dayName}`, status: "normal", progress: 0 }
   }
   if (deadline <= nextSunday) {
-    return { hours, minutes, text: `${Math.floor(hours / 24)}天`, preciseText: `${dateStr} 下${dayName} ${timeStr}`, displayText: `${dateStr} 下${dayName}`, status: "normal", progress: 0 }
+    return { hours, minutes, text: `${Math.floor(hours/24)}天`, preciseText: `${dateStr} 下${dayName} ${timeStr}`, displayText: `${dateStr} 下${dayName}`, status: "normal", progress: 0 }
   }
-  return { hours, minutes, text: `${Math.floor(hours / 24)}天`, preciseText: `${dateStr} ${timeStr}`, displayText: `${dateStr} ${dayName}`, status: "normal", progress: 0 }
+  return { hours, minutes, text: `${Math.floor(hours/24)}天`, preciseText: `${dateStr} ${timeStr}`, displayText: `${dateStr} ${dayName}`, status: "normal", progress: 0 }
 }
 
 export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDragging, isOver, isHighlighted, isSelected }: TaskCardProps) {
@@ -335,54 +332,52 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
 
             {/* 主体内容 */}
             <div className="min-w-0 flex-1">
-              {/* 标题行 */}
-              <div className="min-w-0">
-                {isEditingTitle ? (
-                  <input
-                    ref={titleInputRef} type="text" value={editTitle}
-                    onChange={(e) => setEditTitle(e.target.value)}
-                    onBlur={() => {
-                      if (editTitle.trim() && editTitle !== task.title) onUpdate(task.id, { title: editTitle.trim() })
-                      else setEditTitle(task.title)
-                      setIsEditingTitle(false)
-                    }}
-                    onKeyDown={(e) => { e.stopPropagation()
-                      if (e.key === "Enter") { if (editTitle.trim()) onUpdate(task.id, { title: editTitle.trim() }); setIsEditingTitle(false) }
-                      else if (e.key === "Escape") { setEditTitle(task.title); setIsEditingTitle(false) }
-                    }}
-                    onClick={(e) => e.stopPropagation()}
-                    className="h-5 w-full bg-background px-1 text-sm font-medium text-foreground border border-primary rounded focus:outline-none focus:ring-1 focus:ring-primary/50"
-                  />
-                ) : (
-                  <h3 className={cn(
-                    "text-sm font-medium text-foreground truncate select-none",
-                    task.completed && "text-muted-foreground line-through"
-                  )}>{task.title}</h3>
-                )}
-              </div>
+              {/* 第一行：标题 */}
+              {isEditingTitle ? (
+                <input
+                  ref={titleInputRef} type="text" value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  onBlur={() => {
+                    if (editTitle.trim() && editTitle !== task.title) onUpdate(task.id, { title: editTitle.trim() })
+                    else setEditTitle(task.title)
+                    setIsEditingTitle(false)
+                  }}
+                  onKeyDown={(e) => { e.stopPropagation()
+                    if (e.key === "Enter") { if (editTitle.trim()) onUpdate(task.id, { title: editTitle.trim() }); setIsEditingTitle(false) }
+                    else if (e.key === "Escape") { setEditTitle(task.title); setIsEditingTitle(false) }
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="h-5 w-full bg-background px-1 text-sm font-medium text-foreground border border-primary rounded focus:outline-none focus:ring-1 focus:ring-primary/50"
+                />
+              ) : (
+                <h3 className={cn(
+                  "text-sm font-medium text-foreground truncate select-none",
+                  task.completed && "text-muted-foreground line-through"
+                )}>{task.title}</h3>
+              )}
 
-              {/* 第二行：描述（左） + 截止时间&链接（右） */}
+              {/* 第二行：描述（左）+ 链接&时间（右） */}
               {!isEditingTitle && (
-                <div className="flex items-center justify-between gap-2 mt-0.5 text-[10px] text-muted-foreground/70">
-                  {/* 左侧：描述（截断） */}
-                  <span className="truncate max-w-[160px]">{task.description || ""}</span>
-
-                  {/* 右侧：链接 + 截止时间 */}
-                  <div className="flex items-center gap-1 shrink-0">
-                    {/* 链接 */}
+                <div className="flex items-center justify-between gap-2 mt-0.5">
+                  {task.description ? (
+                    <p className="text-[11px] text-muted-foreground/60 truncate flex-1">{task.description}</p>
+                  ) : (
+                    <div className="flex-1" />
+                  )}
+                  <div className="shrink-0 flex items-center gap-1">
                     {task.links && task.links.length > 0 && (
                       task.links.length === 1 ? (
                         <Button variant="ghost" size="sm"
                           onClick={(e) => { e.stopPropagation(); open(task.links![0].url) }}
-                          className="h-4 w-4 p-0 text-muted-foreground/70 hover:text-primary shrink-0"
-                        ><ExternalLink className="h-2.5 w-2.5" /></Button>
+                          className="h-4 w-4 p-0 text-muted-foreground/50 hover:text-primary shrink-0"
+                        ><ExternalLink className="h-1.5 w-1.5" /></Button>
                       ) : (
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
                             <Button variant="ghost" size="sm"
                               onClick={(e) => e.stopPropagation()}
-                              className="h-4 gap-0.5 px-0.5 text-[10px] text-muted-foreground/70 hover:text-primary shrink-0"
-                            ><LinkIcon className="h-2.5 w-2.5" /><span>{task.links.length}</span></Button>
+                              className="h-4 gap-0.5 px-0.5 text-[10px] text-muted-foreground/50 hover:text-primary shrink-0"
+                            ><LinkIcon className="h-1.5 w-1.5" /><span>{task.links.length}</span></Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end" className="bg-popover/95 backdrop-blur-xl">
                             {task.links.map((link, index) => (
@@ -395,22 +390,21 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                       )
                     )}
 
-                    {/* 截止时间 */}
                     <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
                       <PopoverTrigger asChild>
                         <button
                           onClick={(e) => e.stopPropagation()}
                           className={cn(
-                            "flex items-center gap-0.5 transition-colors shrink-0",
+                            "flex items-center gap-0.5 text-[10px] transition-colors shrink-0",
                             task.completed ? "text-muted-foreground/50" :
                             timeInfo.status === "overdue" ? "text-destructive font-medium" :
                             timeInfo.status === "urgent" ? "text-destructive font-medium" :
                             timeInfo.status === "temporary" ? "text-orange-500" :
-                            "text-muted-foreground/70 hover:text-foreground"
+                            "text-muted-foreground/60 hover:text-foreground"
                           )}
                         >
                           <AlarmClock className="h-2.5 w-2.5" />
-                          <span className="truncate max-w-[140px]">{timeInfo.displayText}</span>
+                          <span className="truncate max-w-[120px]">{timeInfo.displayText}</span>
                         </button>
                       </PopoverTrigger>
                       <PopoverContent className="w-72 p-4 bg-popover/95 backdrop-blur-xl" align="end" onClick={(e) => e.stopPropagation()}>
