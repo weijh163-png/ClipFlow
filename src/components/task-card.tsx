@@ -74,9 +74,17 @@ interface TaskCardProps {
   isSelected?: boolean
 }
 
+const categoryColors: Record<string, string> = {
+  work: "bg-blue-500",
+  life: "bg-emerald-500",
+  study: "bg-purple-500",
+  general: "bg-muted-foreground/40",
+}
+
 function getTimeRemaining(deadline: Date): {
   text: string
   preciseText: string
+  displayText: string
   status: "overdue" | "urgent" | "temporary" | "normal"
   progress: number
 } {
@@ -85,67 +93,58 @@ function getTimeRemaining(deadline: Date): {
   const hours = Math.floor(diff / (1000 * 60 * 60))
   const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60))
   const totalMinutes = diff / (1000 * 60)
+  const weekNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 
-  const formatPreciseTime = (date: Date): string => {
-    const today = new Date()
-    const tomorrow = new Date(today)
-    tomorrow.setDate(tomorrow.getDate() + 1)
-    const dayAfter = new Date(today)
-    dayAfter.setDate(dayAfter.getDate() + 2)
+  const timeStr = deadline.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
+  const dateStr = deadline.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })
+  const dayName = weekNames[deadline.getDay()]
 
-    const isToday = date.toDateString() === today.toDateString()
-    const isTomorrow = date.toDateString() === tomorrow.toDateString()
-    const isDayAfter = date.toDateString() === dayAfter.toDateString()
+  const today = new Date()
+  const tomorrow = new Date(today); tomorrow.setDate(tomorrow.getDate() + 1)
+  const dayAfter = new Date(today); dayAfter.setDate(dayAfter.getDate() + 2)
+  const isToday = deadline.toDateString() === today.toDateString()
+  const isTomorrow = deadline.toDateString() === tomorrow.toDateString()
+  const isDayAfter = deadline.toDateString() === dayAfter.toDateString()
 
-    const timeStr = date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
-    const weekNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-
-    if (isToday) return `今天 ${timeStr}`
-    if (isTomorrow) return `明天 ${timeStr}`
-    if (isDayAfter) return `后天 ${timeStr}`
-
-    // 计算本周日和下周日的日期
-    const thisSunday = new Date(today)
-    thisSunday.setDate(today.getDate() + (7 - today.getDay()))
-    thisSunday.setHours(23, 59, 59, 999)
-
-    const nextSunday = new Date(thisSunday)
-    nextSunday.setDate(thisSunday.getDate() + 7)
-
-    const dateStr = date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })
-    const dayName = weekNames[date.getDay()]
-
-    // 本周内（后天之后到本周日）
-    if (date <= thisSunday) {
-      return `${dateStr} ${dayName} ${timeStr}`
-    }
-    // 下周内（下周一到下周日）
-    if (date <= nextSunday) {
-      return `${dateStr} 下${dayName} ${timeStr}`
-    }
-    // 超过下周
-    return `${dateStr} ${timeStr}`
-  }
-
-  const preciseText = formatPreciseTime(deadline)
+  const thisSunday = new Date(today)
+  thisSunday.setDate(today.getDate() + (7 - today.getDay()))
+  thisSunday.setHours(23, 59, 59, 999)
+  const nextSunday = new Date(thisSunday)
+  nextSunday.setDate(thisSunday.getDate() + 7)
 
   if (diff < 0) {
-    const overdueDays = Math.floor(-diff / (1000 * 60 * 60 * 24))
-    const overdueHours = Math.floor((-diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60))
-    const overdueText = overdueDays > 0 ? `${overdueDays}天${overdueHours}小时` : `${overdueHours}小时`
-    return { hours: 0, minutes: 0, text: `已逾期 ${overdueText}`, preciseText, status: "overdue", progress: 1 }
+    const overdueMinutes = Math.floor(-diff / (1000 * 60))
+    const overdueH = Math.floor(overdueMinutes / 60)
+    const overdueM = overdueMinutes % 60
+    const overdueText = overdueH > 0 ? `${overdueH}小时${overdueM > 0 ? overdueM + "分" : ""}` : `${overdueM}分钟`
+    const disp = isToday ? `${timeStr} (已逾期${overdueText})` : `${dateStr} ${dayName} ${timeStr} (已逾期)`
+    return { hours: 0, minutes: 0, text: `已逾期 ${overdueText}`, preciseText: `${dateStr} ${dayName} ${timeStr}`, displayText: disp, status: "overdue", progress: 1 }
   }
   if (hours < 1) {
-    return { hours: 0, minutes: Math.ceil(totalMinutes), text: `${Math.ceil(totalMinutes)}分钟`, preciseText, status: "urgent", progress: 1 - (totalMinutes / 60) }
+    const remainMins = Math.ceil(totalMinutes)
+    return { hours: 0, minutes: remainMins, text: `${remainMins}分钟`, preciseText: `今天 ${timeStr}`, displayText: `${timeStr} (${remainMins}分钟)`, status: "urgent", progress: 1 - (totalMinutes / 60) }
   }
-  if (hours < 2) {
-    return { hours, minutes, text: `${hours}小时${minutes}分钟`, preciseText, status: "temporary", progress: 0 }
+  if (hours < 24 && isToday) {
+    const remainH = Math.floor(hours)
+    const remainM = minutes
+    const remain = remainM > 0 ? `${remainH}小时${remainM}分` : `${remainH}小时`
+    return { hours, minutes, text: `${hours}小时`, preciseText: `今天 ${timeStr}`, displayText: `${timeStr} (${remain})`, status: hours < 2 ? "temporary" : "normal", progress: 0 }
   }
-  if (hours < 24) {
-    return { hours, minutes, text: `${hours}小时`, preciseText, status: "normal", progress: 0 }
+  if (isTomorrow) {
+    const remainH = Math.floor(hours)
+    return { hours, minutes, text: `${remainH}小时`, preciseText: `明天 ${timeStr}`, displayText: `明天 ${timeStr} (${remainH}小时)`, status: "normal", progress: 0 }
   }
-  const days = Math.floor(hours / 24)
-  return { hours, minutes, text: `${days}天`, preciseText, status: "normal", progress: 0 }
+  if (isDayAfter) {
+    const remainH = Math.floor(hours)
+    return { hours, minutes, text: `${remainH}小时`, preciseText: `后天 ${timeStr}`, displayText: `后天 ${timeStr} (${remainH}小时)`, status: "normal", progress: 0 }
+  }
+  if (deadline <= thisSunday) {
+    return { hours, minutes, text: `${Math.floor(hours / 24)}天`, preciseText: `${dateStr} ${dayName} ${timeStr}`, displayText: `${dateStr} ${dayName} ${timeStr}`, status: "normal", progress: 0 }
+  }
+  if (deadline <= nextSunday) {
+    return { hours, minutes, text: `${Math.floor(hours / 24)}天`, preciseText: `${dateStr} 下${dayName} ${timeStr}`, displayText: `${dateStr} 下${dayName}`, status: "normal", progress: 0 }
+  }
+  return { hours, minutes, text: `${Math.floor(hours / 24)}天`, preciseText: `${dateStr} ${timeStr}`, displayText: `${dateStr} ${dayName}`, status: "normal", progress: 0 }
 }
 
 export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDragging, isOver, isHighlighted, isSelected }: TaskCardProps) {
@@ -170,7 +169,6 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
     }
   }, [isEditingTitle])
 
-  // Delete 键删除任务（悬停时生效）
   useEffect(() => {
     if (!onDelete) return
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -234,9 +232,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             })
           }
           reader.readAsDataURL(blob)
-        } catch {
-          // 不是图片
-        }
+        } catch { /* not an image */ }
       }
     })
   }, [task.id, task.images, onUpdate])
@@ -276,22 +272,18 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
           }}
           exit={{ opacity: 0, scale: 0.9 }}
           transition={{
-            opacity: { duration: 0.2 },
+            opacity: { duration: 0.3 },
             layout: {
               type: "spring",
-              stiffness: 500,
-              damping: 30,
+              stiffness: 300,
+              damping: 25,
             },
           }}
           id={`task-${task.id}`}
           onClick={() => {
             if (contextMenuOpen) return
             if (task.completed) return
-
-            if (clickTimerRef.current) {
-              clearTimeout(clickTimerRef.current)
-            }
-
+            if (clickTimerRef.current) clearTimeout(clickTimerRef.current)
             clickTimerRef.current = setTimeout(() => {
               setIsEditingTitle(true)
               setEditTitle(task.title)
@@ -300,18 +292,13 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
           onDoubleClick={(e) => {
             e.stopPropagation()
             if (task.completed) return
-
-            if (clickTimerRef.current) {
-              clearTimeout(clickTimerRef.current)
-              clickTimerRef.current = null
-            }
-
+            if (clickTimerRef.current) { clearTimeout(clickTimerRef.current); clickTimerRef.current = null }
             setShowDetail(true)
           }}
           onMouseEnter={() => setIsHovered(true)}
           onMouseLeave={() => setIsHovered(false)}
           className={cn(
-            "group relative overflow-hidden rounded-xl border border-transparent bg-card p-3 shadow-sm backdrop-blur-sm transition-all duration-300 hover:shadow-lg hover:border-muted-foreground/10",
+            "group relative overflow-hidden rounded-xl border border-transparent bg-card px-3 py-2.5 shadow-sm backdrop-blur-sm transition-all duration-300 hover:shadow-md hover:border-border/50",
             !task.completed && "cursor-pointer",
             task.completed && "opacity-50 cursor-default",
             isHighlighted && "bg-primary/10 border-primary/30",
@@ -320,25 +307,17 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             isOver && !isDragging && "border-primary/50 bg-primary/5"
           )}
         >
-          {/* 渐变警告背景 */}
-          <div
-            className="absolute inset-0 rounded-xl transition-colors duration-1000"
-            style={getWarningStyle()}
-          />
-
-          {/* 优先级指示条 */}
+          <div className="absolute inset-0 rounded-xl transition-colors duration-1000" style={getWarningStyle()} />
           {task.priority === "high" && !task.completed && (
             <div className="absolute left-0 top-0 h-full w-1 bg-destructive" />
           )}
 
-          <div className="relative flex items-start gap-2">
+          <div className="relative flex items-center gap-2">
             {/* 拖拽手柄 */}
-            <div
-              {...attributes}
-              {...listeners}
+            <div {...attributes} {...listeners}
               className={cn(
-                "mt-0.5 cursor-grab touch-none shrink-0 transition-all duration-200",
-                isHovered ? "opacity-100 text-muted-foreground/30" : "opacity-0",
+                "cursor-grab touch-none shrink-0 transition-all duration-200",
+                isHovered ? "opacity-100 text-muted-foreground/20" : "opacity-0",
                 "hover:text-muted-foreground/60 hover:scale-110 active:cursor-grabbing active:text-muted-foreground"
               )}
             >
@@ -346,95 +325,67 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             </div>
 
             {/* 复选框 */}
-            <div 
-              className="shrink-0 mt-0.5" 
-              onClick={(e) => e.stopPropagation()}
-            >
+            <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
               <Checkbox
                 checked={task.completed}
                 onCheckedChange={() => onToggle(task.id)}
-                className="h-5 w-5 rounded-full border-2 border-muted-foreground/30 data-[state=checked]:border-primary data-[state=checked]:bg-primary"
+                className="h-4 w-4 rounded-full border-2 border-muted-foreground/30 data-[state=checked]:border-primary data-[state=checked]:bg-primary"
               />
             </div>
 
+            {/* 分类色点 */}
+            <div className={cn("h-2 w-2 rounded-full shrink-0", categoryColors[task.category])} />
+
             {/* 主体内容 */}
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {/* 标题（双击内联编辑，单击有描述时展开） */}
-                {isEditingTitle ? (
-                  <input
-                    ref={titleInputRef}
-                    type="text"
-                    value={editTitle}
-                    onChange={(e) => setEditTitle(e.target.value)}
-                    onBlur={() => {
-                      if (editTitle.trim() && editTitle !== task.title) {
-                        onUpdate(task.id, { title: editTitle.trim() })
-                      } else {
-                        setEditTitle(task.title)
-                      }
-                      setIsEditingTitle(false)
-                    }}
-                    onKeyDown={(e) => {
-                      e.stopPropagation()
-                      if (e.key === "Enter") {
-                        if (editTitle.trim() && editTitle !== task.title) {
-                          onUpdate(task.id, { title: editTitle.trim() })
-                        }
+              <div className="flex items-center justify-between gap-2">
+                {/* 标题 */}
+                <div className="min-w-0 flex-1">
+                  {isEditingTitle ? (
+                    <input
+                      ref={titleInputRef} type="text" value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      onBlur={() => {
+                        if (editTitle.trim() && editTitle !== task.title) onUpdate(task.id, { title: editTitle.trim() })
+                        else setEditTitle(task.title)
                         setIsEditingTitle(false)
-                      } else if (e.key === "Escape") {
-                        setEditTitle(task.title)
-                        setIsEditingTitle(false)
-                      }
-                    }}
-                    onClick={(e) => e.stopPropagation()}
-                    className="h-6 w-full bg-background px-2 text-sm font-medium text-foreground border border-primary rounded focus:outline-none focus:ring-2 focus:ring-primary/50"
-                  />
-                ) : (
-                  <h3
-                    className={cn(
-                      "text-sm font-medium text-foreground truncate select-none transition-all duration-300",
-                      task.completed && "text-muted-foreground line-through opacity-50"
-                    )}
-                  >
-                    {task.title}
-                  </h3>
-                )}
-              </div>
+                      }}
+                      onKeyDown={(e) => { e.stopPropagation()
+                        if (e.key === "Enter") { if (editTitle.trim()) onUpdate(task.id, { title: editTitle.trim() }); setIsEditingTitle(false) }
+                        else if (e.key === "Escape") { setEditTitle(task.title); setIsEditingTitle(false) }
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                      className="h-5 w-full bg-background px-1 text-sm font-medium text-foreground border border-primary rounded focus:outline-none focus:ring-1 focus:ring-primary/50"
+                    />
+                  ) : (
+                    <h3 className={cn(
+                      "text-sm font-medium text-foreground truncate select-none",
+                      task.completed && "text-muted-foreground line-through"
+                    )}>{task.title}</h3>
+                  )}
+                </div>
 
-              {/* 链接 */}
-              {task.links && task.links.length > 0 && (
+              {/* 右侧：截止时间 + 链接 */}
+              <div className="flex items-center gap-1 shrink-0">
+                {/* 链接 */}
+                {task.links && task.links.length > 0 && !isEditingTitle && (
                   task.links.length === 1 ? (
-                    <Button
-                      variant="ghost"
-                      size="sm"
+                    <Button variant="ghost" size="sm"
                       onClick={(e) => { e.stopPropagation(); open(task.links![0].url) }}
-                      className="h-5 gap-0.5 px-1.5 text-xs text-primary hover:text-primary/80 shrink-0"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                    </Button>
+                      className="h-5 w-5 p-0 text-muted-foreground hover:text-primary shrink-0"
+                    ><ExternalLink className="h-3 w-3" /></Button>
                   ) : (
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          size="sm"
+                        <Button variant="ghost" size="sm"
                           onClick={(e) => e.stopPropagation()}
-                          className="h-5 gap-0.5 px-1.5 text-xs text-primary hover:text-primary/80 shrink-0"
-                        >
-                          <LinkIcon className="h-3 w-3" />
-                          <span>{task.links.length}</span>
-                          <ChevronDown className="h-2.5 w-2.5" />
-                        </Button>
+                          className="h-5 gap-0.5 px-1 text-[10px] text-muted-foreground hover:text-primary shrink-0"
+                        ><LinkIcon className="h-3 w-3" /><span>{task.links.length}</span></Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end" className="bg-popover/95 backdrop-blur-xl">
                         {task.links.map((link, index) => (
-                          <DropdownMenuItem
-                            key={index}
-                            onClick={(e) => { e.stopPropagation(); open(link.url) }}
-                          >
-                            <ExternalLink className="mr-2 h-3.5 w-3.5" />
-                            {link.title}
+                          <DropdownMenuItem key={index} onClick={(e) => { e.stopPropagation(); open(link.url) }}>
+                            <ExternalLink className="mr-2 h-3.5 w-3.5" />{link.title}
                           </DropdownMenuItem>
                         ))}
                       </DropdownMenuContent>
@@ -443,71 +394,52 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                 )}
 
                 {/* 截止时间 */}
-                <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
-                  <PopoverTrigger asChild>
-                    <button
-                      onClick={(e) => e.stopPropagation()}
-                      className="flex items-center gap-0.5 text-[10px] transition-colors shrink-0"
-                    >
-                      <AlarmClock className="h-3 w-3 text-muted-foreground" />
-                      <span className="text-muted-foreground">{timeInfo.preciseText}</span>
-                      <span
+                {!isEditingTitle && (
+                  <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
+                    <PopoverTrigger asChild>
+                      <button
+                        onClick={(e) => e.stopPropagation()}
                         className={cn(
-                          task.completed
-                            ? "text-muted-foreground/50"
-                            : timeInfo.status === "overdue"
-                            ? "text-destructive font-medium"
-                            : timeInfo.status === "urgent"
-                            ? "text-destructive font-medium"
-                            : timeInfo.status === "temporary"
-                            ? "text-orange-500"
-                            : "text-muted-foreground/70"
+                          "flex items-center gap-0.5 text-[10px] transition-colors shrink-0",
+                          task.completed ? "text-muted-foreground/50" :
+                          timeInfo.status === "overdue" ? "text-destructive font-medium" :
+                          timeInfo.status === "urgent" ? "text-destructive font-medium" :
+                          timeInfo.status === "temporary" ? "text-orange-500" :
+                          "text-muted-foreground hover:text-foreground"
                         )}
                       >
-                        ({timeInfo.text})
-                      </span>
-                    </button>
-                  </PopoverTrigger>
-                  <PopoverContent className="w-72 p-4 bg-popover/95 backdrop-blur-xl" align="start" onClick={(e) => e.stopPropagation()}>
-                    <div className="space-y-3">
-                      <p className="text-sm font-medium text-foreground">调整时间</p>
-                      <Input
-                        type="datetime-local"
-                        defaultValue={formatDateTimeLocal(task.deadline)}
-                        onChange={handleDeadlineChange}
-                        className="text-sm"
-                      />
-                      {!task.completed && (
-                        <div className="grid grid-cols-3 gap-2">
-                          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 0.5); setIsEditingDeadline(false); }}>
-                            +30分钟
-                          </Button>
-                          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 1); setIsEditingDeadline(false); }}>
-                            +1小时
-                          </Button>
-                          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 2); setIsEditingDeadline(false); }}>
-                            +2小时
-                          </Button>
-                          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 24); setIsEditingDeadline(false); }}>
-                            +明天
-                          </Button>
-                          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 72); setIsEditingDeadline(false); }}>
-                            +3天
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  </PopoverContent>
-                </Popover>
-
+                        <AlarmClock className="h-3 w-3" />
+                        <span className="truncate max-w-[120px]">{timeInfo.displayText}</span>
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent className="w-72 p-4 bg-popover/95 backdrop-blur-xl" align="end" onClick={(e) => e.stopPropagation()}>
+                      <div className="space-y-3">
+                        <p className="text-sm font-medium text-foreground">调整时间</p>
+                        <Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} onChange={handleDeadlineChange} className="text-sm" />
+                        {!task.completed && (
+                          <div className="grid grid-cols-3 gap-2">
+                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 0.5); setIsEditingDeadline(false) }}>+30分钟</Button>
+                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 1); setIsEditingDeadline(false) }}>+1小时</Button>
+                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 2); setIsEditingDeadline(false) }}>+2小时</Button>
+                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 24); setIsEditingDeadline(false) }}>+明天</Button>
+                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 72); setIsEditingDeadline(false) }}>+3天</Button>
+                          </div>
+                        )}
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                )}
               </div>
-
             </div>
-
-          </motion.div>
+            {/* 描述（第二行） */}
+            {!isEditingTitle && task.description && (
+              <p className="mt-0.5 text-[11px] text-muted-foreground/70 truncate">{task.description}</p>
+            )}
+          </div>
+        </div>
+        </motion.div>
       </ContextMenuTrigger>
 
-      {/* 右键菜单 */}
       <ContextMenuContent className="w-48">
         <ContextMenuItem onClick={(e) => { e.stopPropagation(); setShowImageMenu(true) }}>
           <ImageIcon className="mr-2 h-4 w-4" />
@@ -524,34 +456,21 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
       </ContextMenuContent>
     </ContextMenu>
 
-    {/* 弹窗放在 ContextMenu 外部，避免事件拦截 */}
+    {/* 编辑任务弹窗 */}
     <Dialog open={showDetail} onOpenChange={setShowDetail}>
       <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle>编辑任务</DialogTitle>
-        </DialogHeader>
+        <DialogHeader><DialogTitle>编辑任务</DialogTitle></DialogHeader>
         <div className="space-y-4 py-4">
-          <div className="space-y-2">
-            <Label>任务标题</Label>
-            <Input defaultValue={task.title} autoFocus id={`task-title-${task.id}`} />
-          </div>
-          <div className="space-y-2">
-            <Label>描述</Label>
-            <Textarea defaultValue={task.description || ""} placeholder="添加描述..." id={`task-desc-${task.id}`} />
-          </div>
-          <div className="space-y-2">
-            <Label>截止时间</Label>
-            <Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} id={`task-deadline-${task.id}`} />
-          </div>
+          <div className="space-y-2"><Label>任务标题</Label><Input defaultValue={task.title} autoFocus id={`task-title-${task.id}`} /></div>
+          <div className="space-y-2"><Label>描述</Label><Textarea defaultValue={task.description || ""} placeholder="添加描述..." id={`task-desc-${task.id}`} /></div>
+          <div className="space-y-2"><Label>截止时间</Label><Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} id={`task-deadline-${task.id}`} /></div>
           <div className="space-y-2">
             <Label>分类</Label>
             <Select value={task.category} onValueChange={(value) => onUpdate(task.id, { category: value as Task["category"] })}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="work">工作</SelectItem>
-                <SelectItem value="life">生活</SelectItem>
-                <SelectItem value="study">学习</SelectItem>
-                <SelectItem value="general">通用</SelectItem>
+                <SelectItem value="work">工作</SelectItem><SelectItem value="life">生活</SelectItem>
+                <SelectItem value="study">学习</SelectItem><SelectItem value="general">通用</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -559,11 +478,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             <Label>优先级</Label>
             <Select value={task.priority || "medium"} onValueChange={(value) => onUpdate(task.id, { priority: value as Task["priority"] })}>
               <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="high">高</SelectItem>
-                <SelectItem value="medium">中</SelectItem>
-                <SelectItem value="low">低</SelectItem>
-              </SelectContent>
+              <SelectContent><SelectItem value="high">高</SelectItem><SelectItem value="medium">中</SelectItem><SelectItem value="low">低</SelectItem></SelectContent>
             </Select>
           </div>
           {task.images && task.images.length > 0 && (
@@ -572,9 +487,8 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
               <div className="grid grid-cols-3 gap-2">
                 {task.images.map((img, index) => (
                   <img key={index} src={img} alt={`图片${index + 1}`}
-                    className="rounded-lg border border-border/50 w-full h-20 object-cover cursor-pointer hover:opacity-80 transition-opacity"
-                    onClick={() => setPreviewImage(img)}
-                  />
+                    className="rounded-lg border border-border/50 w-full h-20 object-cover cursor-pointer hover:opacity-80"
+                    onClick={() => setPreviewImage(img)} />
                 ))}
               </div>
             </div>
@@ -583,17 +497,14 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={() => setShowDetail(false)}>取消</Button>
           <Button onClick={() => {
-            const titleInput = document.getElementById(`task-title-${task.id}`) as HTMLInputElement
-            const descInput = document.getElementById(`task-desc-${task.id}`) as HTMLTextAreaElement
-            const deadlineInput = document.getElementById(`task-deadline-${task.id}`) as HTMLInputElement
-            const updates: Partial<Task> = {}
-            if (titleInput?.value) updates.title = titleInput.value
-            updates.description = descInput?.value || ""
-            if (deadlineInput?.value) {
-              const newDeadline = new Date(deadlineInput.value)
-              if (!isNaN(newDeadline.getTime())) updates.deadline = newDeadline
-            }
-            onUpdate(task.id, updates)
+            const ti = document.getElementById(`task-title-${task.id}`) as HTMLInputElement
+            const di = document.getElementById(`task-desc-${task.id}`) as HTMLTextAreaElement
+            const dli = document.getElementById(`task-deadline-${task.id}`) as HTMLInputElement
+            const u: Partial<Task> = {}
+            if (ti?.value) u.title = ti.value
+            u.description = di?.value || ""
+            if (dli?.value) { const nd = new Date(dli.value); if (!isNaN(nd.getTime())) u.deadline = nd }
+            onUpdate(task.id, u)
             setShowDetail(false)
           }}>保存</Button>
         </div>
@@ -603,82 +514,49 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
     {/* 图片管理弹窗 */}
     <Dialog open={showImageMenu} onOpenChange={setShowImageMenu}>
       <DialogContent className="max-w-xs">
-        <DialogHeader>
-          <DialogTitle>
-            {task.images && task.images.length > 0 ? `图片 (${task.images.length})` : "添加图片"}
-          </DialogTitle>
-        </DialogHeader>
+        <DialogHeader><DialogTitle>{task.images && task.images.length > 0 ? `图片 (${task.images.length})` : "添加图片"}</DialogTitle></DialogHeader>
         <div className="space-y-3 py-4">
-          {/* 已有图片缩略图 */}
           {task.images && task.images.length > 0 && (
             <div className="grid grid-cols-3 gap-2 max-h-48 overflow-y-auto">
               {task.images.map((img, index) => (
                 <div key={index} className="relative group">
-                  <img src={img} alt={`${index + 1}`}
-                    className="rounded-lg border border-border/50 w-full h-16 object-cover cursor-pointer hover:opacity-80"
-                    onClick={() => { setShowImageMenu(false); setPreviewImage(img) }}
-                  />
-                  <Button
-                    variant="ghost" size="icon"
-                    className="absolute -top-1 -right-1 h-5 w-5 rounded-full bg-destructive text-destructive-foreground opacity-0 group-hover:opacity-100 transition-opacity"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onUpdate(task.id, { images: task.images?.filter((_, i) => i !== index) })
-                    }}
-                  >
+                  <img src={img} alt={`${index + 1}`} className="rounded-lg border border-border/50 w-full h-16 object-cover cursor-pointer hover:opacity-80"
+                    onClick={() => { setShowImageMenu(false); setPreviewImage(img) }} />
+                  <Button variant="ghost" size="icon"
+                    className="absolute -top-1 -right-1 h-5 w-5 rounded-full bg-destructive text-destructive-foreground opacity-0 group-hover:opacity-100"
+                    onClick={(e) => { e.stopPropagation(); onUpdate(task.id, { images: task.images?.filter((_, i) => i !== index) }) }}>
                     <X className="h-3 w-3" />
                   </Button>
                 </div>
               ))}
             </div>
           )}
-          {/* 添加按钮 */}
-          <Button variant="outline" className="w-full justify-start" onClick={() => { handleInsertImage(); setShowImageMenu(false) }}>
-            <ImageIcon className="mr-2 h-4 w-4" />从文件选择
-          </Button>
-          <Button variant="outline" className="w-full justify-start" onClick={() => { handlePasteImage(); setShowImageMenu(false) }}>
-            <Clipboard className="mr-2 h-4 w-4" />从剪贴板粘贴
-          </Button>
+          <Button variant="outline" className="w-full justify-start" onClick={() => { handleInsertImage(); setShowImageMenu(false) }}><ImageIcon className="mr-2 h-4 w-4" />从文件选择</Button>
+          <Button variant="outline" className="w-full justify-start" onClick={() => { handlePasteImage(); setShowImageMenu(false) }}><Clipboard className="mr-2 h-4 w-4" />从剪贴板粘贴</Button>
         </div>
       </DialogContent>
     </Dialog>
 
-    {/* 定期提醒弹窗（快捷按钮 + 自然语言输入） */}
     {/* 定期提醒弹窗 */}
     <Dialog open={showReminderMenu} onOpenChange={setShowReminderMenu}>
       <DialogContent className="max-w-sm">
         <DialogHeader><DialogTitle>定期提醒</DialogTitle></DialogHeader>
         <div className="space-y-4 py-4">
-          {/* 重复类型选择 */}
           <div className="space-y-2">
             <Label className="text-sm">重复类型</Label>
-            <Select
-              value={task.repeat?.enabled ? task.repeat.type : "none"}
+            <Select value={task.repeat?.enabled ? task.repeat.type : "none"}
               onValueChange={(value) => {
-                if (value === "none") {
-                  onUpdate(task.id, { repeat: undefined, reminder: undefined })
-                } else {
-                  const d = new Date(task.deadline)
-                  d.setHours(9, 0, 0, 0)
-                  onUpdate(task.id, {
-                    repeat: { enabled: true, type: value as Task["repeat"]["type"] },
-                    reminder: { enabled: true, time: d },
-                  })
-                }
-              }}
-            >
+                if (value === "none") { onUpdate(task.id, { repeat: undefined, reminder: undefined }) }
+                else { const d = new Date(task.deadline); d.setHours(9, 0, 0, 0); onUpdate(task.id, { repeat: { enabled: true, type: value as Task["repeat"]["type"] }, reminder: { enabled: true, time: d } }) }
+              }}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="none">不重复</SelectItem>
-                <SelectItem value="daily">每天</SelectItem>
-                <SelectItem value="weekly">每周</SelectItem>
-                <SelectItem value="monthly">每月</SelectItem>
+                <SelectItem value="none">不重复</SelectItem><SelectItem value="daily">每天</SelectItem>
+                <SelectItem value="weekly">每周</SelectItem><SelectItem value="monthly">每月</SelectItem>
                 <SelectItem value="yearly">每年</SelectItem>
               </SelectContent>
             </Select>
           </div>
-
-          {/* 根据重复类型显示不同时间选择 */}
           {task.repeat?.enabled && (
             <div className="space-y-2">
               <Label className="text-sm text-muted-foreground">
@@ -687,122 +565,50 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                 {task.repeat.type === "monthly" && "每月提醒时间"}
                 {task.repeat.type === "yearly" && "每年提醒时间"}
               </Label>
-
               {task.repeat.type === "daily" && (
-                <Input type="time"
-                  defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
-                  onChange={(e) => {
-                    const [h, m] = e.target.value.split(":").map(Number)
-                    const t = new Date(task.reminder?.time || task.deadline)
-                    t.setHours(h, m, 0, 0)
-                    onUpdate(task.id, { reminder: { enabled: true, time: t } })
-                  }}
-                />
+                <Input type="time" defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
+                  onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
               )}
-
               {task.repeat.type === "weekly" && (
                 <div className="flex gap-2">
-                  <Select
-                    value={task.reminder?.time ? String(task.reminder.time.getDay()) : "1"}
-                    onValueChange={(v) => {
-                      const day = parseInt(v)
-                      const t = new Date(task.reminder?.time || task.deadline)
-                      const diff = day - t.getDay()
-                      t.setDate(t.getDate() + diff)
-                      onUpdate(task.id, { reminder: { enabled: true, time: t } })
-                    }}
-                  >
+                  <Select value={task.reminder?.time ? String(task.reminder.time.getDay()) : "1"}
+                    onValueChange={(v) => { const day = parseInt(v); const t = new Date(task.reminder?.time || task.deadline); const diff = day - t.getDay(); t.setDate(t.getDate() + diff); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }}>
                     <SelectTrigger className="w-24"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="0">周日</SelectItem><SelectItem value="1">周一</SelectItem>
-                      <SelectItem value="2">周二</SelectItem><SelectItem value="3">周三</SelectItem>
-                      <SelectItem value="4">周四</SelectItem><SelectItem value="5">周五</SelectItem>
-                      <SelectItem value="6">周六</SelectItem>
+                      <SelectItem value="0">周日</SelectItem><SelectItem value="1">周一</SelectItem><SelectItem value="2">周二</SelectItem>
+                      <SelectItem value="3">周三</SelectItem><SelectItem value="4">周四</SelectItem><SelectItem value="5">周五</SelectItem><SelectItem value="6">周六</SelectItem>
                     </SelectContent>
                   </Select>
-                  <Input type="time" className="flex-1"
-                    defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
-                    onChange={(e) => {
-                      const [h, m] = e.target.value.split(":").map(Number)
-                      const t = new Date(task.reminder?.time || task.deadline)
-                      t.setHours(h, m, 0, 0)
-                      onUpdate(task.id, { reminder: { enabled: true, time: t } })
-                    }}
-                  />
+                  <Input type="time" className="flex-1" defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
+                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
                 </div>
               )}
-
               {task.repeat.type === "monthly" && (
                 <div className="flex gap-2">
-                  <Select
-                    value={task.reminder?.time ? String(task.reminder.time.getDate()) : "1"}
-                    onValueChange={(v) => {
-                      const day = parseInt(v)
-                      const t = new Date(task.reminder?.time || task.deadline)
-                      t.setDate(Math.min(day, new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate()))
-                      onUpdate(task.id, { reminder: { enabled: true, time: t } })
-                    }}
-                  >
+                  <Select value={task.reminder?.time ? String(task.reminder.time.getDate()) : "1"}
+                    onValueChange={(v) => { const day = parseInt(v); const t = new Date(task.reminder?.time || task.deadline); t.setDate(Math.min(day, new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate())); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }}>
                     <SelectTrigger className="w-20"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      {Array.from({ length: 31 }, (_, i) => (
-                        <SelectItem key={i + 1} value={String(i + 1)}>{i + 1}日</SelectItem>
-                      ))}
-                    </SelectContent>
+                    <SelectContent>{Array.from({ length: 31 }, (_, i) => (<SelectItem key={i + 1} value={String(i + 1)}>{i + 1}日</SelectItem>))}</SelectContent>
                   </Select>
-                  <Input type="time" className="flex-1"
-                    defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
-                    onChange={(e) => {
-                      const [h, m] = e.target.value.split(":").map(Number)
-                      const t = new Date(task.reminder?.time || task.deadline)
-                      t.setHours(h, m, 0, 0)
-                      onUpdate(task.id, { reminder: { enabled: true, time: t } })
-                    }}
-                  />
+                  <Input type="time" className="flex-1" defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
+                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
                 </div>
               )}
-
               {task.repeat.type === "yearly" && (
                 <div className="flex gap-2">
-                  <Input type="date" className="flex-1"
-                    defaultValue={task.reminder?.time ? task.reminder.time.toISOString().split("T")[0] : new Date().toISOString().split("T")[0]}
-                    onChange={(e) => {
-                      const t = new Date(e.target.value)
-                      const old = task.reminder?.time || task.deadline
-                      t.setHours(old.getHours(), old.getMinutes(), 0, 0)
-                      onUpdate(task.id, { reminder: { enabled: true, time: t } })
-                    }}
-                  />
-                  <Input type="time"
-                    defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
-                    onChange={(e) => {
-                      const [h, m] = e.target.value.split(":").map(Number)
-                      const t = new Date(task.reminder?.time || task.deadline)
-                      t.setHours(h, m, 0, 0)
-                      onUpdate(task.id, { reminder: { enabled: true, time: t } })
-                    }}
-                  />
+                  <Input type="date" className="flex-1" defaultValue={task.reminder?.time ? task.reminder.time.toISOString().split("T")[0] : new Date().toISOString().split("T")[0]}
+                    onChange={(e) => { const t = new Date(e.target.value); const old = task.reminder?.time || task.deadline; t.setHours(old.getHours(), old.getMinutes(), 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
+                  <Input type="time" defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
+                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
                 </div>
               )}
             </div>
           )}
-
-          {/* 预览 */}
           {task.repeat?.enabled && task.reminder?.time && (
             <div className="p-3 bg-secondary/50 rounded-lg">
               <p className="text-sm text-muted-foreground">
-                将在 {(() => {
-                  const t = task.reminder.time
-                  const ts = t.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
-                  const wd = ["周日","周一","周二","周三","周四","周五","周六"]
-                  switch (task.repeat?.type) {
-                    case "daily": return `每天 ${ts}`
-                    case "weekly": return `每${wd[t.getDay()]} ${ts}`
-                    case "monthly": return `每月${t.getDate()}日 ${ts}`
-                    case "yearly": return `每年${t.getMonth()+1}月${t.getDate()}日 ${ts}`
-                    default: return ""
-                  }
-                })()} 提醒你
+                将在 {(() => { const t = task.reminder.time; const ts = t.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }); const wd = ["周日","周一","周二","周三","周四","周五","周六"];
+                  switch (task.repeat?.type) { case "daily": return `每天 ${ts}`; case "weekly": return `每${wd[t.getDay()]} ${ts}`; case "monthly": return `每月${t.getDate()}日 ${ts}`; case "yearly": return `每年${t.getMonth()+1}月${t.getDate()}日 ${ts}`; default: return ""; } })()} 提醒你
               </p>
             </div>
           )}
@@ -810,20 +616,11 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
       </DialogContent>
     </Dialog>
 
-    {/* 图片预览弹窗 */}
+    {/* 图片预览 */}
     <Dialog open={!!previewImage} onOpenChange={() => setPreviewImage(null)}>
       <DialogContent className="max-w-4xl max-h-[90vh] p-0 overflow-hidden bg-black/80">
-        <Button
-          variant="ghost"
-          size="icon"
-          className="absolute top-2 right-2 z-10 bg-black/50 hover:bg-black/70 text-white"
-          onClick={() => setPreviewImage(null)}
-        >
-          <X className="h-4 w-4" />
-        </Button>
-        {previewImage && (
-          <img src={previewImage} alt="预览" className="w-full h-auto max-h-[85vh] object-contain" />
-        )}
+        <Button variant="ghost" size="icon" className="absolute top-2 right-2 z-10 bg-black/50 hover:bg-black/70 text-white" onClick={() => setPreviewImage(null)}><X className="h-4 w-4" /></Button>
+        {previewImage && <img src={previewImage} alt="预览" className="w-full h-auto max-h-[85vh] object-contain" />}
       </DialogContent>
     </Dialog>
     </>

@@ -460,7 +460,7 @@ export default function TaskManager() {
     setTasks((prev) => [task, ...prev])
     textarea.value = ""
     textarea.style.height = 'auto'
-    
+
     // 创建任务后自动聚焦输入框
     textarea.focus()
     
