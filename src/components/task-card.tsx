@@ -309,7 +309,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
         >
           <div className="absolute inset-0 rounded-xl transition-colors duration-1000" style={getWarningStyle()} />
           {task.priority === "high" && !task.completed && (
-            <div className="absolute left-0 top-0 h-full w-1 bg-destructive" />
+            <div className="absolute left-0 top-1 bottom-1 w-0.5 rounded-full bg-destructive/50" />
           )}
 
           <div className="relative flex items-center gap-2">
@@ -333,110 +333,107 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
               />
             </div>
 
-            {/* 分类色点 */}
-            <div className={cn("h-2 w-2 rounded-full shrink-0", categoryColors[task.category])} />
-
             {/* 主体内容 */}
             <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                {/* 标题 */}
-                <div className="min-w-0 flex-1">
-                  {isEditingTitle ? (
-                    <input
-                      ref={titleInputRef} type="text" value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      onBlur={() => {
-                        if (editTitle.trim() && editTitle !== task.title) onUpdate(task.id, { title: editTitle.trim() })
-                        else setEditTitle(task.title)
-                        setIsEditingTitle(false)
-                      }}
-                      onKeyDown={(e) => { e.stopPropagation()
-                        if (e.key === "Enter") { if (editTitle.trim()) onUpdate(task.id, { title: editTitle.trim() }); setIsEditingTitle(false) }
-                        else if (e.key === "Escape") { setEditTitle(task.title); setIsEditingTitle(false) }
-                      }}
-                      onClick={(e) => e.stopPropagation()}
-                      className="h-5 w-full bg-background px-1 text-sm font-medium text-foreground border border-primary rounded focus:outline-none focus:ring-1 focus:ring-primary/50"
-                    />
-                  ) : (
-                    <h3 className={cn(
-                      "text-sm font-medium text-foreground truncate select-none",
-                      task.completed && "text-muted-foreground line-through"
-                    )}>{task.title}</h3>
-                  )}
-                </div>
-
-              {/* 右侧：截止时间 + 链接 */}
-              <div className="flex items-center gap-1 shrink-0">
-                {/* 链接 */}
-                {task.links && task.links.length > 0 && !isEditingTitle && (
-                  task.links.length === 1 ? (
-                    <Button variant="ghost" size="sm"
-                      onClick={(e) => { e.stopPropagation(); open(task.links![0].url) }}
-                      className="h-5 w-5 p-0 text-muted-foreground hover:text-primary shrink-0"
-                    ><ExternalLink className="h-3 w-3" /></Button>
-                  ) : (
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="sm"
-                          onClick={(e) => e.stopPropagation()}
-                          className="h-5 gap-0.5 px-1 text-[10px] text-muted-foreground hover:text-primary shrink-0"
-                        ><LinkIcon className="h-3 w-3" /><span>{task.links.length}</span></Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="bg-popover/95 backdrop-blur-xl">
-                        {task.links.map((link, index) => (
-                          <DropdownMenuItem key={index} onClick={(e) => { e.stopPropagation(); open(link.url) }}>
-                            <ExternalLink className="mr-2 h-3.5 w-3.5" />{link.title}
-                          </DropdownMenuItem>
-                        ))}
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  )
-                )}
-
-                {/* 截止时间 */}
-                {!isEditingTitle && (
-                  <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
-                    <PopoverTrigger asChild>
-                      <button
-                        onClick={(e) => e.stopPropagation()}
-                        className={cn(
-                          "flex items-center gap-0.5 text-[10px] transition-colors shrink-0",
-                          task.completed ? "text-muted-foreground/50" :
-                          timeInfo.status === "overdue" ? "text-destructive font-medium" :
-                          timeInfo.status === "urgent" ? "text-destructive font-medium" :
-                          timeInfo.status === "temporary" ? "text-orange-500" :
-                          "text-muted-foreground hover:text-foreground"
-                        )}
-                      >
-                        <AlarmClock className="h-3 w-3" />
-                        <span className="truncate max-w-[120px]">{timeInfo.displayText}</span>
-                      </button>
-                    </PopoverTrigger>
-                    <PopoverContent className="w-72 p-4 bg-popover/95 backdrop-blur-xl" align="end" onClick={(e) => e.stopPropagation()}>
-                      <div className="space-y-3">
-                        <p className="text-sm font-medium text-foreground">调整时间</p>
-                        <Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} onChange={handleDeadlineChange} className="text-sm" />
-                        {!task.completed && (
-                          <div className="grid grid-cols-3 gap-2">
-                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 0.5); setIsEditingDeadline(false) }}>+30分钟</Button>
-                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 1); setIsEditingDeadline(false) }}>+1小时</Button>
-                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 2); setIsEditingDeadline(false) }}>+2小时</Button>
-                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 24); setIsEditingDeadline(false) }}>+明天</Button>
-                            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 72); setIsEditingDeadline(false) }}>+3天</Button>
-                          </div>
-                        )}
-                      </div>
-                    </PopoverContent>
-                  </Popover>
+              {/* 标题行 */}
+              <div className="min-w-0">
+                {isEditingTitle ? (
+                  <input
+                    ref={titleInputRef} type="text" value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    onBlur={() => {
+                      if (editTitle.trim() && editTitle !== task.title) onUpdate(task.id, { title: editTitle.trim() })
+                      else setEditTitle(task.title)
+                      setIsEditingTitle(false)
+                    }}
+                    onKeyDown={(e) => { e.stopPropagation()
+                      if (e.key === "Enter") { if (editTitle.trim()) onUpdate(task.id, { title: editTitle.trim() }); setIsEditingTitle(false) }
+                      else if (e.key === "Escape") { setEditTitle(task.title); setIsEditingTitle(false) }
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    className="h-5 w-full bg-background px-1 text-sm font-medium text-foreground border border-primary rounded focus:outline-none focus:ring-1 focus:ring-primary/50"
+                  />
+                ) : (
+                  <h3 className={cn(
+                    "text-sm font-medium text-foreground truncate select-none",
+                    task.completed && "text-muted-foreground line-through"
+                  )}>{task.title}</h3>
                 )}
               </div>
+
+              {/* 第二行：描述（左） + 截止时间&链接（右） */}
+              {!isEditingTitle && (
+                <div className="flex items-center justify-between gap-2 mt-0.5 text-[10px] text-muted-foreground/70">
+                  {/* 左侧：描述（截断） */}
+                  <span className="truncate max-w-[160px]">{task.description || ""}</span>
+
+                  {/* 右侧：链接 + 截止时间 */}
+                  <div className="flex items-center gap-1 shrink-0">
+                    {/* 链接 */}
+                    {task.links && task.links.length > 0 && (
+                      task.links.length === 1 ? (
+                        <Button variant="ghost" size="sm"
+                          onClick={(e) => { e.stopPropagation(); open(task.links![0].url) }}
+                          className="h-4 w-4 p-0 text-muted-foreground/70 hover:text-primary shrink-0"
+                        ><ExternalLink className="h-2.5 w-2.5" /></Button>
+                      ) : (
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button variant="ghost" size="sm"
+                              onClick={(e) => e.stopPropagation()}
+                              className="h-4 gap-0.5 px-0.5 text-[10px] text-muted-foreground/70 hover:text-primary shrink-0"
+                            ><LinkIcon className="h-2.5 w-2.5" /><span>{task.links.length}</span></Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="bg-popover/95 backdrop-blur-xl">
+                            {task.links.map((link, index) => (
+                              <DropdownMenuItem key={index} onClick={(e) => { e.stopPropagation(); open(link.url) }}>
+                                <ExternalLink className="mr-2 h-3 w-3" />{link.title}
+                              </DropdownMenuItem>
+                            ))}
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      )
+                    )}
+
+                    {/* 截止时间 */}
+                    <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
+                      <PopoverTrigger asChild>
+                        <button
+                          onClick={(e) => e.stopPropagation()}
+                          className={cn(
+                            "flex items-center gap-0.5 transition-colors shrink-0",
+                            task.completed ? "text-muted-foreground/50" :
+                            timeInfo.status === "overdue" ? "text-destructive font-medium" :
+                            timeInfo.status === "urgent" ? "text-destructive font-medium" :
+                            timeInfo.status === "temporary" ? "text-orange-500" :
+                            "text-muted-foreground/70 hover:text-foreground"
+                          )}
+                        >
+                          <AlarmClock className="h-2.5 w-2.5" />
+                          <span className="truncate max-w-[140px]">{timeInfo.displayText}</span>
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent className="w-72 p-4 bg-popover/95 backdrop-blur-xl" align="end" onClick={(e) => e.stopPropagation()}>
+                        <div className="space-y-3">
+                          <p className="text-sm font-medium text-foreground">调整时间</p>
+                          <Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} onChange={handleDeadlineChange} className="text-sm" />
+                          {!task.completed && (
+                            <div className="grid grid-cols-3 gap-2">
+                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 0.5); setIsEditingDeadline(false) }}>+30分钟</Button>
+                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 1); setIsEditingDeadline(false) }}>+1小时</Button>
+                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 2); setIsEditingDeadline(false) }}>+2小时</Button>
+                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 24); setIsEditingDeadline(false) }}>+明天</Button>
+                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 72); setIsEditingDeadline(false) }}>+3天</Button>
+                            </div>
+                          )}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  </div>
+                </div>
+              )}
             </div>
-            {/* 描述（第二行） */}
-            {!isEditingTitle && task.description && (
-              <p className="mt-0.5 text-[11px] text-muted-foreground/70 truncate">{task.description}</p>
-            )}
           </div>
-        </div>
         </motion.div>
       </ContextMenuTrigger>
 

@@ -739,11 +739,22 @@ export default function TaskManager() {
       {/* 任务统计信息 */}
       <div className="text-center text-xs text-muted-foreground/50 pt-2">
         {(() => {
-          const total = tasks.length
-          const completed = tasks.filter(t => t.completed).length
-          const pending = total - completed
+          const filtered = sortedTasks
+          const filteredCompleted = completedTasks.filter((t) => {
+            if (timeFilter === "today") {
+              const todayEnd = new Date()
+              todayEnd.setHours(23, 59, 59, 999)
+              return t.deadline <= todayEnd
+            }
+            const timeRangeEnd = getTimeRangeEnd(timeFilter)
+            const now = new Date()
+            return t.deadline <= timeRangeEnd || t.deadline < now
+          })
+          const pending = filtered.length
+          const completed = filteredCompleted.length
+          const total = pending + completed
           if (total === 0) return null
-          return `共 ${total} 项任务 · ${completed} 已完成 · ${pending} 待处理`
+          return `共 ${total} 项 · ${pending} 待处理 · ${completed} 已完成`
         })()}
       </div>
     </div>
