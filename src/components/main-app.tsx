@@ -1,0 +1,130 @@
+import { useState } from "react"
+import { motion, AnimatePresence } from "framer-motion"
+import {
+  ClipboardList,
+  CheckSquare,
+  Settings,
+  Sparkles,
+  X,
+} from "lucide-react"
+import { getCurrentWindow } from "@tauri-apps/api/window"
+import { Button } from "@/components/ui/button"
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
+import { ClipboardHistory } from "@/components/clipboard-history"
+import TaskManager from "@/components/task-manager"
+import { ThemeSelector } from "@/components/theme-selector"
+
+type ActiveModule = "clipboard" | "todo"
+
+export default function MainApp() {
+  const [activeModule, setActiveModule] = useState<ActiveModule>("todo")
+  const [settingsOpen, setSettingsOpen] = useState(false)
+
+  return (
+    <div className="h-screen flex flex-col bg-background transition-colors duration-300 overflow-hidden">
+      {/* 自定义标题栏 */}
+      <div
+        data-tauri-drag-region
+        className="flex items-center justify-between h-9 px-3 select-none shrink-0"
+      >
+        <div className="flex items-center gap-2">
+          <Sparkles className="h-3.5 w-3.5 text-primary" />
+          <span className="text-xs font-medium text-foreground">效率工具</span>
+        </div>
+        <div className="flex items-center gap-0.5">
+          <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
+            <SheetTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 rounded-lg hover:bg-secondary [&:not(:hover)]:opacity-50 transition-opacity"
+              >
+                <Settings className="h-3.5 w-3.5" />
+              </Button>
+            </SheetTrigger>
+            <SheetContent className="w-72">
+              <SheetHeader>
+                <SheetTitle className="flex items-center gap-2">
+                  <Settings className="h-4 w-4" />
+                  设置
+                </SheetTitle>
+              </SheetHeader>
+              <div className="mt-4">
+                <ThemeSelector />
+              </div>
+            </SheetContent>
+          </Sheet>
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => getCurrentWindow().close()}
+            className="h-7 w-7 rounded-lg hover:bg-destructive/10 hover:text-destructive [&:not(:hover)]:opacity-50 transition-opacity"
+          >
+            <X className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      {/* 模块切换标签 */}
+      <div className="px-3 pb-2 shrink-0">
+        <div className="inline-flex w-full rounded-xl bg-secondary/50 p-1 backdrop-blur-sm border border-border/50">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setActiveModule("clipboard")}
+            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all
+              ${activeModule === "clipboard"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+              }`}
+          >
+            <ClipboardList className="h-3.5 w-3.5" />
+            剪切板
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setActiveModule("todo")}
+            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all
+              ${activeModule === "todo"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+              }`}
+          >
+            <CheckSquare className="h-3.5 w-3.5" />
+            待办
+          </Button>
+        </div>
+      </div>
+
+      {/* 主内容区 */}
+      <div className="flex-1 overflow-hidden px-3 pb-3">
+        <AnimatePresence mode="wait">
+          {activeModule === "clipboard" ? (
+            <motion.div
+              key="clipboard"
+              initial={{ opacity: 0, x: -20 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: 20 }}
+              transition={{ duration: 0.15 }}
+              className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm overflow-hidden"
+            >
+              <ClipboardHistory />
+            </motion.div>
+          ) : (
+            <motion.div
+              key="todo"
+              initial={{ opacity: 0, x: 20 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: -20 }}
+              transition={{ duration: 0.15 }}
+              className="h-full overflow-auto"
+            >
+              <TaskManager />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </div>
+  )
+}

@@ -1,0 +1,751 @@
+
+import { useState, useCallback, useMemo, useRef, useEffect } from "react"
+import { motion, AnimatePresence } from "framer-motion"
+import {
+  DndContext,
+  closestCenter,
+  DragOverlay,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  DragEndEvent,
+  DragOverEvent,
+} from "@dnd-kit/core"
+import {
+  arrayMove,
+  SortableContext,
+  sortableKeyboardCoordinates,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable"
+import { TaskCard, type Task } from "@/components/task-card"
+import { CompletedTasks } from "@/components/completed-tasks"
+import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus } from "lucide-react"
+import { Button } from "@/components/ui/button"
+
+type TimeFilter = "today" | "week" | "month"
+
+function getDefaultDeadline(filter: TimeFilter): Date {
+  const now = new Date()
+  const deadline = new Date()
+  switch (filter) {
+    case "today":
+      deadline.setHours(23, 59, 59, 999)
+      break
+    case "week": {
+      const dayOfWeek = now.getDay()
+      const daysUntilSunday = dayOfWeek === 0 ? 0 : 7 - dayOfWeek
+      deadline.setDate(now.getDate() + daysUntilSunday)
+      deadline.setHours(23, 59, 59, 999)
+      break
+    }
+    case "month":
+      deadline.setMonth(deadline.getMonth() + 1, 0)
+      deadline.setHours(23, 59, 59, 999)
+      break
+  }
+  return deadline
+}
+
+// 中文数字 → 阿拉伯数字
+const cnNumMap: Record<string, string> = {
+  '零': '0', '一': '1', '二': '2', '两': '2', '三': '3', '四': '4',
+  '五': '5', '六': '6', '七': '7', '八': '8', '九': '9',
+}
+function toArabic(s: string): string {
+  s = s.replace(/十([零一二两三四五六七八九])/g, (_, c) => '1' + (cnNumMap[c] || c))
+  s = s.replace(/([一二两三四五六七八九])十([零一二两三四五六七八九])/g, (_, a, b) => (cnNumMap[a] || a) + (cnNumMap[b] || b))
+  s = s.replace(/([一二两三四五六七八九])十/g, (_, a) => cnNumMap[a] + '0')
+  s = s.replace(/(^|[^0-9])十/g, '$110')
+  s = s.replace(/[零一二两三四五六七八九]/g, (c) => cnNumMap[c] || c)
+  s = s.replace(/半/g, '30分')
+  return s
+}
+
+function parseTimeFromTitle(title: string): { deadline: Date; cleanTitle: string } | null {
+  const now = new Date()
+  const dayMap: Record<string, number> = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 0, '天': 0 }
+
+  const periodMap: Record<string, (h: number) => number> = {
+    '凌晨': (h) => h, '早上': (h) => h, '上午': (h) => h,
+    '中午': (h) => h < 12 ? h + 12 : h,
+    '下午': (h) => h < 12 ? h + 12 : h,
+    '晚上': (h) => h < 12 ? h + 12 : h,
+    '深夜': (h) => h,
+  }
+
+  const processHour = (hour: number, period?: string): number => {
+    if (!period) {
+      if (hour < now.getHours() && hour < 12) return hour + 12
+      return hour
+    }
+    return periodMap[period]?.(hour) ?? hour
+  }
+
+  // 通用数字模式：同时匹配阿拉伯数字和中文数字
+  const anyDigit = '(?:\\d{1,2}|[零一二两三四五六七八九十半]+)'
+
+  const clean = (original: string, patterns: RegExp[]): string => {
+    let result = original
+    // 第一轮：用精确的 cleanPatterns 处理完整的时间表达式
+    for (const p of patterns) result = result.replace(p, '')
+    // 第二轮：清理中文数字+点/时（必须有点/时紧跟，避免误删"下周三"的"三"）
+    result = result.replace(new RegExp(`[零一二两三四五六七八九十半]+[点时]${anyDigit}?[分]?`, 'g'), '')
+    // 第三轮：清理阿拉伯数字+点/时
+    result = result.replace(/\d{1,2}[点时]\d{0,2}[分]?/g, '')
+    // 第四轮：清理残留的孤立阿拉伯数字（时间碎片如"30"）
+    result = result.replace(/(?<![0-9])\d{1,2}(?![0-9月号日])/g, '')
+    // 第五轮：清理时段词、日期关键词（但保留周几信息）
+    result = result.replace(/凌晨|早上|上午|中午|下午|晚上|深夜|今天|明天|后天/g, '')
+    result = result.replace(/下下周[一二三四五六日天]|下周[一二三四五六日天]|本周[一二三四五六日天]/g, '')
+    return result.replace(/\s+/g, ' ').trim()
+  }
+
+  // 将中文小时数转为数字（用于原始标题匹配）
+  const toHourDigit = (s?: string): number | null => {
+    if (!s) return null
+    const arabic = toArabic(s)
+    const n = parseInt(arabic)
+    return isNaN(n) ? null : n
+  }
+
+  // === 第一阶段：周几模式（在原始标题上匹配） ===
+  // 使用字面量正则，同时支持中文数字（两点）和阿拉伯数字（1点）
+  const weekPatterns: { pattern: RegExp; handler: (m: RegExpMatchArray) => { deadline: Date; cleanPatterns: RegExp[] } }[] = [
+    {
+      pattern: /下下周([一二三四五六日天])(凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2}|[一二两三四五六七八九十]+)?[点时]?(\d{1,2}|[一二两三四五六七八九十半]+)?[分]?/,
+      handler: (m) => {
+        const targetDay = dayMap[m[1]]
+        const hour = processHour(toHourDigit(m[3]) ?? 15, m[2])
+        const minute = toHourDigit(m[4]) ?? 0
+        let daysUntil = targetDay - now.getDay()
+        if (daysUntil <= 0) daysUntil += 7
+        daysUntil += 7
+        const d = new Date(now); d.setDate(d.getDate() + daysUntil)
+        return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour, minute), cleanPatterns: [/下下周[一二三四五六日天](凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2}|[一二两三四五六七八九十]+)?[点时]?(\d{1,2}|[一二两三四五六七八九十半]+)?[分]?/] }
+      },
+    },
+    {
+      pattern: /下周([一二三四五六日天])(凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2}|[一二两三四五六七八九十]+)?[点时]?(\d{1,2}|[一二两三四五六七八九十半]+)?[分]?/,
+      handler: (m) => {
+        const targetDay = dayMap[m[1]]
+        const hour = processHour(toHourDigit(m[3]) ?? 15, m[2])
+        const minute = toHourDigit(m[4]) ?? 0
+        let daysUntil = targetDay - now.getDay()
+        if (daysUntil <= 0) daysUntil += 7
+        const d = new Date(now); d.setDate(d.getDate() + daysUntil)
+        return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour, minute), cleanPatterns: [/下周[一二三四五六日天](凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2}|[一二两三四五六七八九十]+)?[点时]?(\d{1,2}|[一二两三四五六七八九十半]+)?[分]?/] }
+      },
+    },
+    {
+      pattern: /本周([一二三四五六日天])(凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2}|[一二两三四五六七八九十]+)?[点时]?(\d{1,2}|[一二两三四五六七八九十半]+)?[分]?/,
+      handler: (m) => {
+        const targetDay = dayMap[m[1]]
+        const hour = processHour(toHourDigit(m[3]) ?? 15, m[2])
+        const minute = toHourDigit(m[4]) ?? 0
+        let daysUntil = targetDay - now.getDay()
+        if (daysUntil < 0) daysUntil += 7
+        const d = new Date(now); d.setDate(d.getDate() + daysUntil)
+        return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour, minute), cleanPatterns: [/本周[一二三四五六日天](凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2}|[一二两三四五六七八九十]+)?[点时]?(\d{1,2}|[一二两三四五六七八九十半]+)?[分]?/] }
+      },
+    },
+    // 简单周几 fallback（无具体时间）
+    { pattern: /下下周([一二三四五六日天])/, handler: (m) => {
+      const targetDay = dayMap[m[1]]
+      let daysUntil = targetDay - now.getDay()
+      if (daysUntil <= 0) daysUntil += 7
+      daysUntil += 7
+      const d = new Date(now); d.setDate(d.getDate() + daysUntil)
+      return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59), cleanPatterns: [/下下周[一二三四五六日天]/] }
+    }},
+    { pattern: /下周([一二三四五六日天])/, handler: (m) => {
+      const targetDay = dayMap[m[1]]
+      let daysUntil = targetDay - now.getDay()
+      if (daysUntil <= 0) daysUntil += 7
+      const d = new Date(now); d.setDate(d.getDate() + daysUntil)
+      return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59), cleanPatterns: [/下周[一二三四五六日天]/] }
+    }},
+    { pattern: /本周([一二三四五六日天])/, handler: (m) => {
+      const targetDay = dayMap[m[1]]
+      let daysUntil = targetDay - now.getDay()
+      if (daysUntil < 0) daysUntil += 7
+      const d = new Date(now); d.setDate(d.getDate() + daysUntil)
+      return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59), cleanPatterns: [/本周[一二三四五六日天]/] }
+    }},
+  ]
+
+  for (const { pattern, handler } of weekPatterns) {
+    const match = title.match(pattern)
+    if (match) {
+      const result = handler(match)
+      const finalTitle = clean(title, result.cleanPatterns)
+      if (!isNaN(result.deadline.getTime())) {
+        return { deadline: result.deadline, cleanTitle: finalTitle || title }
+      }
+    }
+  }
+
+  // === 第二阶段：时间模式（标准化为阿拉伯数字后匹配） ===
+  const normalized = toArabic(title)
+
+  const patterns: { pattern: RegExp; handler: (m: RegExpMatchArray) => { deadline: Date; cleanPatterns: RegExp[] } }[] = [
+    // 1. 今天 + 时间
+    {
+      pattern: /今天(凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2})[点时](\d{1,2})?[分]?/,
+      handler: (m) => {
+        const hour = processHour(parseInt(m[2]), m[1])
+        const minute = m[3] ? parseInt(m[3]) : 0
+        return { deadline: new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute), cleanPatterns: [/今天(凌晨|早上|上午|中午|下午|晚上|深夜)?\d{1,2}[点时]\d{0,2}[分]?/] }
+      },
+    },
+    // 5. 明天 + 时间
+    {
+      pattern: /明天(凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2})[点时](\d{1,2})?[分]?/,
+      handler: (m) => {
+        const hour = processHour(parseInt(m[2]), m[1])
+        const minute = m[3] ? parseInt(m[3]) : 0
+        const d = new Date(now); d.setDate(d.getDate() + 1)
+        return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour, minute), cleanPatterns: [/明天(凌晨|早上|上午|中午|下午|晚上|深夜)?\d{1,2}[点时]\d{0,2}[分]?/] }
+      },
+    },
+    // 6. 后天 + 时间
+    {
+      pattern: /后天(凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2})[点时](\d{1,2})?[分]?/,
+      handler: (m) => {
+        const hour = processHour(parseInt(m[2]), m[1])
+        const minute = m[3] ? parseInt(m[3]) : 0
+        const d = new Date(now); d.setDate(d.getDate() + 2)
+        return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour, minute), cleanPatterns: [/后天(凌晨|早上|上午|中午|下午|晚上|深夜)?\d{1,2}[点时]\d{0,2}[分]?/] }
+      },
+    },
+    // 4. X月X号 + 时间（必须在"时段+时间"和"纯时间"之前）
+    {
+      pattern: /(\d{1,2})月(\d{1,2})[号日](凌晨|早上|上午|中午|下午|晚上|深夜)?(\d{1,2})?[点时]?(\d{1,2})?[分]?/,
+      handler: (m) => {
+        const month = parseInt(m[1]) - 1
+        const day = parseInt(m[2])
+        const hour = processHour(m[4] ? parseInt(m[4]) : 15, m[3])
+        const minute = m[5] ? parseInt(m[5]) : 0
+        return { deadline: new Date(now.getFullYear(), month, day, hour, minute), cleanPatterns: [/\d{1,2}月\d{1,2}[号日](凌晨|早上|上午|中午|下午|晚上|深夜)?\d{0,2}[点时]?\d{0,2}[分]?/] }
+      },
+    },
+    // 5. 时段 + 时间（无日期前缀）
+    {
+      pattern: /(凌晨|早上|上午|中午|下午|晚上|深夜)(\d{1,2})[点时](\d{1,2})?[分]?/,
+      handler: (m) => {
+        const hour = processHour(parseInt(m[2]), m[1])
+        const minute = m[3] ? parseInt(m[3]) : 0
+        return { deadline: new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute), cleanPatterns: [/(凌晨|早上|上午|中午|下午|晚上|深夜)\d{1,2}[点时]\d{0,2}[分]?/] }
+      },
+    },
+    // 6. 纯时间
+    {
+      pattern: /(\d{1,2})[点时](\d{1,2})?[分]?/,
+      handler: (m) => {
+        const hour = processHour(parseInt(m[1]))
+        const minute = m[2] ? parseInt(m[2]) : 0
+        return { deadline: new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute), cleanPatterns: [/\d{1,2}[点时]\d{0,2}[分]?/] }
+      },
+    },
+    // 7. 今天/明天/后天（无具体时间）
+    { pattern: /今天/, handler: () => ({ deadline: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59), cleanPatterns: [/今天/] }) },
+    { pattern: /明天/, handler: () => { const d = new Date(now); d.setDate(d.getDate() + 1); return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59), cleanPatterns: [/明天/] } } },
+    { pattern: /后天/, handler: () => { const d = new Date(now); d.setDate(d.getDate() + 2); return { deadline: new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59), cleanPatterns: [/后天/] } } },
+    // 8. X月X号（无时间，fallback）
+    {
+      pattern: /(\d{1,2})月(\d{1,2})[号日]/,
+      handler: (m) => {
+        return { deadline: new Date(now.getFullYear(), parseInt(m[1]) - 1, parseInt(m[2]), 23, 59, 59), cleanPatterns: [/\d{1,2}月\d{1,2}[号日]/] }
+      },
+    },
+  ]
+
+  for (const { pattern, handler } of patterns) {
+    const match = normalized.match(pattern)
+    if (match) {
+      const result = handler(match)
+      const finalTitle = clean(title, result.cleanPatterns)
+      if (!isNaN(result.deadline.getTime())) {
+        return { deadline: result.deadline, cleanTitle: finalTitle || title }
+      }
+    }
+  }
+  return null
+}
+
+// 示例数据
+const initialTasks: Task[] = [
+  {
+    id: "1",
+    title: "提交Q4财务报表",
+    description: "整理并提交第四季度的财务报表到财务系统",
+    deadline: new Date(Date.now() + 25 * 60 * 1000), // 25分钟后（测试渐变）
+    completed: false,
+    category: "work",
+    priority: "high",
+    links: [
+      { title: "财务系统", url: "https://example.com/finance" },
+      { title: "报表模板", url: "https://example.com/template" },
+    ],
+  },
+  {
+    id: "2",
+    title: "更新项目预算表格",
+    description: "根据最新的项目进度更新预算分配表",
+    deadline: new Date(Date.now() + 5 * 60 * 60 * 1000), // 5小时后
+    completed: false,
+    category: "work",
+    priority: "medium",
+    links: [{ title: "预算表", url: "https://example.com/budget" }],
+  },
+  {
+    id: "3",
+    title: "准备考试复习资料",
+    description: "整理本学期的笔记和复习要点",
+    deadline: new Date(Date.now() + 24 * 60 * 60 * 1000), // 1天后
+    completed: false,
+    category: "study",
+    priority: "medium",
+  },
+  {
+    id: "4",
+    title: "预约健康体检",
+    description: "完成年度健康体检预约",
+    deadline: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000), // 2天后
+    completed: false,
+    category: "life",
+    priority: "low",
+  },
+  {
+    id: "5",
+    title: "整理家庭账单",
+    description: "核对本月水电费和其他账单",
+    deadline: new Date(Date.now() + 4 * 24 * 60 * 60 * 1000), // 4天后
+    completed: false,
+    category: "general",
+    priority: "medium",
+  },
+]
+
+export default function TaskManager() {
+  const [tasks, setTasks] = useState<Task[]>(initialTasks)
+  const [isManualSort, setIsManualSort] = useState(false)
+  const [draggedId, setDraggedId] = useState<string | null>(null)
+  const [overId, setOverId] = useState<string | null>(null)
+  const [timeFilter, setTimeFilter] = useState<TimeFilter>("today")
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null)
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+  const quickInputRef = useRef<HTMLTextAreaElement>(null)
+  const taskListRef = useRef<HTMLDivElement>(null)
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: {
+        distance: 8,
+      },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    })
+  )
+
+  // 获取时间范围的结束时间
+  const getTimeRangeEnd = useCallback((filter: TimeFilter): Date => {
+    const now = new Date()
+    const end = new Date(now)
+    
+    switch (filter) {
+      case "today":
+        end.setHours(23, 59, 59, 999)
+        break
+      case "week":
+        const daysUntilSunday = 7 - now.getDay()
+        end.setDate(now.getDate() + daysUntilSunday)
+        end.setHours(23, 59, 59, 999)
+        break
+      case "month":
+        end.setMonth(end.getMonth() + 1, 0)
+        end.setHours(23, 59, 59, 999)
+        break
+    }
+    return end
+  }, [])
+
+  // 按截止时间排序（默认）或保持手动顺序，并根据时间筛选
+  const sortedTasks = useMemo(() => {
+    const pending = tasks.filter((t) => !t.completed)
+    const timeRangeEnd = getTimeRangeEnd(timeFilter)
+    const now = new Date()
+
+    let filtered = pending.filter((t) => {
+      if (timeFilter === "today") {
+        const todayEnd = new Date()
+        todayEnd.setHours(23, 59, 59, 999)
+        return t.deadline <= todayEnd
+      }
+      return t.deadline <= timeRangeEnd || t.deadline < now
+    })
+
+    if (isManualSort) {
+      return filtered
+    }
+    return [...filtered].sort((a, b) => a.deadline.getTime() - b.deadline.getTime())
+  }, [tasks, isManualSort, timeFilter, getTimeRangeEnd])
+
+  const completedTasks = tasks.filter((t) => t.completed)
+
+  const handleToggle = useCallback((id: string) => {
+    setTasks((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t))
+    )
+  }, [])
+
+  const handleUpdate = useCallback((id: string, updates: Partial<Task>) => {
+    setTasks((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, ...updates } : t))
+    )
+  }, [])
+
+  const handlePostpone = useCallback((id: string, hours: number) => {
+    setTasks((prev) =>
+      prev.map((t) => {
+        if (t.id === id) {
+          const newDeadline = new Date(t.deadline)
+          newDeadline.setHours(newDeadline.getHours() + hours)
+          return { ...t, deadline: newDeadline }
+        }
+        return t
+      })
+    )
+  }, [])
+
+  const handleDelete = useCallback((id: string) => {
+    setTasks((prev) => prev.filter((t) => t.id !== id))
+  }, [])
+
+  const handleAddTask = useCallback((newTask: Omit<Task, "id" | "completed">) => {
+    const task: Task = {
+      ...newTask,
+      id: Date.now().toString(),
+      completed: false,
+    }
+    setTasks((prev) => [task, ...prev])
+  }, [])
+
+  const handleQuickAdd = useCallback(() => {
+    const textarea = quickInputRef.current
+    if (!textarea) return
+    const content = textarea.value.trim()
+    if (!content) return
+
+    const lines = content.split('\n')
+    const title = lines[0].trim()
+    const description = lines.length > 1 ? lines.slice(1).join('\n').trim() : undefined
+
+    if (!title) return
+
+    const parsed = parseTimeFromTitle(title)
+    const deadline = parsed ? parsed.deadline : getDefaultDeadline(timeFilter)
+    const finalTitle = parsed?.cleanTitle || title
+
+    const task: Task = {
+      id: Date.now().toString(),
+      title: finalTitle,
+      description,
+      deadline,
+      completed: false,
+      category: "general",
+      createdAt: new Date(),
+    }
+    setTasks((prev) => [task, ...prev])
+    textarea.value = ""
+    textarea.style.height = 'auto'
+    
+    // 创建任务后自动聚焦输入框
+    textarea.focus()
+    
+    // 高亮新任务并滚动到位置
+    setHighlightedTaskId(task.id)
+    setTimeout(() => {
+      const taskElement = document.getElementById(`task-${task.id}`)
+      if (taskElement) {
+        taskElement.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+      // 1秒后取消高亮
+      setTimeout(() => setHighlightedTaskId(null), 1000)
+    }, 100)
+  }, [timeFilter])
+
+  const handleDragStart = (event: { active: { id: string | number } }) => {
+    setDraggedId(String(event.active.id))
+  }
+
+  const handleDragOver = useCallback((event: DragOverEvent) => {
+    setOverId(event.over?.id as string || null)
+  }, [])
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    setDraggedId(null)
+    setOverId(null)
+    const { active, over } = event
+
+    if (over && active.id !== over.id) {
+      setIsManualSort(true)
+      setTasks((prev) => {
+        const pendingTasks = prev.filter((t) => !t.completed)
+        const completedTasks = prev.filter((t) => t.completed)
+
+        const oldIndex = pendingTasks.findIndex((t) => t.id === active.id)
+        const newIndex = pendingTasks.findIndex((t) => t.id === over.id)
+
+        const newPending = arrayMove(pendingTasks, oldIndex, newIndex)
+        return [...newPending, ...completedTasks]
+      })
+    }
+  }
+
+  const toggleSortMode = () => {
+    setIsManualSort((prev) => !prev)
+  }
+
+  // 键盘快捷键 + 应用启动时自动聚焦
+  useEffect(() => {
+    // 应用启动时自动聚焦输入框
+    quickInputRef.current?.focus()
+    
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Ctrl+N 聚焦输入框
+      if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
+        e.preventDefault()
+        quickInputRef.current?.focus()
+        setSelectedTaskId(null)
+        return
+      }
+      
+      // Escape 取消选择
+      if (e.key === 'Escape') {
+        quickInputRef.current?.blur()
+        setSelectedTaskId(null)
+        return
+      }
+      
+      // 如果正在输入框中输入，不处理其他快捷键
+      if (document.activeElement === quickInputRef.current) {
+        return
+      }
+      
+      // 键盘导航
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault()
+        const currentIndex = selectedTaskId ? sortedTasks.findIndex(t => t.id === selectedTaskId) : -1
+        
+        if (e.key === 'ArrowUp') {
+          const newIndex = currentIndex <= 0 ? sortedTasks.length - 1 : currentIndex - 1
+          setSelectedTaskId(sortedTasks[newIndex]?.id || null)
+        } else {
+          const newIndex = currentIndex >= sortedTasks.length - 1 ? 0 : currentIndex + 1
+          setSelectedTaskId(sortedTasks[newIndex]?.id || null)
+        }
+        return
+      }
+      
+      // Enter 编辑选中任务
+      if (e.key === 'Enter' && selectedTaskId) {
+        e.preventDefault()
+        const taskElement = document.getElementById(`task-${selectedTaskId}`)
+        if (taskElement) {
+          taskElement.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+        }
+        return
+      }
+      
+      // Delete 删除选中任务
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTaskId) {
+        e.preventDefault()
+        setTasks(prev => prev.filter(t => t.id !== selectedTaskId))
+        const currentIndex = sortedTasks.findIndex(t => t.id === selectedTaskId)
+        setSelectedTaskId(sortedTasks[currentIndex + 1]?.id || sortedTasks[currentIndex - 1]?.id || null)
+        return
+      }
+      
+      // Space 切换完成状态
+      if (e.key === ' ' && selectedTaskId) {
+        e.preventDefault()
+        handleToggle(selectedTaskId)
+        return
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  return (
+    <div className="space-y-6">
+      {/* 时间筛选标签 */}
+      <div className="inline-flex items-center gap-1 rounded-xl bg-secondary/50 p-1 border border-border/50">
+          <Button
+            variant={timeFilter === "today" ? "default" : "ghost"}
+            size="sm"
+            onClick={() => setTimeFilter("today")}
+            className={`gap-1.5 rounded-lg ${
+              timeFilter === "today" 
+                ? "bg-primary text-primary-foreground shadow-sm" 
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Calendar className="h-4 w-4" />
+            今日
+          </Button>
+          <Button
+            variant={timeFilter === "week" ? "default" : "ghost"}
+            size="sm"
+            onClick={() => setTimeFilter("week")}
+            className={`gap-1.5 rounded-lg ${
+              timeFilter === "week" 
+                ? "bg-primary text-primary-foreground shadow-sm" 
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <CalendarDays className="h-4 w-4" />
+            本周
+          </Button>
+          <Button
+            variant={timeFilter === "month" ? "default" : "ghost"}
+            size="sm"
+            onClick={() => setTimeFilter("month")}
+            className={`gap-1.5 rounded-lg ${
+              timeFilter === "month" 
+                ? "bg-primary text-primary-foreground shadow-sm" 
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <CalendarRange className="h-4 w-4" />
+            本月
+          </Button>
+        </div>
+
+      {/* 待处理任务列表 */}
+      <div>
+        <div className="mb-4 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-primary" />
+            <h2 className="text-sm font-semibold tracking-tight text-foreground">
+              待处理任务
+            </h2>
+          </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={toggleSortMode}
+              className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <ArrowUpDown className="h-3.5 w-3.5" />
+              {isManualSort ? "手动排序" : "按时间排序"}
+            </Button>
+          </div>
+
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          onDragStart={handleDragStart}
+          onDragOver={handleDragOver}
+          onDragEnd={handleDragEnd}
+        >
+          <SortableContext
+            items={sortedTasks.map((t) => t.id)}
+            strategy={verticalListSortingStrategy}
+          >
+            <div className="space-y-2.5" ref={taskListRef}>
+              <AnimatePresence mode="popLayout">
+                {sortedTasks.length > 0 ? (
+                  sortedTasks.map((task) => (
+                    <TaskCard
+                      key={task.id}
+                      task={task}
+                      onToggle={handleToggle}
+                      onUpdate={handleUpdate}
+                      onPostpone={handlePostpone}
+                      isDragging={draggedId === task.id}
+                      isOver={overId === task.id}
+                      isHighlighted={highlightedTaskId === task.id}
+                      isSelected={selectedTaskId === task.id}
+                      onDelete={handleDelete}
+                    />
+                  ))
+                ) : (
+                  <div className="rounded-xl border border-border/50 bg-card/50 p-8 text-center backdrop-blur-sm">
+                    <p className="text-sm text-muted-foreground">暂无任务</p>
+                    <p className="text-xs text-muted-foreground/50 mt-1">按 Ctrl+N 添加</p>
+                  </div>
+                )}
+              </AnimatePresence>
+
+              {/* 快速添加任务输入框 */}
+              <div className="mt-2">
+                <div className="flex items-start gap-2 rounded-xl border border-dashed border-border/50 bg-card/30 px-3 py-2 transition-colors hover:border-border/80 hover:bg-card/50">
+                  <Plus className="h-4 w-4 text-muted-foreground/50 shrink-0 mt-0.5" />
+                  <textarea
+                    ref={quickInputRef}
+                    placeholder="+ 添加新任务，Enter 确认 · Ctrl+Enter 换行"
+                    className="flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none resize-none min-h-[24px] max-h-[120px] overflow-y-auto"
+                    rows={1}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        if (e.ctrlKey || e.metaKey) {
+                          e.preventDefault()
+                          const ta = e.target as HTMLTextAreaElement
+                          const start = ta.selectionStart
+                          const v = ta.value
+                          ta.value = v.substring(0, start) + '\n' + v.substring(ta.selectionEnd)
+                          ta.selectionStart = ta.selectionEnd = start + 1
+                          ta.style.height = 'auto'
+                          ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'
+                        } else {
+                          e.preventDefault()
+                          handleQuickAdd()
+                        }
+                      }
+                    }}
+                    onInput={(e) => {
+                      const ta = e.target as HTMLTextAreaElement
+                      ta.style.height = 'auto'
+                      ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </SortableContext>
+
+          {/* 拖动轨迹预览 */}
+          <DragOverlay>
+            {draggedId ? (
+              <div className="rounded-xl bg-card p-3 shadow-2xl opacity-90">
+                <div className="flex items-center gap-2">
+                  <div className="h-5 w-5 rounded-full border-2 border-muted-foreground/30" />
+                  <span className="text-sm font-medium">
+                    {sortedTasks.find(t => t.id === draggedId)?.title}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+          </DragOverlay>
+        </DndContext>
+      </div>
+
+      {/* 已完成任务折叠区 */}
+      <CompletedTasks tasks={completedTasks} onToggle={handleToggle} />
+
+      {/* 任务统计信息 */}
+      <div className="text-center text-xs text-muted-foreground/50 pt-2">
+        {(() => {
+          const total = tasks.length
+          const completed = tasks.filter(t => t.completed).length
+          const pending = total - completed
+          if (total === 0) return null
+          return `共 ${total} 项任务 · ${completed} 已完成 · ${pending} 待处理`
+        })()}
+      </div>
+    </div>
+  )
+}
