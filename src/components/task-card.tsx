@@ -156,6 +156,8 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
   const [editTitle, setEditTitle] = useState(task.title)
   const [previewImage, setPreviewImage] = useState<string | null>(null)
   const [isHovered, setIsHovered] = useState(false)
+  const [showPreview, setShowPreview] = useState(false)
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const titleInputRef = useRef<HTMLInputElement>(null)
   const clickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -253,6 +255,36 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
     input.click()
   }, [task.id, task.images, onUpdate])
 
+  const renderRight = () => (
+    <>
+      {task.links && task.links.length > 0 && (
+        task.links.length === 1 ? (
+          <Button variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); open(task.links![0].url) }}
+            className="h-4 w-4 p-0 text-muted-foreground/50 hover:text-primary shrink-0"><ExternalLink className="h-1.5 w-1.5" /></Button>
+        ) : (
+          <DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="sm" onClick={(e) => e.stopPropagation()}
+            className="h-4 gap-0.5 px-0.5 text-[10px] text-muted-foreground/50 hover:text-primary shrink-0"><LinkIcon className="h-1.5 w-1.5" /><span>{task.links.length}</span></Button></DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="bg-popover/95 backdrop-blur-xl">
+              {task.links.map((l, i) => (<DropdownMenuItem key={i} onClick={(e) => { e.stopPropagation(); open(l.url) }}><ExternalLink className="mr-2 h-3 w-3" />{l.title}</DropdownMenuItem>))}
+            </DropdownMenuContent></DropdownMenu>
+        )
+      )}
+      <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
+        <PopoverTrigger asChild><button onClick={(e) => e.stopPropagation()} className={cn("flex items-center gap-0.5 text-[10px] transition-colors shrink-0",
+          task.completed ? "text-muted-foreground/50" : timeInfo.status === "overdue" ? "text-destructive font-medium" : timeInfo.status === "urgent" ? "text-destructive font-medium" : timeInfo.status === "temporary" ? "text-orange-500" : "text-muted-foreground/60 hover:text-foreground")}>
+          <AlarmClock className="h-2.5 w-2.5" /><span className="truncate max-w-[120px]">{timeInfo.displayText}</span></button></PopoverTrigger>
+        <PopoverContent className="w-72 p-4 bg-popover/95 backdrop-blur-xl" align="end" onClick={(e) => e.stopPropagation()}><div className="space-y-3"><p className="text-sm font-medium text-foreground">调整时间</p>
+          <Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} onChange={handleDeadlineChange} className="text-sm" />
+          {!task.completed && (<div className="grid grid-cols-3 gap-2">
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 0.5); setIsEditingDeadline(false) }}>+30分钟</Button>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 1); setIsEditingDeadline(false) }}>+1小时</Button>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 2); setIsEditingDeadline(false) }}>+2小时</Button>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 24); setIsEditingDeadline(false) }}>+明天</Button>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 72); setIsEditingDeadline(false) }}>+3天</Button></div>)}
+        </div></PopoverContent></Popover>
+    </>
+  )
+
   return (
     <>
     <ContextMenu onOpenChange={setContextMenuOpen}>
@@ -267,9 +299,10 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             y: 0,
             scale: isDragging ? 0.98 : 1,
           }}
-          exit={{ opacity: 0, scale: 0.9 }}
+          exit={{ opacity: 0, scale: 0.95, transition: { duration: 0.15 } }}
           transition={{
             opacity: { duration: 0.3 },
+            scale: { duration: 0.2 },
             layout: {
               type: "spring",
               stiffness: 300,
@@ -292,8 +325,8 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             if (clickTimerRef.current) { clearTimeout(clickTimerRef.current); clickTimerRef.current = null }
             setShowDetail(true)
           }}
-          onMouseEnter={() => setIsHovered(true)}
-          onMouseLeave={() => setIsHovered(false)}
+          onMouseEnter={() => { setIsHovered(true); hoverTimerRef.current = setTimeout(() => setShowPreview(true), 500) }}
+          onMouseLeave={() => { setIsHovered(false); setShowPreview(false); if (hoverTimerRef.current) { clearTimeout(hoverTimerRef.current); hoverTimerRef.current = null } }}
           className={cn(
             "group relative overflow-hidden rounded-xl border border-transparent bg-card px-3 py-2.5 shadow-sm backdrop-blur-sm transition-all duration-300 hover:shadow-md hover:border-border/50",
             !task.completed && "cursor-pointer",
@@ -309,6 +342,22 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             <div className="absolute left-0 top-1 bottom-1 w-0.5 rounded-full bg-destructive/50" />
           )}
 
+          {/* 悬停预览浮层 */}
+          {showPreview && (task.description || (task.images && task.images.length > 0) || (task.links && task.links.length > 0)) && (
+            <div className="absolute left-full top-0 ml-2 w-60 bg-popover/95 backdrop-blur-xl shadow-lg border border-border rounded-lg p-3 z-50 pointer-events-none">
+              <div className="space-y-2 text-xs">
+                {task.description && <p className="text-muted-foreground leading-relaxed">{task.description}</p>}
+                {task.images && task.images.length > 0 && (
+                  <div className="flex gap-1">{task.images.slice(0, 3).map((img, i) => <img key={i} src={img} className="w-12 h-12 rounded-md object-cover border border-border/50" />)}</div>
+                )}
+                {task.links && task.links.length > 0 && (
+                  <div>{task.links.map((l, i) => <p key={i} className="text-primary truncate text-[11px]">· {l.title}</p>)}</div>
+                )}
+                {task.createdAt && <p className="text-muted-foreground/50 text-[10px]">创建：{task.createdAt.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</p>}
+              </div>
+            </div>
+          )}
+
           <div className="relative flex items-center gap-2">
             {/* 拖拽手柄 */}
             <div {...attributes} {...listeners}
@@ -322,17 +371,20 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             </div>
 
             {/* 复选框 */}
-            <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+            <motion.div
+              className="shrink-0" onClick={(e) => e.stopPropagation()}
+              animate={{ scale: task.completed ? [1, 1.3, 1] : 1 }}
+              transition={{ duration: 0.3, ease: "easeOut" }}
+            >
               <Checkbox
                 checked={task.completed}
                 onCheckedChange={() => onToggle(task.id)}
                 className="h-4 w-4 rounded-full border-2 border-muted-foreground/30 data-[state=checked]:border-primary data-[state=checked]:bg-primary"
               />
-            </div>
+            </motion.div>
 
             {/* 主体内容 */}
             <div className="min-w-0 flex-1">
-              {/* 第一行：标题 */}
               {isEditingTitle ? (
                 <input
                   ref={titleInputRef} type="text" value={editTitle}
@@ -349,81 +401,18 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                   onClick={(e) => e.stopPropagation()}
                   className="h-5 w-full bg-background px-1 text-sm font-medium text-foreground border border-primary rounded focus:outline-none focus:ring-1 focus:ring-primary/50"
                 />
-              ) : (
-                <h3 className={cn(
-                  "text-sm font-medium text-foreground truncate select-none",
-                  task.completed && "text-muted-foreground line-through"
-                )}>{task.title}</h3>
-              )}
-
-              {/* 第二行：描述（左）+ 链接&时间（右） */}
-              {!isEditingTitle && (
-                <div className="flex items-center justify-between gap-2 mt-0.5">
-                  {task.description ? (
+              ) : task.description ? (
+                <>
+                  <h3 className={cn("text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")}>{task.title}</h3>
+                  <div className="flex items-center justify-between gap-2 mt-0.5">
                     <p className="text-[11px] text-muted-foreground/60 truncate flex-1">{task.description}</p>
-                  ) : (
-                    <div className="flex-1" />
-                  )}
-                  <div className="shrink-0 flex items-center gap-1">
-                    {task.links && task.links.length > 0 && (
-                      task.links.length === 1 ? (
-                        <Button variant="ghost" size="sm"
-                          onClick={(e) => { e.stopPropagation(); open(task.links![0].url) }}
-                          className="h-4 w-4 p-0 text-muted-foreground/50 hover:text-primary shrink-0"
-                        ><ExternalLink className="h-1.5 w-1.5" /></Button>
-                      ) : (
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="sm"
-                              onClick={(e) => e.stopPropagation()}
-                              className="h-4 gap-0.5 px-0.5 text-[10px] text-muted-foreground/50 hover:text-primary shrink-0"
-                            ><LinkIcon className="h-1.5 w-1.5" /><span>{task.links.length}</span></Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end" className="bg-popover/95 backdrop-blur-xl">
-                            {task.links.map((link, index) => (
-                              <DropdownMenuItem key={index} onClick={(e) => { e.stopPropagation(); open(link.url) }}>
-                                <ExternalLink className="mr-2 h-3 w-3" />{link.title}
-                              </DropdownMenuItem>
-                            ))}
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      )
-                    )}
-
-                    <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
-                      <PopoverTrigger asChild>
-                        <button
-                          onClick={(e) => e.stopPropagation()}
-                          className={cn(
-                            "flex items-center gap-0.5 text-[10px] transition-colors shrink-0",
-                            task.completed ? "text-muted-foreground/50" :
-                            timeInfo.status === "overdue" ? "text-destructive font-medium" :
-                            timeInfo.status === "urgent" ? "text-destructive font-medium" :
-                            timeInfo.status === "temporary" ? "text-orange-500" :
-                            "text-muted-foreground/60 hover:text-foreground"
-                          )}
-                        >
-                          <AlarmClock className="h-2.5 w-2.5" />
-                          <span className="truncate max-w-[120px]">{timeInfo.displayText}</span>
-                        </button>
-                      </PopoverTrigger>
-                      <PopoverContent className="w-72 p-4 bg-popover/95 backdrop-blur-xl" align="end" onClick={(e) => e.stopPropagation()}>
-                        <div className="space-y-3">
-                          <p className="text-sm font-medium text-foreground">调整时间</p>
-                          <Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} onChange={handleDeadlineChange} className="text-sm" />
-                          {!task.completed && (
-                            <div className="grid grid-cols-3 gap-2">
-                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 0.5); setIsEditingDeadline(false) }}>+30分钟</Button>
-                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 1); setIsEditingDeadline(false) }}>+1小时</Button>
-                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 2); setIsEditingDeadline(false) }}>+2小时</Button>
-                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 24); setIsEditingDeadline(false) }}>+明天</Button>
-                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 72); setIsEditingDeadline(false) }}>+3天</Button>
-                            </div>
-                          )}
-                        </div>
-                      </PopoverContent>
-                    </Popover>
+                    <div className="shrink-0 flex items-center gap-1">{renderRight()}</div>
                   </div>
+                </>
+              ) : (
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className={cn("text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")}>{task.title}</h3>
+                  <div className="shrink-0 flex items-center gap-1">{renderRight()}</div>
                 </div>
               )}
             </div>
