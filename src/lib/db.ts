@@ -123,6 +123,11 @@ export async function saveClipboardItem(item: ClipboardItem): Promise<void> {
   )
 }
 
+export async function deleteClipboardItem(id: string): Promise<void> {
+  const d = await getDb()
+  await d.execute("DELETE FROM clipboard_items WHERE id = $1", [id])
+}
+
 export async function saveAllClipboard(items: ClipboardItem[]): Promise<void> {
   const d = await getDb()
   await d.execute("DELETE FROM clipboard_items")

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import {
   Copy,
@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react"
 import { listen } from "@tauri-apps/api/event"
+import { loadClipboard, saveClipboardItem, deleteClipboardItem } from "@/lib/db"
 import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -93,40 +94,62 @@ export function ClipboardHistory() {
   const [searchQuery, setSearchQuery] = useState("")
   const [filterType, setFilterType] = useState<ClipboardItem["type"] | "all">("all")
   const [previewImage, setPreviewImage] = useState<string | null>(null)
+  const [dbLoaded, setDbLoaded] = useState(false)
 
-  const addTextItem = useCallback((content: string) => {
-    if (!content.trim()) return
-    setItems((prev) => {
-      const exists = prev.some((item) => item.content === content)
-      if (exists) return prev
-      const newItem: ClipboardItem = {
-        id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
-        content,
-        type: detectTextType(content),
-        timestamp: new Date(),
-        pinned: false,
+  // 从数据库加载
+  useEffect(() => {
+    loadClipboard().then(data => {
+      if (data.length > 0) {
+        setItems(data.map(item => ({
+          ...item,
+          timestamp: new Date(item.timestamp),
+          pinned: item.pinned,
+        })))
       }
-      const next = [newItem, ...prev]
-      if (next.length > 200) next.length = 200
-      return next
+      setDbLoaded(true)
+    }).catch((e) => {
+      console.error("Clipboard DB load failed:", e)
+      setDbLoaded(true)
     })
   }, [])
 
-  const addImageItem = useCallback((dataUrl: string) => {
+  const addTextItem = useCallback((content: string) => {
+    if (!content.trim()) return
+    const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
+    const newItem: ClipboardItem = {
+      id,
+      content,
+      type: detectTextType(content),
+      timestamp: new Date(),
+      pinned: false,
+    }
     setItems((prev) => {
-      const exists = prev.some((item) => item.content === dataUrl)
+      const exists = prev.some((item) => item.content === content)
       if (exists) return prev
-      const newItem: ClipboardItem = {
-        id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
-        content: dataUrl,
-        type: "image",
-        timestamp: new Date(),
-        pinned: false,
-      }
       const next = [newItem, ...prev]
       if (next.length > 200) next.length = 200
       return next
     })
+    saveClipboardItem({ ...newItem, timestamp: newItem.timestamp.getTime() }).catch(() => {})
+  }, [])
+
+  const addImageItem = useCallback((dataUrl: string) => {
+    const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
+    const newItem: ClipboardItem = {
+      id,
+      content: dataUrl,
+      type: "image",
+      timestamp: new Date(),
+      pinned: false,
+    }
+    setItems((prev) => {
+      const exists = prev.some((item) => item.content === dataUrl)
+      if (exists) return prev
+      const next = [newItem, ...prev]
+      if (next.length > 200) next.length = 200
+      return next
+    })
+    saveClipboardItem({ ...newItem, timestamp: newItem.timestamp.getTime() }).catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -170,11 +193,19 @@ export function ClipboardHistory() {
 
   const handleDelete = (id: string) => {
     setItems((prev) => prev.filter((item) => item.id !== id))
+    deleteClipboardItem(id).catch(() => {})
   }
 
   const handleTogglePin = (id: string) => {
     setItems((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, pinned: !item.pinned } : item))
+      prev.map((item) => {
+        if (item.id === id) {
+          const updated = { ...item, pinned: !item.pinned }
+          saveClipboardItem({ ...updated, timestamp: updated.timestamp.getTime() }).catch(() => {})
+          return updated
+        }
+        return item
+      })
     )
   }
 

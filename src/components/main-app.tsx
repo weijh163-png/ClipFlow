@@ -1,4 +1,4 @@
-import { useState, useRef } from "react"
+import { useState } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import {
   ClipboardList,
@@ -13,6 +13,8 @@ import {
   ChevronDown,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
+import { save, open } from "@tauri-apps/plugin-dialog"
+import { writeTextFile, readTextFile } from "@tauri-apps/plugin-fs"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { ClipboardHistory } from "@/components/clipboard-history"
@@ -27,7 +29,6 @@ export default function MainApp() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [skinOpen, setSkinOpen] = useState(false)
   const { theme, setTheme } = useTheme()
-  const fileInputRef = useRef<HTMLInputElement>(null)
 
   const themeColors: Record<ThemeName, string> = {
     light: "bg-slate-100 ring-slate-400",
@@ -40,20 +41,21 @@ export default function MainApp() {
   }
 
   const handleExport = async () => {
+    const filePath = await save({
+      defaultPath: `backup-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    })
+    if (!filePath) return
     const json = await exportAllData()
-    const blob = new Blob([json], { type: "application/json" })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement("a")
-    a.href = url
-    a.download = `backup-${new Date().toISOString().slice(0, 10)}.json`
-    a.click()
-    URL.revokeObjectURL(url)
+    await writeTextFile(filePath, json)
   }
 
-  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-    const text = await file.text()
+  const handleImport = async () => {
+    const filePath = await open({
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    })
+    if (!filePath) return
+    const text = await readTextFile(filePath as string)
     await importAllData(text)
     window.location.reload()
   }
@@ -139,10 +141,9 @@ export default function MainApp() {
                 <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={handleExport}>
                   <Download className="h-4 w-4" />导出数据
                 </Button>
-                <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={() => fileInputRef.current?.click()}>
+                <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={handleImport}>
                   <Upload className="h-4 w-4" />导入数据
                 </Button>
-                <input ref={fileInputRef} type="file" accept=".json" className="hidden" onChange={handleImport} />
                 <p className="text-[10px] text-muted-foreground/50">换电脑时可用导出/导入迁移数据</p>
               </div>
             </SheetContent>
