@@ -39,6 +39,7 @@ import {
   Bell,
   X,
 } from "lucide-react"
+import { EditTaskDialog } from "./edit-task-dialog"
 import { cn } from "@/lib/utils"
 
 export interface Task {
@@ -449,59 +450,9 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
     </ContextMenu>
 
     {/* 编辑任务弹窗 */}
-    <Dialog open={showDetail} onOpenChange={setShowDetail}>
-      <DialogContent className="max-w-md">
-        <DialogHeader><DialogTitle>编辑任务</DialogTitle></DialogHeader>
-        <div className="space-y-4 py-4">
-          <div className="space-y-2"><Label>任务标题</Label><Input defaultValue={task.title} autoFocus id={`task-title-${task.id}`} /></div>
-          <div className="space-y-2"><Label>描述</Label><Textarea defaultValue={task.description || ""} placeholder="添加描述..." id={`task-desc-${task.id}`} /></div>
-          <div className="space-y-2"><Label>截止时间</Label><Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} id={`task-deadline-${task.id}`} /></div>
-          <div className="space-y-2">
-            <Label>分类</Label>
-            <Select value={task.category} onValueChange={(value) => onUpdate(task.id, { category: value as Task["category"] })}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="work">工作</SelectItem><SelectItem value="life">生活</SelectItem>
-                <SelectItem value="study">学习</SelectItem><SelectItem value="general">通用</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="space-y-2">
-            <Label>优先级</Label>
-            <Select value={task.priority || "medium"} onValueChange={(value) => onUpdate(task.id, { priority: value as Task["priority"] })}>
-              <SelectTrigger><SelectValue /></SelectTrigger>
-              <SelectContent><SelectItem value="high">高</SelectItem><SelectItem value="medium">中</SelectItem><SelectItem value="low">低</SelectItem></SelectContent>
-            </Select>
-          </div>
-          {task.images && task.images.length > 0 && (
-            <div className="space-y-2">
-              <Label>附件图片</Label>
-              <div className="grid grid-cols-3 gap-2">
-                {task.images.map((img, index) => (
-                  <img key={index} src={img} alt={`图片${index + 1}`}
-                    className="rounded-lg border border-border/50 w-full h-20 object-cover cursor-pointer hover:opacity-80"
-                    onClick={() => setPreviewImage(img)} />
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-        <div className="flex justify-end gap-2">
-          <Button variant="outline" onClick={() => setShowDetail(false)}>取消</Button>
-          <Button onClick={() => {
-            const ti = document.getElementById(`task-title-${task.id}`) as HTMLInputElement
-            const di = document.getElementById(`task-desc-${task.id}`) as HTMLTextAreaElement
-            const dli = document.getElementById(`task-deadline-${task.id}`) as HTMLInputElement
-            const u: Partial<Task> = {}
-            if (ti?.value) u.title = ti.value
-            u.description = di?.value || ""
-            if (dli?.value) { const nd = new Date(dli.value); if (!isNaN(nd.getTime())) u.deadline = nd }
-            onUpdate(task.id, u)
-            setShowDetail(false)
-          }}>保存</Button>
-        </div>
-      </DialogContent>
-    </Dialog>
+    <EditTaskDialog task={task} open={showDetail} onClose={() => setShowDetail(false)} onUpdate={onUpdate}
+      images={task.images} setPreviewImage={setPreviewImage} />
+
 
     {/* 图片管理弹窗 */}
     <Dialog open={showImageMenu} onOpenChange={setShowImageMenu}>
