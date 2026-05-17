@@ -857,7 +857,7 @@ export default function TaskManager() {
           <div className="flex items-start gap-2 rounded-xl border border-dashed border-border/50 bg-card/30 px-3 py-2 transition-colors hover:border-border/80 hover:bg-card/50">
             <Plus className="h-4 w-4 text-muted-foreground/50 shrink-0 mt-0.5" />
             <textarea ref={quickInputRef}
-              placeholder="+ 添加新任务，Enter 确认 · Ctrl+Enter 换行"
+              placeholder="添加新任务，Enter 确认 · Ctrl+Enter 换行"
               className="flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none resize-none min-h-[24px] max-h-[120px] overflow-y-auto"
               rows={1}
               onKeyDown={(e) => {

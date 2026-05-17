@@ -144,45 +144,29 @@ export default function MainApp() {
                   设置
                 </SheetTitle>
               </SheetHeader>
-              <div className="mt-6 space-y-2">
-                <p className="text-xs text-muted-foreground">外观</p>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="w-full justify-start gap-2"
-                  onClick={() => setSkinOpen(!skinOpen)}
-                >
-                  <Palette className="h-4 w-4" />
-                  换肤
-                  <span className="flex-1 text-left text-xs text-muted-foreground">{themes[theme].name}</span>
+              <div className="mt-3 space-y-1.5">
+                <p className="text-[11px] text-muted-foreground">外观</p>
+                <Button variant="outline" size="sm" className="w-full justify-start gap-1.5 h-7"
+                  onClick={() => setSkinOpen(!skinOpen)}>
+                  <Palette className="h-3.5 w-3.5" />
+                  <span className="flex-1 text-left text-[11px]">换肤</span>
+                  <span className="text-[10px] text-muted-foreground/60">{themes[theme].name}</span>
                   <motion.span animate={{ rotate: skinOpen ? 180 : 0 }} transition={{ duration: 0.2 }}>
-                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                    <ChevronDown className="h-3 w-3 text-muted-foreground" />
                   </motion.span>
                 </Button>
                 <AnimatePresence initial={false}>
                   {skinOpen && (
-                    <motion.div
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: "auto", opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      transition={{ duration: 0.28, ease: [0.25, 0.1, 0.25, 1] }}
-                      className="overflow-hidden"
-                    >
-                      <div className="space-y-1 pt-1">
+                    <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
+                      exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2 }} className="overflow-hidden">
+                      <div className="space-y-0.5 pt-0.5">
                         {(Object.keys(themes) as ThemeName[]).map((t) => {
                           const active = theme === t
-                          const color = themeColors[t]
                           return (
-                            <motion.button
-                              key={t}
-                              whileTap={{ scale: 0.97 }}
-                              onClick={() => setTheme(t)}
-                              className={`w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors
-                                ${active ? "bg-primary/10" : "hover:bg-secondary"}`}
-                            >
-                              <span className={`h-3.5 w-3.5 rounded-full border ${color.split(" ")[0]} ring-1 ${color.split(" ")[1] || "ring-transparent"}`} />
-                              <span className="flex-1 text-foreground">{themes[t].name}</span>
-                              {active && <Check className="h-3.5 w-3.5 text-primary" />}
+                            <motion.button key={t} whileTap={{ scale: 0.97 }} onClick={() => setTheme(t)}
+                              className={`w-full flex items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] transition-colors ${active ? "bg-primary/10" : "hover:bg-secondary"}`}>
+                              <span className="flex-1">{themes[t].name}</span>
+                              {active && <Check className="h-3 w-3 text-primary" />}
                             </motion.button>
                           )
                         })}
@@ -191,94 +175,66 @@ export default function MainApp() {
                   )}
                 </AnimatePresence>
               </div>
-              {/* 锦囊 */}
-              <div className="mt-4 space-y-2">
-                <p className="text-xs text-muted-foreground">锦囊</p>
-                <Button variant="outline" size="sm" className="w-full justify-start gap-2"
+              {/* 锦囊 + 窗口 */}
+              <div className="flex gap-1.5">
+                <Button variant="outline" size="sm" className="flex-1 justify-start gap-1.5 h-7"
                   onClick={() => setToolsOpen(!toolsOpen)}>
-                  <Wrench className="h-4 w-4" />锦囊
-                  <span className="flex-1 text-left text-xs text-muted-foreground">2件妙计</span>
-                  <motion.span animate={{ rotate: toolsOpen ? 180 : 0 }} transition={{ duration: 0.2 }}>
-                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                  </motion.span>
+                  <Wrench className="h-3.5 w-3.5" /><span className="text-[11px]">锦囊</span>
                 </Button>
-                <AnimatePresence initial={false}>
-                  {toolsOpen && (
-                    <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.28, ease: [0.25, 0.1, 0.25, 1] }}
-                      className="overflow-hidden">
-                      <div className="space-y-1 pt-1">
-                        {/* 定时关机 */}
-                        <div className="rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
-                          <div className="flex items-center gap-2 mb-2">
-                            <Power className="h-4 w-4 text-orange-500" />
-                            <span className="text-sm font-medium">定时关机</span>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <input type="datetime-local" value={shutdownTime}
-                              onFocus={e => { if (!shutdownTime) { const now = new Date(); setShutdownTime(now.getFullYear() + '-' + String(now.getMonth()+1).padStart(2,'0') + '-' + String(now.getDate()).padStart(2,'0') + 'T' + String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0')) }}}
-                              onChange={e => setShutdownTime(e.target.value)}
-                              className="flex-1 bg-secondary/50 text-xs text-foreground rounded-md px-2 py-1.5 border border-border/50 outline-none focus:ring-1 focus:ring-primary/50 [color-scheme:dark]" />
-                            {shutdownScheduled ? (
-                              <Button variant="ghost" size="sm" className="h-7 text-xs text-destructive shrink-0"
-                                onClick={handleCancelShutdown}>取消</Button>
-                            ) : (
-                              <Button variant="default" size="sm" className="h-7 text-xs shrink-0"
-                                onClick={handleScheduleShutdown} disabled={!shutdownTime}>设定</Button>
-                            )}
-                          </div>
-                          {shutdownScheduled && <p className="text-[10px] text-muted-foreground mt-1.5">已设定关机时间</p>}
-                        </div>
-                        {/* 批量创建文件夹 */}
-                        <div className="rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
-                          <div className="flex items-center gap-2 mb-2">
-                            <FolderPlus className="h-4 w-4 text-blue-500" />
-                            <span className="text-sm font-medium">批量创建文件夹</span>
-                          </div>
-                          <Button variant="outline" size="sm" className="w-full text-xs"
-                            onClick={() => setBatchFolderOpen(true)}>打开工具</Button>
+                <Button variant="outline" size="sm" className="flex-1 justify-start gap-1.5 h-7"
+                  onClick={() => setWindowSettingsOpen(true)}>
+                  <Layout className="h-3.5 w-3.5" /><span className="text-[11px]">窗口</span>
+                </Button>
+              </div>
+              <AnimatePresence initial={false}>
+                {toolsOpen && (
+                  <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2 }} className="overflow-hidden">
+                    <div className="space-y-1 pt-0.5">
+                      <div className="rounded-md px-2 py-1.5 hover:bg-secondary/50 transition-colors">
+                        <div className="flex items-center gap-1.5 mb-1"><Power className="h-3 w-3 text-orange-500"/><span className="text-[11px] font-medium">定时关机</span></div>
+                        <div className="flex items-center gap-1.5">
+                          <input type="datetime-local" value={shutdownTime}
+                            onFocus={e => { if (!shutdownTime) { const now = new Date(); setShutdownTime(now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0')+'T'+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0')) }}}
+                            onChange={e => setShutdownTime(e.target.value)}
+                            className="flex-1 bg-secondary/50 text-[10px] rounded px-1.5 py-1 border border-border/50 outline-none focus:ring-1 focus:ring-primary/50 [color-scheme:dark]" />
+                          {shutdownScheduled ? (
+                            <Button variant="ghost" size="sm" className="h-6 text-[10px] text-destructive shrink-0 px-1.5" onClick={handleCancelShutdown}>取消</Button>
+                          ) : (
+                            <Button variant="default" size="sm" className="h-6 text-[10px] shrink-0 px-1.5" onClick={handleScheduleShutdown} disabled={!shutdownTime}>设定</Button>
+                          )}
                         </div>
                       </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-              {/* 窗口设置入口 */}
-              <Button variant="outline" size="sm" className="w-full justify-start gap-2 h-8" onClick={() => setWindowSettingsOpen(true)}>
-                <Layout className="h-3.5 w-3.5" /><span className="flex-1 text-left text-xs">窗口</span><span className="text-[10px] text-muted-foreground">置顶、贴纸…</span><ChevronRight className="h-3 w-3 text-muted-foreground" />
-              </Button>
+                      <div className="rounded-md px-2 py-1.5 hover:bg-secondary/50 transition-colors">
+                        <div className="flex items-center gap-1.5 mb-1"><FolderPlus className="h-3 w-3 text-blue-500"/><span className="text-[11px] font-medium">批量创建文件夹</span></div>
+                        <Button variant="outline" size="sm" className="w-full h-6 text-[10px]" onClick={() => setBatchFolderOpen(true)}>打开工具</Button>
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
               {/* 提醒 */}
-              <div className="mt-4 space-y-1">
-                <p className="text-xs text-muted-foreground px-1">提醒</p>
-                <div className="flex items-center justify-between rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
-                  <div className="flex-1 min-w-0">
-                    <span className="text-sm">税务申报自动提醒</span>
-                    <p className="text-[10px] text-muted-foreground mt-0.5 leading-tight">依据税总办最新通知，自动生成月度税务待办（离线可用）</p>
-                  </div>
-                  <Switch checked={taxAutoReminder} onCheckedChange={setTaxAutoReminder} className="ml-2 shrink-0" />
+              <div className="mt-2 space-y-0.5">
+                <div className="flex items-center justify-between rounded-md px-2 py-1 hover:bg-secondary/50 transition-colors">
+                  <span className="text-[11px]">税务申报自动提醒</span>
+                  <Switch checked={taxAutoReminder} onCheckedChange={setTaxAutoReminder} className="scale-75" />
                 </div>
-                <div className="flex items-center justify-between rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
-                  <div className="flex-1 min-w-0">
-                    <span className="text-sm">开机自动启动</span>
-                    <p className="text-[10px] text-muted-foreground mt-0.5 leading-tight">系统启动时自动打开小秘书</p>
-                  </div>
-                  <Switch checked={autoLaunch} onCheckedChange={setAutoLaunch} className="ml-2 shrink-0" />
+                <div className="flex items-center justify-between rounded-md px-2 py-1 hover:bg-secondary/50 transition-colors">
+                  <span className="text-[11px]">开机自动启动</span>
+                  <Switch checked={autoLaunch} onCheckedChange={setAutoLaunch} className="scale-75" />
                 </div>
               </div>
-              <div className="mt-4 space-y-2">
-                <p className="text-xs text-muted-foreground">数据备份</p>
-                <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={handleExport}>
-                  <Download className="h-4 w-4" />导出数据
-                </Button>
-                <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={handleImport}>
-                  <Upload className="h-4 w-4" />导入数据
-                </Button>
-                <p className="text-[10px] text-muted-foreground/50">换电脑时可用导出/导入迁移数据</p>
+              {/* 数据备份 */}
+              <div className="flex gap-1.5">
+                <Button variant="outline" size="sm" className="flex-1 h-7 text-[10px] gap-1" onClick={handleExport}>
+                  <Download className="h-3 w-3" />导出</Button>
+                <Button variant="outline" size="sm" className="flex-1 h-7 text-[10px] gap-1" onClick={handleImport}>
+                  <Upload className="h-3 w-3" />导入</Button>
               </div>
-              <div className="mt-4 pt-4 border-t border-border/50">
-                <Button variant="ghost" size="sm" className="w-full justify-start gap-2 text-muted-foreground hover:text-foreground"
+              <div className="pt-2 border-t border-border/50">
+                <Button variant="ghost" size="sm" className="w-full justify-start gap-1.5 h-7 text-[11px] text-muted-foreground hover:text-foreground"
                   onClick={() => setAboutOpen(true)}>
-                  <Info className="h-4 w-4" />关于 {APP_INFO.name}
+                  <Info className="h-3.5 w-3.5" />关于 {APP_INFO.name}
                 </Button>
               </div>
             </SheetContent>

@@ -72,9 +72,9 @@ export function EditTaskDialog({ task, open, onClose, onUpdate, images, setPrevi
 
   return (
     <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-md max-h-[85vh] flex flex-col">
         <DialogHeader><DialogTitle>编辑任务</DialogTitle></DialogHeader>
-        <div className="space-y-3 py-2">
+        <div className="flex-1 overflow-y-auto space-y-3 py-2 -mx-6 px-6">
           {/* 标题 */}
           <div className="space-y-1"><Label className="text-xs">任务标题</Label>
             <Input value={title} onChange={e => setTitle(e.target.value)} className="h-8 text-sm" /></div>
@@ -149,7 +149,7 @@ export function EditTaskDialog({ task, open, onClose, onUpdate, images, setPrevi
                 ))}</div></div>
           )}
         </div>
-        <div className="flex justify-end gap-2 pt-1">
+        <div className="flex justify-end gap-2 pt-3 border-t border-border/50 -mx-6 px-6">
           <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
           <Button size="sm" onClick={handleSave}>保存</Button>
         </div>
