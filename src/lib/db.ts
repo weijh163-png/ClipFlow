@@ -168,6 +168,26 @@ export async function deleteClipboardItem(id: string): Promise<void> {
   await d.execute("DELETE FROM clipboard_items WHERE id = $1", [id])
 }
 
+export async function deleteClipboardItemByContent(content: string): Promise<void> {
+  const d = await getDb()
+  await d.execute("DELETE FROM clipboard_items WHERE content = $1", [content])
+}
+
+export async function checkTaskExists(title: string, links: { title: string; url: string }[] | undefined): Promise<boolean> {
+  const d = await getDb()
+  const rows: any[] = await d.select("SELECT id, links FROM tasks WHERE title = $1 AND completed = 0", [title])
+  if (rows.length === 0) return false
+  if (!links || links.length === 0) return true
+  for (const row of rows) {
+    if (row.links) {
+      try {
+        if (JSON.stringify(JSON.parse(row.links)) === JSON.stringify(links)) return true
+      } catch (_) {}
+    }
+  }
+  return false
+}
+
 export async function saveAllClipboard(items: ClipboardItem[]): Promise<void> {
   const d = await getDb()
   await d.execute("DELETE FROM clipboard_items")

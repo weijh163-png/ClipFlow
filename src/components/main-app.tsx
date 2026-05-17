@@ -74,7 +74,7 @@ export default function MainApp() {
   }
 
   const { theme, setTheme } = useTheme()
-  const { taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop } = useSettings()
+  const { taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch } = useSettings()
   const { onMouseLeave, onMouseEnter } = useEdgeAutoHide()
 
   const themeColors: Record<ThemeName, string> = {
@@ -256,6 +256,13 @@ export default function MainApp() {
                     <p className="text-[10px] text-muted-foreground mt-0.5 leading-tight">依据税总办最新通知，自动生成月度税务待办（离线可用）</p>
                   </div>
                   <Switch checked={taxAutoReminder} onCheckedChange={setTaxAutoReminder} className="ml-2 shrink-0" />
+                </div>
+                <div className="flex items-center justify-between rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
+                  <div className="flex-1 min-w-0">
+                    <span className="text-sm">开机自动启动</span>
+                    <p className="text-[10px] text-muted-foreground mt-0.5 leading-tight">系统启动时自动打开小秘书</p>
+                  </div>
+                  <Switch checked={autoLaunch} onCheckedChange={setAutoLaunch} className="ml-2 shrink-0" />
                 </div>
               </div>
               <div className="mt-4 space-y-2">
