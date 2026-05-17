@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "效率工具",
+        "title": "小秘书",
         "width": 380,
         "height": 650,
         "resizable": true,

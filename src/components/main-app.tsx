@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { motion, AnimatePresence } from "framer-motion"
+import { invoke } from "@tauri-apps/api/core"
 import {
   ClipboardList,
   CheckSquare,
@@ -12,11 +13,18 @@ import {
   Check,
   ChevronDown,
   Pin,
+  Wrench,
+  FolderPlus,
+  Power,
+  Info,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { save, open } from "@tauri-apps/plugin-dialog"
-import { writeTextFile, readTextFile } from "@tauri-apps/plugin-fs"
+import { writeTextFile, readTextFile, mkdir } from "@tauri-apps/plugin-fs"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
 import { ClipboardHistory } from "@/components/clipboard-history"
@@ -24,6 +32,8 @@ import TaskManager from "@/components/task-manager"
 import { exportAllData, importAllData } from "@/lib/db"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
 import { useSettings } from "@/lib/settings-context"
+import { AboutDialog } from "@/components/about-dialog"
+import { APP_INFO } from "@/lib/app-info"
 import { useEdgeAutoHide } from "@/hooks/use-edge-auto-hide"
 
 type ActiveModule = "clipboard" | "todo"
@@ -32,6 +42,37 @@ export default function MainApp() {
   const [activeModule, setActiveModule] = useState<ActiveModule>("todo")
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [skinOpen, setSkinOpen] = useState(false)
+  const [aboutOpen, setAboutOpen] = useState(false)
+  const [shutdownTime, setShutdownTime] = useState("")
+  const [shutdownScheduled, setShutdownScheduled] = useState(false)
+
+  const handleScheduleShutdown = async () => {
+    if (!shutdownTime) return
+    const target = new Date(shutdownTime)
+    const diffMin = Math.max(1, Math.round((target.getTime() - Date.now()) / 60000))
+    await invoke("schedule_shutdown", { minutes: diffMin })
+    setShutdownScheduled(true)
+  }
+  const handleCancelShutdown = async () => {
+    await invoke("cancel_shutdown")
+    setShutdownScheduled(false)
+    setShutdownTime("")
+  }
+  const [toolsOpen, setToolsOpen] = useState(false)
+  const [batchFolderOpen, setBatchFolderOpen] = useState(false)
+  const [folderPrefix, setFolderPrefix] = useState("")
+  const [folderCount, setFolderCount] = useState(1)
+
+  const handleBatchCreateFolders = async () => {
+    if (!folderPrefix || folderCount < 1) return
+    const path = await open({ directory: true })
+    if (!path) return
+    for (let i = 1; i <= folderCount; i++) {
+      try { await mkdir(`${path}/${folderPrefix}${i}`) } catch (_) {}
+    }
+    setBatchFolderOpen(false); setFolderPrefix(""); setFolderCount(1)
+  }
+
   const { theme, setTheme } = useTheme()
   const { taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop } = useSettings()
   const { onMouseLeave, onMouseEnter } = useEdgeAutoHide()
@@ -76,7 +117,7 @@ export default function MainApp() {
       >
         <div className="flex items-center gap-2">
           <Sparkles className="h-3.5 w-3.5 text-primary" />
-          <span className="text-xs font-medium text-foreground">效率工具</span>
+          <span className="text-xs font-medium text-foreground">小秘书</span>
         </div>
         <div className="flex items-center gap-0.5">
           {/* 窗口置顶 */}
@@ -154,6 +195,59 @@ export default function MainApp() {
                   )}
                 </AnimatePresence>
               </div>
+              {/* 锦囊 */}
+              <div className="mt-4 space-y-2">
+                <p className="text-xs text-muted-foreground">锦囊</p>
+                <Button variant="outline" size="sm" className="w-full justify-start gap-2"
+                  onClick={() => setToolsOpen(!toolsOpen)}>
+                  <Wrench className="h-4 w-4" />锦囊
+                  <span className="flex-1 text-left text-xs text-muted-foreground">2件妙计</span>
+                  <motion.span animate={{ rotate: toolsOpen ? 180 : 0 }} transition={{ duration: 0.2 }}>
+                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                  </motion.span>
+                </Button>
+                <AnimatePresence initial={false}>
+                  {toolsOpen && (
+                    <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
+                      exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.28, ease: [0.25, 0.1, 0.25, 1] }}
+                      className="overflow-hidden">
+                      <div className="space-y-1 pt-1">
+                        {/* 定时关机 */}
+                        <div className="rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
+                          <div className="flex items-center gap-2 mb-2">
+                            <Power className="h-4 w-4 text-orange-500" />
+                            <span className="text-sm font-medium">定时关机</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input type="datetime-local" value={shutdownTime}
+                              onFocus={e => { if (!shutdownTime) { const now = new Date(); setShutdownTime(now.getFullYear() + '-' + String(now.getMonth()+1).padStart(2,'0') + '-' + String(now.getDate()).padStart(2,'0') + 'T' + String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0')) }}}
+                              onChange={e => setShutdownTime(e.target.value)}
+                              className="flex-1 bg-secondary/50 text-xs text-foreground rounded-md px-2 py-1.5 border border-border/50 outline-none focus:ring-1 focus:ring-primary/50 [color-scheme:dark]" />
+                            {shutdownScheduled ? (
+                              <Button variant="ghost" size="sm" className="h-7 text-xs text-destructive shrink-0"
+                                onClick={handleCancelShutdown}>取消</Button>
+                            ) : (
+                              <Button variant="default" size="sm" className="h-7 text-xs shrink-0"
+                                onClick={handleScheduleShutdown} disabled={!shutdownTime}>设定</Button>
+                            )}
+                          </div>
+                          {shutdownScheduled && <p className="text-[10px] text-muted-foreground mt-1.5">已设定关机时间</p>}
+                        </div>
+                        {/* 批量创建文件夹 */}
+                        <div className="rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
+                          <div className="flex items-center gap-2 mb-2">
+                            <FolderPlus className="h-4 w-4 text-blue-500" />
+                            <span className="text-sm font-medium">批量创建文件夹</span>
+                          </div>
+                          <Button variant="outline" size="sm" className="w-full text-xs"
+                            onClick={() => setBatchFolderOpen(true)}>打开工具</Button>
+                        </div>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+              {/* 提醒 */}
               <div className="mt-4 space-y-1">
                 <p className="text-xs text-muted-foreground px-1">提醒</p>
                 <div className="flex items-center justify-between rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
@@ -173,6 +267,12 @@ export default function MainApp() {
                   <Upload className="h-4 w-4" />导入数据
                 </Button>
                 <p className="text-[10px] text-muted-foreground/50">换电脑时可用导出/导入迁移数据</p>
+              </div>
+              <div className="mt-4 pt-4 border-t border-border/50">
+                <Button variant="ghost" size="sm" className="w-full justify-start gap-2 text-muted-foreground hover:text-foreground"
+                  onClick={() => setAboutOpen(true)}>
+                  <Info className="h-4 w-4" />关于 {APP_INFO.name}
+                </Button>
               </div>
             </SheetContent>
           </Sheet>
@@ -247,6 +347,28 @@ export default function MainApp() {
           )}
         </AnimatePresence>
       </div>
+      {/* 批量创建文件夹弹窗 */}
+      <Dialog open={batchFolderOpen} onOpenChange={setBatchFolderOpen}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader><DialogTitle className="flex items-center gap-2"><FolderPlus className="h-4 w-4" />批量创建文件夹</DialogTitle></DialogHeader>
+          <div className="space-y-4 py-4">
+            <div className="space-y-2">
+              <Label>文件夹名称前缀</Label>
+              <Input placeholder="例如：项目" value={folderPrefix} onChange={e => setFolderPrefix(e.target.value)} />
+              <p className="text-[10px] text-muted-foreground">将创建：{folderPrefix || "项目"}1、{folderPrefix || "项目"}2...</p>
+            </div>
+            <div className="space-y-2">
+              <Label>创建数量</Label>
+              <Input type="number" min={1} max={100} value={folderCount} onChange={e => setFolderCount(parseInt(e.target.value) || 1)} />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setBatchFolderOpen(false)}>取消</Button>
+            <Button onClick={handleBatchCreateFolders} disabled={!folderPrefix || folderCount < 1}>选择目录并创建</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <AboutDialog open={aboutOpen} onOpenChange={setAboutOpen} />
     </div>
   )
 }
