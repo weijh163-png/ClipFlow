@@ -92,7 +92,7 @@ export async function saveAllTasks(tasks: Task[]): Promise<void> {
   for (const t of tasks) {
     const s = serializeTask(t)
     await d.execute(
-      `INSERT INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg)
+      `INSERT OR REPLACE INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg]
     )

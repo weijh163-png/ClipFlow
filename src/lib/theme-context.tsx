@@ -1,7 +1,6 @@
-
 import { createContext, useContext, useState, useEffect, ReactNode } from "react"
 
-export type ThemeName = "light" | "dark" | "midnight" | "aurora" | "sand"
+export type ThemeName = "light" | "metal" | "fresh" | "sunny" | "sand" | "forest" | "transparent"
 
 interface ThemeContextType {
   theme: ThemeName
@@ -15,21 +14,29 @@ export const themes: Record<ThemeName, { name: string; description: string }> = 
     name: "薄雾",
     description: "低饱和度灰调，极致简约",
   },
-  dark: {
-    name: "深邃黑",
-    description: "沉稳内敛，护眼舒适",
+  metal: {
+    name: "银灰",
+    description: "明亮优雅，现代简约",
   },
-  midnight: {
-    name: "午夜蓝",
-    description: "深邃优雅，科技感十足",
+  fresh: {
+    name: "清新",
+    description: "清爽明快，自然舒适",
   },
-  aurora: {
-    name: "极光绿",
-    description: "自然清新，生机盎然",
+  sunny: {
+    name: "阳光",
+    description: "温暖明亮，活力四射",
   },
   sand: {
     name: "暖沙金",
     description: "温暖柔和，复古质感",
+  },
+  forest: {
+    name: "森林",
+    description: "沉稳自然，静谧暗绿色调",
+  },
+  transparent: {
+    name: "透明",
+    description: "毛玻璃效果，轻盈通透",
   },
 }
 
@@ -48,9 +55,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (mounted) {
       localStorage.setItem("app-theme", theme)
-      // 移除所有主题类
-      document.documentElement.classList.remove("light", "dark", "midnight", "aurora", "sand")
-      // 添加当前主题类
+      document.documentElement.classList.remove(
+        "light", "metal", "fresh", "sunny", "sand", "forest", "transparent"
+      )
       document.documentElement.classList.add(theme)
     }
   }, [theme, mounted])

@@ -10,6 +10,9 @@
     "core:window:allow-start-dragging",
     "core:window:allow-close",
     "shell:allow-open",
-    "sql:default"
+    "sql:default",
+    "sql:allow-execute",
+    "sql:allow-select",
+    "sql:allow-close"
   ]
 }

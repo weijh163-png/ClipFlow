@@ -2,10 +2,12 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
-@custom-variant dark (&:is(.dark *));
-@custom-variant midnight (&:is(.midnight *));
-@custom-variant aurora (&:is(.aurora *));
+@custom-variant metal (&:is(.metal *));
+@custom-variant fresh (&:is(.fresh *));
+@custom-variant sunny (&:is(.sunny *));
 @custom-variant sand (&:is(.sand *));
+@custom-variant forest (&:is(.forest *));
+@custom-variant transparent (&:is(.transparent *));
 
 /* 薄雾灰 - 默认主题 (Apple 风格低饱和度灰调) */
 :root,
@@ -36,73 +38,73 @@
   --radius: 0.75rem;
 }
 
-/* 深邃黑 */
-.dark {
-  --background: oklch(0.13 0.004 286);
-  --foreground: oklch(0.985 0.002 247);
-  --card: oklch(0.17 0.004 286);
-  --card-foreground: oklch(0.985 0.002 247);
-  --popover: oklch(0.17 0.004 286);
-  --popover-foreground: oklch(0.985 0.002 247);
-  --primary: oklch(0.985 0.002 247);
-  --primary-foreground: oklch(0.13 0.004 286);
-  --secondary: oklch(0.22 0.005 286);
-  --secondary-foreground: oklch(0.985 0.002 247);
-  --muted: oklch(0.22 0.005 286);
-  --muted-foreground: oklch(0.65 0.01 260);
-  --accent: oklch(0.22 0.005 286);
-  --accent-foreground: oklch(0.985 0.002 247);
-  --destructive: oklch(0.45 0.2 27);
+/* 银灰 - 明亮优雅，现代简约 */
+.metal {
+  --background: oklch(0.97 0.006 260);
+  --foreground: oklch(0.25 0.008 260);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.25 0.008 260);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.25 0.008 260);
+  --primary: oklch(0.45 0.01 260);
+  --primary-foreground: oklch(0.98 0.005 260);
+  --secondary: oklch(0.94 0.005 260);
+  --secondary-foreground: oklch(0.25 0.008 260);
+  --muted: oklch(0.94 0.005 260);
+  --muted-foreground: oklch(0.5 0.015 260);
+  --accent: oklch(0.88 0.02 250);
+  --accent-foreground: oklch(0.25 0.008 260);
+  --destructive: oklch(0.55 0.22 25);
   --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(0.26 0.005 286);
-  --input: oklch(0.26 0.005 286);
-  --ring: oklch(0.5 0.01 260);
+  --border: oklch(0.88 0.005 260);
+  --input: oklch(0.88 0.005 260);
+  --ring: oklch(0.5 0.015 250);
 }
 
-/* 午夜蓝 - 深邃科技感 */
-.midnight {
-  --background: oklch(0.14 0.02 260);
-  --foreground: oklch(0.93 0.01 250);
-  --card: oklch(0.18 0.025 258);
-  --card-foreground: oklch(0.93 0.01 250);
-  --popover: oklch(0.18 0.025 258);
-  --popover-foreground: oklch(0.93 0.01 250);
-  --primary: oklch(0.65 0.2 250);
+/* 清新 - 清爽明快，浅蓝绿色调 */
+.fresh {
+  --background: oklch(0.97 0.015 220);
+  --foreground: oklch(0.25 0.04 240);
+  --card: oklch(0.99 0.006 220);
+  --card-foreground: oklch(0.25 0.04 240);
+  --popover: oklch(0.99 0.006 220);
+  --popover-foreground: oklch(0.25 0.04 240);
+  --primary: oklch(0.6 0.15 230);
   --primary-foreground: oklch(0.98 0 0);
-  --secondary: oklch(0.22 0.03 256);
-  --secondary-foreground: oklch(0.9 0.01 250);
-  --muted: oklch(0.22 0.03 256);
-  --muted-foreground: oklch(0.6 0.05 255);
-  --accent: oklch(0.55 0.18 250);
+  --secondary: oklch(0.94 0.025 225);
+  --secondary-foreground: oklch(0.3 0.05 240);
+  --muted: oklch(0.94 0.025 225);
+  --muted-foreground: oklch(0.5 0.06 230);
+  --accent: oklch(0.65 0.12 225);
   --accent-foreground: oklch(0.98 0 0);
-  --destructive: oklch(0.55 0.22 20);
-  --destructive-foreground: oklch(0.98 0 0);
-  --border: oklch(0.28 0.035 256);
-  --input: oklch(0.28 0.035 256);
-  --ring: oklch(0.65 0.2 250);
-}
-
-/* 极光绿 - 自然清新 */
-.aurora {
-  --background: oklch(0.14 0.03 160);
-  --foreground: oklch(0.95 0.02 155);
-  --card: oklch(0.18 0.035 158);
-  --card-foreground: oklch(0.95 0.02 155);
-  --popover: oklch(0.18 0.035 158);
-  --popover-foreground: oklch(0.95 0.02 155);
-  --primary: oklch(0.72 0.18 155);
-  --primary-foreground: oklch(0.15 0.03 160);
-  --secondary: oklch(0.22 0.04 158);
-  --secondary-foreground: oklch(0.9 0.02 155);
-  --muted: oklch(0.22 0.04 158);
-  --muted-foreground: oklch(0.6 0.08 155);
-  --accent: oklch(0.65 0.16 155);
-  --accent-foreground: oklch(0.15 0.03 160);
   --destructive: oklch(0.55 0.22 25);
   --destructive-foreground: oklch(0.98 0 0);
-  --border: oklch(0.28 0.045 156);
-  --input: oklch(0.28 0.045 156);
-  --ring: oklch(0.72 0.18 155);
+  --border: oklch(0.89 0.025 225);
+  --input: oklch(0.89 0.025 225);
+  --ring: oklch(0.6 0.15 230);
+}
+
+/* 阳光 - 温暖明亮，活力四射 */
+.sunny {
+  --background: oklch(0.97 0.03 90);
+  --foreground: oklch(0.3 0.06 65);
+  --card: oklch(0.99 0.018 90);
+  --card-foreground: oklch(0.3 0.06 65);
+  --popover: oklch(0.99 0.018 90);
+  --popover-foreground: oklch(0.3 0.06 65);
+  --primary: oklch(0.65 0.16 75);
+  --primary-foreground: oklch(0.98 0.01 85);
+  --secondary: oklch(0.93 0.05 85);
+  --secondary-foreground: oklch(0.35 0.07 65);
+  --muted: oklch(0.93 0.05 85);
+  --muted-foreground: oklch(0.5 0.08 75);
+  --accent: oklch(0.7 0.14 80);
+  --accent-foreground: oklch(0.98 0.01 85);
+  --destructive: oklch(0.55 0.22 25);
+  --destructive-foreground: oklch(0.98 0 0);
+  --border: oklch(0.87 0.05 85);
+  --input: oklch(0.87 0.05 85);
+  --ring: oklch(0.65 0.16 75);
 }
 
 /* 暖沙金 - 温暖复古 */
@@ -126,6 +128,56 @@
   --border: oklch(0.88 0.03 80);
   --input: oklch(0.88 0.03 80);
   --ring: oklch(0.5 0.12 55);
+}
+
+/* 透明 - 毛玻璃效果，轻盈通透 */
+.transparent {
+  --background: oklch(1 0 0 / 0.05);
+  --foreground: oklch(0.15 0 0);
+  --card: oklch(1 0 0 / 0.1);
+  --card-foreground: oklch(0.15 0 0);
+  --popover: oklch(1 0 0 / 0.15);
+  --popover-foreground: oklch(0.15 0 0);
+  --primary: oklch(0.35 0 0 / 0.8);
+  --primary-foreground: oklch(0.98 0 0);
+  --secondary: oklch(1 0 0 / 0.08);
+  --secondary-foreground: oklch(0.15 0 0);
+  --muted: oklch(1 0 0 / 0.05);
+  --muted-foreground: oklch(0.4 0 0);
+  --accent: oklch(1 0 0 / 0.12);
+  --accent-foreground: oklch(0.15 0 0);
+  --destructive: oklch(0.5 0.2 25);
+  --destructive-foreground: oklch(0.98 0 0);
+  --success: oklch(0.5 0.18 145);
+  --success-foreground: oklch(0.98 0 0);
+  --warning: oklch(0.6 0.18 75);
+  --warning-foreground: oklch(0.98 0 0);
+  --border: oklch(1 0 0 / 0.2);
+  --input: oklch(1 0 0 / 0.15);
+  --ring: oklch(0.5 0 0 / 0.5);
+}
+
+/* 森林 - 沉稳自然，静谧暗绿色调 */
+.forest {
+  --background: oklch(0.12 0.025 160);
+  --foreground: oklch(0.92 0.02 155);
+  --card: oklch(0.16 0.03 158);
+  --card-foreground: oklch(0.92 0.02 155);
+  --popover: oklch(0.16 0.03 158);
+  --popover-foreground: oklch(0.92 0.02 155);
+  --primary: oklch(0.58 0.15 155);
+  --primary-foreground: oklch(0.12 0.025 160);
+  --secondary: oklch(0.2 0.035 158);
+  --secondary-foreground: oklch(0.88 0.02 155);
+  --muted: oklch(0.2 0.035 158);
+  --muted-foreground: oklch(0.55 0.07 155);
+  --accent: oklch(0.52 0.13 155);
+  --accent-foreground: oklch(0.12 0.025 160);
+  --destructive: oklch(0.5 0.2 25);
+  --destructive-foreground: oklch(0.98 0 0);
+  --border: oklch(0.25 0.04 156);
+  --input: oklch(0.25 0.04 156);
+  --ring: oklch(0.58 0.15 155);
 }
 
 @theme inline {
@@ -169,11 +221,45 @@
     overflow: hidden;
     user-select: none;
   }
+  /* 透明主题：毛玻璃效果 */
+  .transparent body {
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+  }
+  .transparent .bg-card,
+  .transparent [class*="bg-card/"],
+  .transparent [class*="bg-card "] {
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+  .transparent .bg-popover {
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+  }
+  .transparent .bg-secondary\/50,
+  .transparent [class*="bg-secondary/"] {
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+  /* 透明主题：确保文字可读 */
+  .transparent .text-foreground,
+  .transparent .text-card-foreground,
+  .transparent .text-popover-foreground {
+    -webkit-font-smoothing: antialiased;
+  }
 }
 
 /* 平滑主题切换过渡 */
 html {
-  transition: background-color 0.3s ease, color 0.3s ease;
+  transition:
+    background-color 0.35s cubic-bezier(0.4, 0, 0.2, 1),
+    color 0.35s cubic-bezier(0.4, 0, 0.2, 1),
+    border-color 0.35s cubic-bezier(0.4, 0, 0.2, 1);
+}
+body {
+  transition:
+    background 0.35s cubic-bezier(0.4, 0, 0.2, 1),
+    background-color 0.35s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 /* 滚动条 */

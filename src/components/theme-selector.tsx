@@ -1,4 +1,3 @@
-
 import { motion } from "framer-motion"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
 import { Check } from "lucide-react"
@@ -10,29 +9,41 @@ const themePreviewColors: Record<ThemeName, { bg: string; card: string; accent: 
     accent: "bg-slate-900",
     text: "text-slate-900",
   },
-  dark: {
-    bg: "bg-zinc-950",
-    card: "bg-zinc-900",
-    accent: "bg-white",
-    text: "text-white",
+  metal: {
+    bg: "bg-slate-100",
+    card: "bg-white",
+    accent: "bg-slate-400",
+    text: "text-slate-800",
   },
-  midnight: {
-    bg: "bg-slate-950",
-    card: "bg-slate-900",
-    accent: "bg-blue-500",
-    text: "text-slate-100",
+  fresh: {
+    bg: "bg-sky-50",
+    card: "bg-sky-100",
+    accent: "bg-sky-500",
+    text: "text-sky-950",
   },
-  aurora: {
-    bg: "bg-emerald-950",
-    card: "bg-emerald-900",
-    accent: "bg-emerald-400",
-    text: "text-emerald-50",
+  sunny: {
+    bg: "bg-amber-50",
+    card: "bg-amber-100",
+    accent: "bg-amber-500",
+    text: "text-amber-950",
   },
   sand: {
     bg: "bg-amber-50",
     card: "bg-amber-100",
     accent: "bg-amber-700",
     text: "text-amber-900",
+  },
+  forest: {
+    bg: "bg-emerald-950",
+    card: "bg-emerald-900",
+    accent: "bg-emerald-500",
+    text: "text-emerald-50",
+  },
+  transparent: {
+    bg: "bg-white/10",
+    card: "bg-white/15",
+    accent: "bg-white/30",
+    text: "text-gray-900",
   },
 }
 
@@ -59,12 +70,11 @@ export function ThemeSelector() {
               whileTap={{ scale: 0.99 }}
               onClick={() => setTheme(themeName)}
               className={`relative flex items-center gap-3 rounded-xl p-3 text-left transition-all
-                ${isActive 
-                  ? "bg-primary/10 ring-2 ring-primary" 
+                ${isActive
+                  ? "bg-primary/10 ring-2 ring-primary"
                   : "bg-secondary/50 hover:bg-secondary"
                 }`}
             >
-              {/* 预览色块 */}
               <div className={`h-12 w-12 rounded-lg ${colors.bg} overflow-hidden flex-shrink-0 border border-border/50`}>
                 <div className="h-full w-full p-1.5 flex flex-col gap-1">
                   <div className={`h-2 w-6 rounded-sm ${colors.accent}`} />
@@ -72,7 +82,6 @@ export function ThemeSelector() {
                 </div>
               </div>
 
-              {/* 信息 */}
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-medium text-foreground">{info.name}</span>

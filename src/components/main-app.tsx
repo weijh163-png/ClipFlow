@@ -8,21 +8,36 @@ import {
   X,
   Download,
   Upload,
+  Palette,
+  Check,
+  ChevronDown,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { ClipboardHistory } from "@/components/clipboard-history"
 import TaskManager from "@/components/task-manager"
-import { ThemeSelector } from "@/components/theme-selector"
 import { exportAllData, importAllData } from "@/lib/db"
+import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
 
 type ActiveModule = "clipboard" | "todo"
 
 export default function MainApp() {
   const [activeModule, setActiveModule] = useState<ActiveModule>("todo")
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [skinOpen, setSkinOpen] = useState(false)
+  const { theme, setTheme } = useTheme()
   const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const themeColors: Record<ThemeName, string> = {
+    light: "bg-slate-100 ring-slate-400",
+    metal: "bg-slate-200 ring-slate-400",
+    fresh: "bg-sky-200 ring-sky-400",
+    sunny: "bg-amber-200 ring-amber-400",
+    sand: "bg-amber-100 ring-amber-400",
+    forest: "bg-emerald-800 ring-emerald-500",
+    transparent: "bg-white/10 ring-white/20",
+  }
 
   const handleExport = async () => {
     const json = await exportAllData()
@@ -72,10 +87,54 @@ export default function MainApp() {
                   设置
                 </SheetTitle>
               </SheetHeader>
-              <div className="mt-4">
-                <ThemeSelector />
-              </div>
               <div className="mt-6 space-y-2">
+                <p className="text-xs text-muted-foreground">外观</p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="w-full justify-start gap-2"
+                  onClick={() => setSkinOpen(!skinOpen)}
+                >
+                  <Palette className="h-4 w-4" />
+                  换肤
+                  <span className="flex-1 text-left text-xs text-muted-foreground">{themes[theme].name}</span>
+                  <motion.span animate={{ rotate: skinOpen ? 180 : 0 }} transition={{ duration: 0.2 }}>
+                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                  </motion.span>
+                </Button>
+                <AnimatePresence initial={false}>
+                  {skinOpen && (
+                    <motion.div
+                      initial={{ height: 0, opacity: 0 }}
+                      animate={{ height: "auto", opacity: 1 }}
+                      exit={{ height: 0, opacity: 0 }}
+                      transition={{ duration: 0.28, ease: [0.25, 0.1, 0.25, 1] }}
+                      className="overflow-hidden"
+                    >
+                      <div className="space-y-1 pt-1">
+                        {(Object.keys(themes) as ThemeName[]).map((t) => {
+                          const active = theme === t
+                          const color = themeColors[t]
+                          return (
+                            <motion.button
+                              key={t}
+                              whileTap={{ scale: 0.97 }}
+                              onClick={() => setTheme(t)}
+                              className={`w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors
+                                ${active ? "bg-primary/10" : "hover:bg-secondary"}`}
+                            >
+                              <span className={`h-3.5 w-3.5 rounded-full border ${color.split(" ")[0]} ring-1 ${color.split(" ")[1] || "ring-transparent"}`} />
+                              <span className="flex-1 text-foreground">{themes[t].name}</span>
+                              {active && <Check className="h-3.5 w-3.5 text-primary" />}
+                            </motion.button>
+                          )
+                        })}
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+              <div className="mt-4 space-y-2">
                 <p className="text-xs text-muted-foreground">数据备份</p>
                 <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={handleExport}>
                   <Download className="h-4 w-4" />导出数据

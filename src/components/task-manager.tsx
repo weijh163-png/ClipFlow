@@ -20,7 +20,7 @@ import {
 } from "@dnd-kit/sortable"
 import { TaskCard, type Task } from "@/components/task-card"
 import { CompletedTasks } from "@/components/completed-tasks"
-import { loadTasks, saveTask, deleteTaskFromDb } from "@/lib/db"
+import { loadTasks, saveAllTasks, deleteTaskFromDb } from "@/lib/db"
 import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 
@@ -285,18 +285,21 @@ export default function TaskManager() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const quickInputRef = useRef<HTMLTextAreaElement>(null)
   const taskListRef = useRef<HTMLDivElement>(null)
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
   // 从数据库加载
   useEffect(() => {
-    loadTasks().then(data => { if (data.length > 0) setTasks(data); setDbLoaded(true) }).catch(() => setDbLoaded(true))
+    loadTasks().then(data => {
+      if (data.length > 0) setTasks(data)
+      setDbLoaded(true)
+    }).catch((e) => {
+      console.error("DB load failed:", e)
+      setDbLoaded(true)
+    })
   }, [])
 
-  // 保存到数据库（500ms防抖）
+  // 保存到数据库（立即保存，不延时）
   useEffect(() => {
     if (!dbLoaded) return
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-    saveTimerRef.current = setTimeout(() => { tasks.forEach(t => saveTask(t).catch(() => {})) }, 500)
+    saveAllTasks(tasks).catch((e) => console.error("DB save failed:", e))
   }, [tasks, dbLoaded])
 
   const sensors = useSensors(
