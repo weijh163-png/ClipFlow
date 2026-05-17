@@ -6,8 +6,9 @@ import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { Trash2, Plus, Calendar } from "lucide-react"
+import { Trash2, Plus, Save } from "lucide-react"
 import type { Task } from "./task-card"
+import { useSettings } from "@/lib/settings-context"
 
 function formatDateTimeLocal(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0")
@@ -27,7 +28,16 @@ export function EditTaskDialog({ task, open, onClose, onUpdate, images, setPrevi
   const [isImportant, setIsImportant] = useState(task.isImportant || false)
   const [isUrgent, setIsUrgent] = useState(task.isUrgent || false)
   const [showCalendar, setShowCalendar] = useState(false)
+  const [toastMsg, setToastMsg] = useState("")
+  const { setGlobalDefaultTaxLinks } = useSettings()
   const calRef = useRef<HTMLInputElement>(null)
+
+  const saveAsDefaultTemplate = () => {
+    const valid = links.filter(l => l.title || l.url)
+    setGlobalDefaultTaxLinks(valid.length > 0 ? valid.map((l, i) => ({ id: `tmpl-${Date.now()}-${i}`, title: l.title, url: l.url })) : [])
+    setToastMsg("已成功保存为未来税务任务的默认模板")
+    setTimeout(() => setToastMsg(""), 2000)
+  }
 
   const quadrants = [
     { imp: true, urg: true, label: "重要且紧急", desc: "立即处理", activeBg: "bg-red-500/15", ring: "ring-red-500/60", dot: "bg-red-500" },
@@ -111,7 +121,14 @@ export function EditTaskDialog({ task, open, onClose, onUpdate, images, setPrevi
               })}
             </div></div>
           {/* 关联链接 */}
-          <div className="space-y-1"><Label className="text-xs">关联链接</Label>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label className="text-xs">关联链接</Label>
+              <button onClick={saveAsDefaultTemplate}
+                className="text-[10px] text-muted-foreground hover:text-primary transition-colors flex items-center gap-0.5">
+                <Save className="h-3 w-3" />设为全局默认模板
+              </button>
+            </div>
             {links.map((l, i) => (
               <div key={i} className="flex gap-1.5 items-center">
                 <Input value={l.title} onChange={e => updateLink(i, "title", e.target.value)} placeholder="名称" className="h-7 text-xs flex-[3]" />
@@ -136,6 +153,11 @@ export function EditTaskDialog({ task, open, onClose, onUpdate, images, setPrevi
           <Button variant="outline" size="sm" onClick={onClose}>取消</Button>
           <Button size="sm" onClick={handleSave}>保存</Button>
         </div>
+        {toastMsg && (
+          <div className="mt-2 text-center text-[10px] text-emerald-500 animate-in fade-in slide-in-from-bottom-1">
+            {toastMsg}
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   )

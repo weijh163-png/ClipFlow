@@ -362,7 +362,7 @@ export default function TaskManager() {
   const [viewMode, setViewMode] = useState<"list" | "quadrant">("list")
   const [quickImportant, setQuickImportant] = useState(false)
   const [quickUrgent, setQuickUrgent] = useState(false)
-  const { viewModePreference, setViewMode: persistViewMode, taxAutoReminder } = useSettings()
+  const { viewModePreference, setViewMode: persistViewMode, taxAutoReminder, globalDefaultTaxLinks } = useSettings()
 
   // 恢复视图偏好
   useEffect(() => {
@@ -392,6 +392,7 @@ export default function TaskManager() {
       setTasks(prev => [{
         id: Date.now().toString(), title: getTaxTitle(month), deadline, completed: false,
         category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId, createdAt: new Date(),
+        links: globalDefaultTaxLinks,
       }, ...prev])
     }).catch(() => {})
 
@@ -406,10 +407,35 @@ export default function TaskManager() {
           id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
           title: node.title, deadline: dl, completed: false,
           category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId: nodeKey, createdAt: new Date(),
+          links: globalDefaultTaxLinks,
         }, ...prev])
       }).catch(() => {})
     }
   }, [dbLoaded, taxAutoReminder])
+
+  // [沙盒测试] 强制生成5月税务任务
+  useEffect(() => {
+    if (!dbLoaded) return
+    const year = 2026; const month = 5
+    getTaxDeadline(year, month).then(deadline => {
+      const taxId = getTaxId(year, month)
+      setTasks(prev => {
+        if (prev.some(t => t.taxId === taxId)) return prev
+        return [{ id: "sandbox-m5-" + Date.now(), title: getTaxTitle(month), deadline, completed: false,
+          category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId, createdAt: new Date(),
+          links: globalDefaultTaxLinks }, ...prev]
+      })
+      getAnnualTaxNodes(year, month).forEach(node => {
+        setTasks(prev => {
+          if (prev.some(t => t.taxId === node.uniqueKey)) return prev
+          return [{ id: "sandbox-a5-" + Date.now() + Math.random().toString(36).slice(2,5),
+            title: node.title, deadline: getAnnualTaxDeadline(year, month, node), completed: false,
+            category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId: node.uniqueKey,
+            createdAt: new Date(), links: globalDefaultTaxLinks }, ...prev]
+        })
+      })
+    })
+  }, [dbLoaded, globalDefaultTaxLinks])
 
   // 从数据库加载
   useEffect(() => {

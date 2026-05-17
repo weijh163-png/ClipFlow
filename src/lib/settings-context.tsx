@@ -1,5 +1,13 @@
 import { createContext, useContext, useState, useEffect, ReactNode } from "react"
 
+export interface TaxLink { id: string; title: string; url: string }
+
+export const DEFAULT_TAX_LINKS: TaxLink[] = [
+  { id: "link-js", title: "江苏省电子税务局", url: "https://etax.jiangsu.chinatax.gov.cn/" },
+  { id: "link-gs", title: "甘肃省电子税务局", url: "https://etax.gansu.chinatax.gov.cn" },
+  { id: "link-qd", title: "青岛市电子税务局", url: "https://etax.qingdao.chinatax.gov.cn/portal/" },
+]
+
 interface SettingsContextType {
   showCategoryCount: boolean
   setShowCategoryCount: (v: boolean) => void
@@ -9,6 +17,8 @@ interface SettingsContextType {
   setTaxAutoReminder: (v: boolean) => void
   viewModePreference: Record<string, "list" | "quadrant">
   setViewMode: (key: string, mode: "list" | "quadrant") => void
+  globalDefaultTaxLinks: TaxLink[]
+  setGlobalDefaultTaxLinks: (links: TaxLink[]) => void
 }
 
 const SettingsContext = createContext<SettingsContextType | undefined>(undefined)
@@ -18,6 +28,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [alwaysOnTop, setAlwaysOnTop] = useState(false)
   const [taxAutoReminder, setTaxAutoReminder] = useState(true)
   const [viewModePreference, setViewModePreference] = useState<Record<string, "list" | "quadrant">>({})
+  const [globalDefaultTaxLinks, setGlobalDefaultTaxLinks] = useState<TaxLink[]>(DEFAULT_TAX_LINKS)
   const [mounted, setMounted] = useState(false)
 
   useEffect(() => {
@@ -27,10 +38,12 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     const at = get("app-always-on-top")
     const tr = get("app-tax-auto-reminder")
     const vm = get("app-view-mode-pref")
+    const gl = get("app-global-tax-links")
     if (sc !== null) setShowCategoryCount(sc === "true")
     if (at !== null) setAlwaysOnTop(at === "true")
     if (tr !== null) setTaxAutoReminder(tr === "true")
     if (vm !== null) try { setViewModePreference(JSON.parse(vm)) } catch (_) {}
+    if (gl !== null) try { setGlobalDefaultTaxLinks(JSON.parse(gl)) } catch (_) {}
   }, [])
 
   useEffect(() => { if (mounted) localStorage.setItem("app-show-category-count", String(showCategoryCount)) }, [showCategoryCount, mounted])
@@ -42,6 +55,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }, [alwaysOnTop, mounted])
   useEffect(() => { if (mounted) localStorage.setItem("app-tax-auto-reminder", String(taxAutoReminder)) }, [taxAutoReminder, mounted])
   useEffect(() => { if (mounted) localStorage.setItem("app-view-mode-pref", JSON.stringify(viewModePreference)) }, [viewModePreference, mounted])
+  useEffect(() => { if (mounted) localStorage.setItem("app-global-tax-links", JSON.stringify(globalDefaultTaxLinks)) }, [globalDefaultTaxLinks, mounted])
 
   const setViewMode = (key: string, mode: "list" | "quadrant") => {
     setViewModePreference(prev => ({ ...prev, [key]: mode }))
@@ -50,7 +64,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   if (!mounted) return null
 
   return (
-    <SettingsContext.Provider value={{ showCategoryCount, setShowCategoryCount, alwaysOnTop, setAlwaysOnTop, taxAutoReminder, setTaxAutoReminder, viewModePreference, setViewMode }}>
+    <SettingsContext.Provider value={{ showCategoryCount, setShowCategoryCount, alwaysOnTop, setAlwaysOnTop, taxAutoReminder, setTaxAutoReminder, viewModePreference, setViewMode, globalDefaultTaxLinks, setGlobalDefaultTaxLinks }}>
       {children}
     </SettingsContext.Provider>
   )
