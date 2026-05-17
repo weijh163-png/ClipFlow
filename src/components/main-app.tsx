@@ -117,7 +117,7 @@ export default function MainApp() {
       >
         <div className="flex items-center gap-2">
           <Sparkles className="h-3.5 w-3.5 text-primary" />
-          <span className="text-xs font-medium text-foreground">小秘书</span>
+          <span className="text-xs font-medium text-foreground">效率工具</span>
         </div>
         <div className="flex items-center gap-0.5">
           {/* 窗口置顶 */}
