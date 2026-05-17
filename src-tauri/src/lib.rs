@@ -61,6 +61,28 @@ fn wake_existing_instance() -> bool {
 }
 
 #[tauri::command]
+#[cfg(windows)]
+fn set_window_opacity(window: tauri::Window, opacity: f64) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowLongW, GetWindowLongW, SetLayeredWindowAttributes,
+        GWL_EXSTYLE, WS_EX_LAYERED, LWA_ALPHA,
+    };
+    let hwnd = window.hwnd().map_err(|e| format!("{}", e))?;
+    let h = hwnd.0;
+    unsafe {
+        let ex_style = GetWindowLongW(h as _, GWL_EXSTYLE) as u32;
+        SetWindowLongW(h as _, GWL_EXSTYLE, (ex_style | WS_EX_LAYERED) as _);
+        SetLayeredWindowAttributes(h as _, 0, (opacity * 255.0) as u8, LWA_ALPHA);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn set_window_opacity(_window: tauri::Window, _opacity: f64) -> Result<(), String> {
+    Ok(()) // non-Windows: no-op
+}
+
+#[tauri::command]
 fn schedule_shutdown(minutes: u32) -> Result<(), String> {
     Command::new("shutdown")
         .args(["/s", "/t", &(minutes * 60).to_string()])
@@ -92,7 +114,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(Arc::new(Mutex::new(EdgeHideState::default())))
-        .invoke_handler(tauri::generate_handler![schedule_shutdown, cancel_shutdown, set_edge_hidden])
+        .invoke_handler(tauri::generate_handler![schedule_shutdown, cancel_shutdown, set_edge_hidden, set_window_opacity])
         .setup(|app| {
             // 全局光标轮询 → 唤醒贴边隐藏的窗口
             let h = app.handle().clone();

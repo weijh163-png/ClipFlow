@@ -2,21 +2,9 @@ import { useState } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { invoke } from "@tauri-apps/api/core"
 import {
-  ClipboardList,
-  CheckSquare,
-  Settings,
-  Sparkles,
-  X,
-  Download,
-  Upload,
-  Palette,
-  Check,
-  ChevronDown,
-  Pin,
-  Wrench,
-  FolderPlus,
-  Power,
-  Info,
+  ClipboardList, CheckSquare, Settings, Sparkles, X,
+  Download, Upload, Palette, Check, ChevronDown, Pin, Wrench, FolderPlus, Power, Info,
+  Layout, ChevronRight, Bell, Package,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { save, open } from "@tauri-apps/plugin-dialog"
@@ -34,6 +22,8 @@ import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
 import { useSettings } from "@/lib/settings-context"
 import { AboutDialog } from "@/components/about-dialog"
 import { APP_INFO } from "@/lib/app-info"
+import { useSmartHide } from "@/hooks/use-smart-hide"
+import { TaskReminder } from "@/components/task-reminder"
 import { useEdgeAutoHide } from "@/hooks/use-edge-auto-hide"
 
 type ActiveModule = "clipboard" | "todo"
@@ -43,6 +33,7 @@ export default function MainApp() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [skinOpen, setSkinOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
+  const [windowSettingsOpen, setWindowSettingsOpen] = useState(false)
   const [shutdownTime, setShutdownTime] = useState("")
   const [shutdownScheduled, setShutdownScheduled] = useState(false)
 
@@ -74,8 +65,13 @@ export default function MainApp() {
   }
 
   const { theme, setTheme } = useTheme()
-  const { taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch } = useSettings()
-  const { onMouseLeave, onMouseEnter } = useEdgeAutoHide()
+  const { taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
+  const { onMouseLeave, onMouseEnter } = useEdgeAutoHide({ autoOpacity })
+
+  useSmartHide({ enabled: smartHide, delayMinutes: smartHideDelay,
+    onIdle: () => getCurrentWindow().hide(),
+    onActive: () => { getCurrentWindow().show(); getCurrentWindow().setFocus() },
+  })
 
   const themeColors: Record<ThemeName, string> = {
     light: "bg-slate-100 ring-slate-400",
@@ -141,7 +137,7 @@ export default function MainApp() {
                 <Settings className="h-3.5 w-3.5" />
               </Button>
             </SheetTrigger>
-            <SheetContent className="w-72">
+            <SheetContent className="w-64">
               <SheetHeader>
                 <SheetTitle className="flex items-center gap-2">
                   <Settings className="h-4 w-4" />
@@ -247,6 +243,10 @@ export default function MainApp() {
                   )}
                 </AnimatePresence>
               </div>
+              {/* 窗口设置入口 */}
+              <Button variant="outline" size="sm" className="w-full justify-start gap-2 h-8" onClick={() => setWindowSettingsOpen(true)}>
+                <Layout className="h-3.5 w-3.5" /><span className="flex-1 text-left text-xs">窗口</span><span className="text-[10px] text-muted-foreground">置顶、贴纸…</span><ChevronRight className="h-3 w-3 text-muted-foreground" />
+              </Button>
               {/* 提醒 */}
               <div className="mt-4 space-y-1">
                 <p className="text-xs text-muted-foreground px-1">提醒</p>
@@ -375,6 +375,33 @@ export default function MainApp() {
           </div>
         </DialogContent>
       </Dialog>
+      {/* 窗口设置二级弹窗 */}
+      <Dialog open={windowSettingsOpen} onOpenChange={setWindowSettingsOpen}>
+        <DialogContent className="max-w-xs"><DialogHeader><DialogTitle className="text-base">窗口设置</DialogTitle></DialogHeader>
+          <div className="space-y-3 py-3">
+            {[{ k:"窗口置顶", d:"始终显示在最上层", v:alwaysOnTop, fn:(v:boolean)=>{if(v&&desktopSticker)setDesktopSticker(false);setAlwaysOnTop(v)} },
+              { k:"桌面贴纸", d:"贴在桌面上，避免误触", v:desktopSticker, fn:(v:boolean)=>{if(v&&alwaysOnTop)setAlwaysOnTop(false);setDesktopSticker(v)} },
+              { k:"透明度自适应", d:"鼠标离开时降低透明度", v:autoOpacity, fn:setAutoOpacity },
+              { k:"显示分类数量", d:"在分类标签旁显示数量", v:showCategoryCount, fn:setShowCategoryCount },
+              { k:"智能隐藏", d:"无操作后自动隐藏", v:smartHide, fn:setSmartHide },
+            ].map(item => (
+              <div key={item.k} className="flex items-center justify-between">
+                <div><p className="text-xs font-medium">{item.k}</p><p className="text-[10px] text-muted-foreground">{item.d}</p></div>
+                <Switch checked={item.v} onCheckedChange={item.fn} className="scale-75" />
+              </div>
+            ))}
+            {smartHide && (
+              <div className="flex items-center justify-between pl-4">
+                <span className="text-[10px] text-muted-foreground">无操作后隐藏</span>
+                <select value={smartHideDelay} onChange={e => setSmartHideDelay(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                  <option value={5}>5分钟</option><option value={10}>10分钟</option><option value={15}>15分钟</option><option value={30}>30分钟</option>
+                </select>
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+      <TaskReminder />
       <AboutDialog open={aboutOpen} onOpenChange={setAboutOpen} />
     </div>
   )

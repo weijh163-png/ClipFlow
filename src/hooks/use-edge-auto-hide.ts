@@ -7,24 +7,28 @@ const EDGE_THRESHOLD = 5
 const BREATHE_LINE = 3
 const HIDE_DELAY = 300
 const ANIMATION_DURATION = 280
+const OPACITY_DELAY = 500
+const IDLE_OPACITY = 0.3
 
 function easeOutCubic(t: number): number { return 1 - Math.pow(1 - t, 3) }
 function easeOutBack(t: number): number { const c1 = 1.70158; const c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2) }
 
-export function useEdgeAutoHide() {
+export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean } = {}) {
   const stateRef = useRef({
     hidden: false, savedX: 0, savedY: 0, edge: "" as "" | "top" | "left" | "right",
     hideTimer: null as ReturnType<typeof setTimeout> | null,
+    opacityTimer: null as ReturnType<typeof setTimeout> | null,
     animationFrame: null as number | null,
   })
 
   const getScreenRect = useCallback(async () => {
-    const monitors = await availableMonitors()
-    const win = getCurrentWindow(); const pos = await win.outerPosition()
+    const monitors = await availableMonitors(); const win = getCurrentWindow(); const pos = await win.outerPosition()
     const m = monitors.find(m => pos.x >= m.position.x && pos.x < m.position.x + m.size.width && pos.y >= m.position.y && pos.y < m.position.y + m.size.height)
     if (m) return { x: m.position.x, y: m.position.y, w: m.position.x + m.size.width, h: m.position.y + m.size.height }
     return { x: 0, y: 0, w: 1920, h: 1080 }
   }, [])
+
+  const setOpacity = useCallback(async (v: number) => { invoke("set_window_opacity", { opacity: v }).catch(() => {}) }, [])
 
   const animateWindow = useCallback(async (fromX: number, fromY: number, toX: number, toY: number, useSpring = false) => {
     const s = stateRef.current; if (s.animationFrame) cancelAnimationFrame(s.animationFrame)
@@ -48,10 +52,11 @@ export function useEdgeAutoHide() {
     if (edge === "top") ty = screen.y - size.height + BREATHE_LINE
     else if (edge === "left") tx = screen.x - size.width + BREATHE_LINE
     else if (edge === "right") tx = screen.w - BREATHE_LINE
+    await setOpacity(1)
     await animateWindow(pos.x, pos.y, tx, ty, false)
     s.hidden = true
     invoke("set_edge_hidden", { hidden: true, x: s.savedX, y: s.savedY, edge, sx: screen.x, sy: screen.y, sw: screen.w, sh: screen.h }).catch(() => {})
-  }, [getScreenRect, animateWindow])
+  }, [getScreenRect, animateWindow, setOpacity])
 
   const doShow = useCallback(async () => {
     const s = stateRef.current; if (!s.hidden) return
@@ -72,17 +77,24 @@ export function useEdgeAutoHide() {
   }, [getScreenRect])
 
   const onMouseLeave = useCallback(async () => {
+    const s = stateRef.current
+    if (s.opacityTimer) clearTimeout(s.opacityTimer)
+    if (s.hidden) return
+    if (autoOpacity) s.opacityTimer = setTimeout(() => { if (!s.hidden) setOpacity(IDLE_OPACITY) }, OPACITY_DELAY)
     const edge = await checkEdge(); if (!edge) return
-    const s = stateRef.current; if (s.hideTimer) clearTimeout(s.hideTimer)
+    if (s.hideTimer) clearTimeout(s.hideTimer)
     s.hideTimer = setTimeout(() => doHide(edge), HIDE_DELAY)
-  }, [checkEdge, doHide])
+  }, [checkEdge, doHide, setOpacity, autoOpacity])
 
   const onMouseEnter = useCallback(() => {
-    const s = stateRef.current; if (s.hideTimer) { clearTimeout(s.hideTimer); s.hideTimer = null }
+    const s = stateRef.current
+    if (s.hideTimer) { clearTimeout(s.hideTimer); s.hideTimer = null }
+    if (s.opacityTimer) { clearTimeout(s.opacityTimer); s.opacityTimer = null }
+    if (autoOpacity) setOpacity(1)
     if (s.hidden) doShow()
-  }, [doShow])
+  }, [doShow, setOpacity, autoOpacity])
 
-  useEffect(() => { return () => { const s = stateRef.current; if (s.hideTimer) clearTimeout(s.hideTimer); if (s.animationFrame) cancelAnimationFrame(s.animationFrame) } }, [])
+  useEffect(() => { return () => { const s = stateRef.current; if (s.hideTimer) clearTimeout(s.hideTimer); if (s.opacityTimer) clearTimeout(s.opacityTimer); if (s.animationFrame) cancelAnimationFrame(s.animationFrame) } }, [])
 
   return { onMouseLeave, onMouseEnter }
 }
