@@ -15,15 +15,30 @@ async function getDb(): Promise<Database> {
         deadline INTEGER NOT NULL, completed INTEGER DEFAULT 0,
         category TEXT DEFAULT 'general', priority TEXT,
         created_at INTEGER NOT NULL, links TEXT, images TEXT,
-        repeat_cfg TEXT, reminder_cfg TEXT
+        repeat_cfg TEXT, reminder_cfg TEXT,
+        is_important INTEGER DEFAULT 0, is_urgent INTEGER DEFAULT 0,
+        is_tax_task INTEGER DEFAULT 0, tax_id TEXT
+      )
+    `)
+    for (const col of ["is_important", "is_urgent", "is_tax_task", "tax_id"]) {
+      try { await db.execute(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`) } catch (_) {}
+    }
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS deleted_tax_log (
+        tax_id TEXT PRIMARY KEY
       )
     `)
     await db.execute(`
       CREATE TABLE IF NOT EXISTS clipboard_items (
         id TEXT PRIMARY KEY, content TEXT NOT NULL, type TEXT NOT NULL,
-        timestamp INTEGER NOT NULL, pinned INTEGER DEFAULT 0
+        timestamp INTEGER NOT NULL, pinned INTEGER DEFAULT 0,
+        file_path TEXT, file_name TEXT, file_size INTEGER,
+        smart_form TEXT
       )
     `)
+    for (const col of ["file_path", "file_name", "file_size", "smart_form"]) {
+      try { await db.execute(`ALTER TABLE clipboard_items ADD COLUMN ${col} TEXT`) } catch (_) {}
+    }
     initialized = true
   }
   return db
@@ -45,6 +60,10 @@ function serializeTask(t: Task) {
     images: t.images ? JSON.stringify(t.images) : null,
     repeat_cfg: t.repeat ? JSON.stringify(t.repeat) : null,
     reminder_cfg: t.reminder ? JSON.stringify(t.reminder) : null,
+    is_important: t.isImportant ? 1 : 0,
+    is_urgent: t.isUrgent ? 1 : 0,
+    is_tax_task: t.isTaxTask ? 1 : 0,
+    tax_id: t.taxId || null,
   }
 }
 
@@ -62,6 +81,10 @@ function deserializeTask(row: any): Task {
     images: row.images ? JSON.parse(row.images) : undefined,
     repeat: row.repeat_cfg ? JSON.parse(row.repeat_cfg) : undefined,
     reminder: row.reminder_cfg ? JSON.parse(row.reminder_cfg) : undefined,
+    isImportant: row.is_important === 1,
+    isUrgent: row.is_urgent === 1,
+    isTaxTask: row.is_tax_task === 1,
+    taxId: row.tax_id || undefined,
   }
 }
 
@@ -75,10 +98,27 @@ export async function saveTask(task: Task): Promise<void> {
   const d = await getDb()
   const s = serializeTask(task)
   await d.execute(
-    `INSERT OR REPLACE INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-    [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg]
+    `INSERT OR REPLACE INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+    [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg, s.is_important, s.is_urgent, s.is_tax_task, s.tax_id]
   )
+}
+
+export async function isTaxTaskDeleted(taxId: string): Promise<boolean> {
+  const d = await getDb()
+  const rows: any[] = await d.select("SELECT tax_id FROM deleted_tax_log WHERE tax_id = $1", [taxId])
+  return rows.length > 0
+}
+
+export async function markTaxTaskDeleted(taxId: string): Promise<void> {
+  const d = await getDb()
+  await d.execute("INSERT OR REPLACE INTO deleted_tax_log (tax_id) VALUES ($1)", [taxId])
+}
+
+export async function findTaskByTaxId(taxId: string): Promise<Task | null> {
+  const d = await getDb()
+  const rows: any[] = await d.select("SELECT * FROM tasks WHERE tax_id = $1", [taxId])
+  return rows.length > 0 ? deserializeTask(rows[0]) : null
 }
 
 export async function deleteTaskFromDb(id: string): Promise<void> {
@@ -92,9 +132,9 @@ export async function saveAllTasks(tasks: Task[]): Promise<void> {
   for (const t of tasks) {
     const s = serializeTask(t)
     await d.execute(
-      `INSERT OR REPLACE INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-      [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg]
+      `INSERT OR REPLACE INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+      [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg, s.is_important, s.is_urgent, s.is_tax_task, s.tax_id]
     )
   }
 }

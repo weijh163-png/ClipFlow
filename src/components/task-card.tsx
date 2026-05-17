@@ -48,6 +48,10 @@ export interface Task {
   deadline: Date
   completed: boolean
   category: "work" | "life" | "study" | "general"
+  isImportant?: boolean
+  isUrgent?: boolean
+  isTaxTask?: boolean
+  taxId?: string
   links?: { title: string; url: string }[]
   priority?: "high" | "medium" | "low"
   createdAt?: Date
@@ -72,6 +76,7 @@ interface TaskCardProps {
   isOver?: boolean
   isHighlighted?: boolean
   isSelected?: boolean
+  compact?: boolean
 }
 
 const categoryColors: Record<string, string> = {
@@ -79,6 +84,13 @@ const categoryColors: Record<string, string> = {
   life: "bg-emerald-500",
   study: "bg-purple-500",
   general: "bg-muted-foreground/40",
+}
+
+function getQuadrantColor(task: Task): string {
+  if (task.isImportant && task.isUrgent) return "bg-red-500"
+  if (task.isImportant && !task.isUrgent) return "bg-orange-400"
+  if (!task.isImportant && task.isUrgent) return "bg-blue-500"
+  return "bg-muted-foreground/40"
 }
 
 function getTimeRemaining(deadline: Date): {
@@ -144,7 +156,7 @@ function getTimeRemaining(deadline: Date): {
   return { hours, minutes, text: `${Math.floor(hours/24)}天`, preciseText: `${dateStr} ${timeStr}`, displayText: `${dateStr} ${dayName}`, status: "normal", progress: 0 }
 }
 
-export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDragging, isOver, isHighlighted, isSelected }: TaskCardProps) {
+export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDragging, isOver, isHighlighted, isSelected, compact }: TaskCardProps) {
   const timeInfo = getTimeRemaining(task.deadline)
 
   const [isEditingDeadline, setIsEditingDeadline] = useState(false)
@@ -269,7 +281,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             </DropdownMenuContent></DropdownMenu>
         )
       )}
-      <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
+      {!compact && <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
         <PopoverTrigger asChild><button onClick={(e) => e.stopPropagation()} className={cn("flex items-center gap-0.5 text-[10px] transition-colors shrink-0",
           task.completed ? "text-muted-foreground/50" : timeInfo.status === "overdue" ? "text-destructive font-medium" : timeInfo.status === "urgent" ? "text-destructive font-medium" : timeInfo.status === "temporary" ? "text-orange-500" : "text-muted-foreground/60 hover:text-foreground")}>
           <AlarmClock className="h-2.5 w-2.5" /><span className="truncate max-w-[120px]">{timeInfo.displayText}</span></button></PopoverTrigger>
@@ -281,7 +293,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 2); setIsEditingDeadline(false) }}>+2小时</Button>
             <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 24); setIsEditingDeadline(false) }}>+明天</Button>
             <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 72); setIsEditingDeadline(false) }}>+3天</Button></div>)}
-        </div></PopoverContent></Popover>
+        </div></PopoverContent></Popover>}
     </>
   )
 
@@ -370,8 +382,8 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
               <GripVertical className="h-4 w-4" />
             </div>
 
-            {/* 复选框 */}
-            <motion.div
+            {/* 复选框（四象限模式隐藏以释放横向空间） */}
+            {!compact && <motion.div
               className="shrink-0" onClick={(e) => e.stopPropagation()}
               animate={{ scale: task.completed ? [1, 1.3, 1] : 1 }}
               transition={{ duration: 0.3, ease: "easeOut" }}
@@ -381,7 +393,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                 onCheckedChange={() => onToggle(task.id)}
                 className="h-4 w-4 rounded-full border-2 border-muted-foreground/30 data-[state=checked]:border-primary data-[state=checked]:bg-primary"
               />
-            </motion.div>
+            </motion.div>}
 
             {/* 主体内容 */}
             <div className="min-w-0 flex-1">
@@ -401,9 +413,9 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                   onClick={(e) => e.stopPropagation()}
                   className="h-5 w-full bg-background px-1 text-sm font-medium text-foreground border border-primary rounded focus:outline-none focus:ring-1 focus:ring-primary/50"
                 />
-              ) : task.description ? (
+              ) : task.description && !compact ? (
                 <>
-                  <h3 className={cn("text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")}>{task.title}</h3>
+                  <h3 className={cn("text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")}>{task.title}{task.isTaxTask ? <span className="ml-1.5 inline-flex items-center rounded-full bg-amber-500/15 px-1.5 py-0 text-[10px] font-medium text-amber-600">税务</span> : null}</h3>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
                     <p className="text-[11px] text-muted-foreground/60 truncate flex-1">{task.description}</p>
                     <div className="shrink-0 flex items-center gap-1">{renderRight()}</div>
@@ -411,7 +423,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                 </>
               ) : (
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className={cn("text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")}>{task.title}</h3>
+                  <h3 className={cn(compact ? "font-medium text-foreground select-none truncate" : "text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")} style={compact ? { fontSize: "clamp(10px, 1.1vw, 11.5px)" } : undefined}>{task.title}{task.isTaxTask ? <span className="ml-1.5 inline-flex items-center rounded-full bg-amber-500/15 px-1.5 py-0 text-[10px] font-medium text-amber-600">税务</span> : null}</h3>
                   <div className="shrink-0 flex items-center gap-1">{renderRight()}</div>
                 </div>
               )}

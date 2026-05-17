@@ -17,10 +17,12 @@ import { save, open } from "@tauri-apps/plugin-dialog"
 import { writeTextFile, readTextFile } from "@tauri-apps/plugin-fs"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
+import { Switch } from "@/components/ui/switch"
 import { ClipboardHistory } from "@/components/clipboard-history"
 import TaskManager from "@/components/task-manager"
 import { exportAllData, importAllData } from "@/lib/db"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
+import { useSettings } from "@/lib/settings-context"
 
 type ActiveModule = "clipboard" | "todo"
 
@@ -29,6 +31,7 @@ export default function MainApp() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [skinOpen, setSkinOpen] = useState(false)
   const { theme, setTheme } = useTheme()
+  const { taxAutoReminder, setTaxAutoReminder } = useSettings()
 
   const themeColors: Record<ThemeName, string> = {
     light: "bg-slate-100 ring-slate-400",
@@ -135,6 +138,16 @@ export default function MainApp() {
                     </motion.div>
                   )}
                 </AnimatePresence>
+              </div>
+              <div className="mt-4 space-y-1">
+                <p className="text-xs text-muted-foreground px-1">提醒</p>
+                <div className="flex items-center justify-between rounded-lg px-2.5 py-2 hover:bg-secondary/50 transition-colors">
+                  <div className="flex-1 min-w-0">
+                    <span className="text-sm">税务申报自动提醒</span>
+                    <p className="text-[10px] text-muted-foreground mt-0.5 leading-tight">依据税总办最新通知，自动生成月度税务待办（离线可用）</p>
+                  </div>
+                  <Switch checked={taxAutoReminder} onCheckedChange={setTaxAutoReminder} className="ml-2 shrink-0" />
+                </div>
               </div>
               <div className="mt-4 space-y-2">
                 <p className="text-xs text-muted-foreground">数据备份</p>

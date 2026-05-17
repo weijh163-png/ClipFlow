@@ -20,11 +20,85 @@ import {
 } from "@dnd-kit/sortable"
 import { TaskCard, type Task } from "@/components/task-card"
 import { CompletedTasks } from "@/components/completed-tasks"
-import { loadTasks, saveAllTasks, deleteTaskFromDb } from "@/lib/db"
-import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus } from "lucide-react"
+import { loadTasks, saveAllTasks, deleteTaskFromDb, findTaskByTaxId, isTaxTaskDeleted, markTaxTaskDeleted } from "@/lib/db"
+import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus, Grid3X3, List, AlertTriangle, Zap, GripVertical } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { useSettings } from "@/lib/settings-context"
+import { getTaxDeadline, getTaxId, getTaxTitle, getAnnualTaxNodes, getAnnualTaxDeadline, type AnnualTaxNode } from "@/services/tax-engine"
 
 type TimeFilter = "today" | "week" | "month"
+
+// 四象限任务卡片：单手柄拖拽 + TaskCard
+function QuadrantTaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isHighlighted, isSelected }: {
+  task: Task; onToggle: (id: string) => void; onUpdate: (id: string, u: Partial<Task>) => void
+  onPostpone: (id: string, h: number) => void; onDelete?: (id: string) => void
+  isHighlighted?: boolean; isSelected?: boolean
+}) {
+  const startPos = useRef({ x: 0, y: 0 })
+  const ghostRef = useRef<HTMLDivElement | null>(null)
+  const isDragging = useRef(false)
+
+  const onMouseDown = (e: React.MouseEvent) => {
+    if (task.completed) return
+    e.stopPropagation()
+    e.preventDefault()
+    startPos.current = { x: e.clientX, y: e.clientY }
+    isDragging.current = false
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startPos.current.x
+      const dy = ev.clientY - startPos.current.y
+      if (!isDragging.current && Math.abs(dx) < 5 && Math.abs(dy) < 5) return
+      // 进入拖拽模式
+      if (!isDragging.current) {
+        isDragging.current = true
+        const ghost = document.createElement("div")
+        ghost.className = "fixed z-[9999] bg-card border border-border rounded-xl px-2.5 py-2 shadow-2xl opacity-90 pointer-events-none text-xs"
+        ghost.textContent = task.title; ghost.style.width = "120px"
+        ghost.style.left = `${ev.clientX - 60}px`; ghost.style.top = `${ev.clientY - 15}px`
+        document.body.appendChild(ghost); ghostRef.current = ghost
+      }
+      if (ghostRef.current) {
+        ghostRef.current.style.left = `${ev.clientX - 60}px`; ghostRef.current.style.top = `${ev.clientY - 15}px`
+      }
+      document.querySelectorAll("[data-quadrant]").forEach(el => {
+        (el as HTMLElement).style.outline = "none"; (el as HTMLElement).style.background = ""
+      })
+      const q = (ev.target as HTMLElement)?.closest("[data-quadrant]") as HTMLElement | null
+      if (q) { q.style.outline = "2px solid rgba(255,255,255,0.3)"; q.style.outlineOffset = "-2px"; q.style.background = "rgba(255,255,255,0.05)" }
+    }
+    const onUp = (ev: MouseEvent) => {
+      document.removeEventListener("mousemove", onMove); document.removeEventListener("mouseup", onUp)
+      if (ghostRef.current) { document.body.removeChild(ghostRef.current); ghostRef.current = null }
+      document.querySelectorAll("[data-quadrant]").forEach(el => {
+        (el as HTMLElement).style.outline = "none"; (el as HTMLElement).style.background = ""
+      })
+      if (isDragging.current) {
+        const q = (ev.target as HTMLElement)?.closest("[data-quadrant]") as HTMLElement | null
+        if (q) {
+          const imp = q.dataset.important === "true"; const urg = q.dataset.urgent === "true"
+          onUpdate(task.id, { isImportant: imp, isUrgent: urg })
+        }
+      }
+    }
+    document.addEventListener("mousemove", onMove); document.addEventListener("mouseup", onUp)
+  }
+
+  return (
+    <div className="flex items-start gap-0.5 group/qcard">
+      {/* 单拖拽手柄 */}
+      <span className="shrink-0 cursor-grab active:cursor-grabbing text-muted-foreground/25 hover:text-muted-foreground/60 transition-colors mt-1.5 p-0.5"
+        onMouseDown={onMouseDown} title="拖拽移入目标象限">
+        <GripVertical className="h-3.5 w-3.5" />
+      </span>
+      <div className="flex-1 min-w-0">
+        <TaskCard task={task} onToggle={onToggle} onUpdate={onUpdate}
+          onPostpone={onPostpone} onDelete={onDelete}
+          isHighlighted={isHighlighted} isSelected={isSelected} compact />
+      </div>
+    </div>
+  )
+}
 
 function getDefaultDeadline(filter: TimeFilter): Date {
   const now = new Date()
@@ -285,6 +359,58 @@ export default function TaskManager() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const quickInputRef = useRef<HTMLTextAreaElement>(null)
   const taskListRef = useRef<HTMLDivElement>(null)
+  const [viewMode, setViewMode] = useState<"list" | "quadrant">("list")
+  const [quickImportant, setQuickImportant] = useState(false)
+  const [quickUrgent, setQuickUrgent] = useState(false)
+  const { viewModePreference, setViewMode: persistViewMode, taxAutoReminder } = useSettings()
+
+  // 恢复视图偏好
+  useEffect(() => {
+    const pref = viewModePreference[timeFilter]
+    if (timeFilter === "today") { setViewMode("list"); return }
+    setViewMode(pref || "quadrant")
+  }, [timeFilter])
+
+  // 税务自动提醒引擎（月度 + 年度大征期）
+  useEffect(() => {
+    if (!dbLoaded || !taxAutoReminder) return
+    const now = new Date()
+    const year = now.getFullYear()
+    const month = now.getMonth() + 1
+
+    // 月度常规申报
+    const taxId = getTaxId(year, month)
+    Promise.all([findTaskByTaxId(taxId), isTaxTaskDeleted(taxId)]).then(async ([existing, deleted]) => {
+      if (deleted) return
+      const deadline = await getTaxDeadline(year, month)
+      if (existing) {
+        if (Math.abs(existing.deadline.getTime() - deadline.getTime()) > 60000) {
+          setTasks(prev => prev.map(t => t.id === existing.id ? { ...t, deadline } : t))
+        }
+        return
+      }
+      setTasks(prev => [{
+        id: Date.now().toString(), title: getTaxTitle(month), deadline, completed: false,
+        category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId, createdAt: new Date(),
+      }, ...prev])
+    }).catch(() => {})
+
+    // 年度大征期专项节点（独立并行）
+    const annualNodes = getAnnualTaxNodes(year, month)
+    for (const node of annualNodes) {
+      const nodeKey = node.uniqueKey
+      Promise.all([findTaskByTaxId(nodeKey), isTaxTaskDeleted(nodeKey)]).then(([existing, deleted]) => {
+        if (existing || deleted) return
+        const dl = getAnnualTaxDeadline(year, month, node)
+        setTasks(prev => [{
+          id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
+          title: node.title, deadline: dl, completed: false,
+          category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId: nodeKey, createdAt: new Date(),
+        }, ...prev])
+      }).catch(() => {})
+    }
+  }, [dbLoaded, taxAutoReminder])
+
   // 从数据库加载
   useEffect(() => {
     loadTasks().then(data => {
@@ -356,6 +482,17 @@ export default function TaskManager() {
     return [...filtered].sort((a, b) => a.deadline.getTime() - b.deadline.getTime())
   }, [tasks, isManualSort, timeFilter, getTimeRangeEnd])
 
+  // 四象限分组
+  const quadrantGroups = useMemo(() => {
+    const pending = sortedTasks
+    return {
+      q1: pending.filter(t => t.isImportant && t.isUrgent),    // 重要且紧急
+      q2: pending.filter(t => t.isImportant && !t.isUrgent),   // 重要不紧急
+      q3: pending.filter(t => !t.isImportant && t.isUrgent),   // 紧急不重要
+      q4: pending.filter(t => !t.isImportant && !t.isUrgent),  // 不重要不紧急
+    }
+  }, [sortedTasks])
+
   const completedTasks = tasks.filter((t) => t.completed)
 
   const handleToggle = useCallback((id: string) => {
@@ -384,9 +521,13 @@ export default function TaskManager() {
   }, [])
 
   const handleDelete = useCallback((id: string) => {
+    const task = tasks.find(t => t.id === id)
+    if (task?.isTaxTask && task.taxId) {
+      markTaxTaskDeleted(task.taxId).catch(() => {})
+    }
     setTasks((prev) => prev.filter((t) => t.id !== id))
     deleteTaskFromDb(id).catch(() => {})
-  }, [])
+  }, [tasks])
 
   const handleAddTask = useCallback((newTask: Omit<Task, "id" | "completed">) => {
     const task: Task = {
@@ -420,6 +561,8 @@ export default function TaskManager() {
       deadline,
       completed: false,
       category: "general",
+      isImportant: quickImportant,
+      isUrgent: quickUrgent,
       createdAt: new Date(),
     }
     setTasks((prev) => [task, ...prev])
@@ -589,7 +732,7 @@ export default function TaskManager() {
           </Button>
         </div>
 
-      {/* 待处理任务列表 */}
+      {/* 待处理任务列表 / 四象限 */}
       <div>
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -598,104 +741,132 @@ export default function TaskManager() {
               待处理任务
             </h2>
           </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={toggleSortMode}
-              className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
-            >
+          <div className="flex items-center gap-1">
+            {timeFilter !== "today" && (
+              <Button variant="ghost" size="icon" className="h-7 w-7"
+                onClick={() => { const m = viewMode === "list" ? "quadrant" : "list"; setViewMode(m); persistViewMode(timeFilter, m) }}
+                title={viewMode === "list" ? "四象限视图" : "列表视图"}>
+                {viewMode === "list" ? <Grid3X3 className="h-3.5 w-3.5" /> : <List className="h-3.5 w-3.5" />}
+              </Button>
+            )}
+            <Button variant="ghost" size="sm" onClick={toggleSortMode}
+              className="gap-1.5 text-xs text-muted-foreground hover:text-foreground">
               <ArrowUpDown className="h-3.5 w-3.5" />
               {isManualSort ? "手动排序" : "按时间排序"}
             </Button>
           </div>
+        </div>
 
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragStart={handleDragStart}
-          onDragOver={handleDragOver}
-          onDragEnd={handleDragEnd}
-        >
-          <SortableContext
-            items={sortedTasks.map((t) => t.id)}
-            strategy={verticalListSortingStrategy}
-          >
-            <div className="space-y-2.5" ref={taskListRef}>
-              <AnimatePresence mode="popLayout">
-                {sortedTasks.length > 0 ? (
-                  sortedTasks.map((task) => (
-                    <TaskCard
-                      key={task.id}
-                      task={task}
-                      onToggle={handleToggle}
-                      onUpdate={handleUpdate}
-                      onPostpone={handlePostpone}
-                      isDragging={draggedId === task.id}
-                      isOver={overId === task.id}
+        {/* 四象限视图 (week/month) */}
+        {viewMode === "quadrant" && timeFilter !== "today" ? (
+          <div className="grid grid-cols-2 gap-2.5 h-[calc(100vh-230px)]">
+            {([
+              { key: "q1", label: "重要且紧急", sub: "立即处理", color: "bg-red-500", tasks: quadrantGroups.q1, isImp: true, isUrg: true },
+              { key: "q2", label: "重要不紧急", sub: "计划安排", color: "bg-orange-400", tasks: quadrantGroups.q2, isImp: true, isUrg: false },
+              { key: "q3", label: "紧急不重要", sub: "委派他人", color: "bg-blue-500", tasks: quadrantGroups.q3, isImp: false, isUrg: true },
+              { key: "q4", label: "不重要不紧急", sub: "稍后再说", color: "bg-muted-foreground/30", tasks: quadrantGroups.q4, isImp: false, isUrg: false },
+            ] as const).map(q => (
+              <div key={q.key}
+                data-quadrant="true"
+                data-important={q.isImp ? "true" : "false"}
+                data-urgent={q.isUrg ? "true" : "false"}
+                className="bg-white/5 border border-white/10 rounded-2xl p-2.5 flex flex-col overflow-hidden group/q">
+                <div className="flex items-center gap-1.5 mb-2 shrink-0">
+                  <span className={`h-1.5 w-1.5 rounded-full ${q.color}`} />
+                  <span className="text-[11px] font-medium text-slate-400">{q.label}</span>
+                  <span className="text-[10px] text-muted-foreground/50 ml-auto">{q.tasks.length}</span>
+                </div>
+                <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5 quadrant-scroll">
+                  {q.tasks.length > 0 ? q.tasks.map(task => (
+                    <QuadrantTaskCard key={task.id} task={task}
+                      onToggle={handleToggle} onUpdate={handleUpdate}
+                      onPostpone={handlePostpone} onDelete={handleDelete}
                       isHighlighted={highlightedTaskId === task.id}
-                      isSelected={selectedTaskId === task.id}
-                      onDelete={handleDelete}
-                    />
-                  ))
-                ) : (
-                  <div className="rounded-xl border border-border/50 bg-card/50 p-8 text-center backdrop-blur-sm">
-                    <p className="text-sm text-muted-foreground">暂无任务</p>
-                    <p className="text-xs text-muted-foreground/50 mt-1">按 Ctrl+N 添加</p>
+                      isSelected={selectedTaskId === task.id} />
+                  )) : (
+                    <div className="flex items-center justify-center h-full text-[10px] text-muted-foreground/40">{q.sub}</div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          /* 列表视图 (today / manual toggle) */
+          <DndContext sensors={sensors} collisionDetection={closestCenter}
+            onDragStart={handleDragStart} onDragOver={handleDragOver} onDragEnd={handleDragEnd}>
+            <SortableContext items={sortedTasks.map(t => t.id)} strategy={verticalListSortingStrategy}>
+              <div className="space-y-2.5" ref={taskListRef}>
+                <AnimatePresence mode="popLayout">
+                  {sortedTasks.length > 0 ? (
+                    sortedTasks.map(task => (
+                      <TaskCard key={task.id} task={task} onToggle={handleToggle} onUpdate={handleUpdate}
+                        onPostpone={handlePostpone} isDragging={draggedId === task.id}
+                        isOver={overId === task.id} isHighlighted={highlightedTaskId === task.id}
+                        isSelected={selectedTaskId === task.id} onDelete={handleDelete} />
+                    ))
+                  ) : (
+                    <div className="rounded-xl border border-border/50 bg-card/50 p-8 text-center backdrop-blur-sm">
+                      <p className="text-sm text-muted-foreground">暂无任务</p>
+                      <p className="text-xs text-muted-foreground/50 mt-1">按 Ctrl+N 添加</p>
+                    </div>
+                  )}
+                </AnimatePresence>
+              </div>
+            </SortableContext>
+            <DragOverlay>
+              {draggedId ? (
+                <div className="rounded-xl bg-card p-3 shadow-2xl opacity-90">
+                  <div className="flex items-center gap-2">
+                    <div className="h-5 w-5 rounded-full border-2 border-muted-foreground/30" />
+                    <span className="text-sm font-medium">{sortedTasks.find(t => t.id === draggedId)?.title}</span>
                   </div>
-                )}
-              </AnimatePresence>
-
-              {/* 快速添加任务输入框 */}
-              <div className="mt-2">
-                <div className="flex items-start gap-2 rounded-xl border border-dashed border-border/50 bg-card/30 px-3 py-2 transition-colors hover:border-border/80 hover:bg-card/50">
-                  <Plus className="h-4 w-4 text-muted-foreground/50 shrink-0 mt-0.5" />
-                  <textarea
-                    ref={quickInputRef}
-                    placeholder="+ 添加新任务，Enter 确认 · Ctrl+Enter 换行"
-                    className="flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none resize-none min-h-[24px] max-h-[120px] overflow-y-auto"
-                    rows={1}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        if (e.ctrlKey || e.metaKey) {
-                          e.preventDefault()
-                          const ta = e.target as HTMLTextAreaElement
-                          const start = ta.selectionStart
-                          const v = ta.value
-                          ta.value = v.substring(0, start) + '\n' + v.substring(ta.selectionEnd)
-                          ta.selectionStart = ta.selectionEnd = start + 1
-                          ta.style.height = 'auto'
-                          ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'
-                        } else {
-                          e.preventDefault()
-                          handleQuickAdd()
-                        }
-                      }
-                    }}
-                    onInput={(e) => {
-                      const ta = e.target as HTMLTextAreaElement
-                      ta.style.height = 'auto'
-                      ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'
-                    }}
-                  />
                 </div>
-              </div>
+              ) : null}
+            </DragOverlay>
+          </DndContext>
+        )}
+
+        {/* 快速添加任务输入框 */}
+        <div className="mt-2">
+          <div className="flex items-start gap-2 rounded-xl border border-dashed border-border/50 bg-card/30 px-3 py-2 transition-colors hover:border-border/80 hover:bg-card/50">
+            <Plus className="h-4 w-4 text-muted-foreground/50 shrink-0 mt-0.5" />
+            <textarea ref={quickInputRef}
+              placeholder="+ 添加新任务，Enter 确认 · Ctrl+Enter 换行"
+              className="flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground/50 focus:outline-none resize-none min-h-[24px] max-h-[120px] overflow-y-auto"
+              rows={1}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  if (e.ctrlKey || e.metaKey) {
+                    e.preventDefault()
+                    const ta = e.target as HTMLTextAreaElement
+                    const start = ta.selectionStart; const v = ta.value
+                    ta.value = v.substring(0, start) + '\n' + v.substring(ta.selectionEnd)
+                    ta.selectionStart = ta.selectionEnd = start + 1
+                    ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'
+                  } else { e.preventDefault(); handleQuickAdd() }
+                }
+              }}
+              onInput={(e) => {
+                const ta = e.target as HTMLTextAreaElement
+                ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 120) + 'px'
+              }} />
+            {/* 象限快捷开关 */}
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button type="button"
+                onClick={() => setQuickImportant(!quickImportant)}
+                className={`h-6 w-6 rounded-md flex items-center justify-center transition-colors ${quickImportant ? "bg-red-500/20 text-red-500" : "text-muted-foreground/30 hover:text-muted-foreground"}`}
+                title="重要">
+                <AlertTriangle className="h-3.5 w-3.5" />
+              </button>
+              <button type="button"
+                onClick={() => setQuickUrgent(!quickUrgent)}
+                className={`h-6 w-6 rounded-md flex items-center justify-center transition-colors ${quickUrgent ? "bg-blue-500/20 text-blue-500" : "text-muted-foreground/30 hover:text-muted-foreground"}`}
+                title="紧急">
+                <Zap className="h-3.5 w-3.5" />
+              </button>
             </div>
-          </SortableContext>
-
-          {/* 拖动轨迹预览 */}
-          <DragOverlay>
-            {draggedId ? (
-              <div className="rounded-xl bg-card p-3 shadow-2xl opacity-90">
-                <div className="flex items-center gap-2">
-                  <div className="h-5 w-5 rounded-full border-2 border-muted-foreground/30" />
-                  <span className="text-sm font-medium">
-                    {sortedTasks.find(t => t.id === draggedId)?.title}
-                  </span>
-                </div>
-              </div>
-            ) : null}
-          </DragOverlay>
-        </DndContext>
+          </div>
+        </div>
       </div>
 
       {/* 已完成任务折叠区 */}

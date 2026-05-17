@@ -9,6 +9,7 @@
     "core:default",
     "core:window:allow-start-dragging",
     "core:window:allow-close",
+    "core:window:allow-set-always-on-top",
     "shell:allow-open",
     "sql:default",
     "sql:allow-execute",

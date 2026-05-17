@@ -216,10 +216,20 @@
   * {
     @apply border-border outline-ring/50;
   }
+  html, body, #root {
+    overflow: hidden !important;
+    height: 100vh;
+    width: 100vw;
+  }
   body {
     @apply bg-background text-foreground antialiased;
-    overflow: hidden;
     user-select: none;
+  }
+  /* 全局原生滚动条彻底隐形 */
+  ::-webkit-scrollbar {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
   }
   /* 透明主题：毛玻璃效果 */
   .transparent body {
@@ -247,6 +257,21 @@
   .transparent .text-popover-foreground {
     -webkit-font-smoothing: antialiased;
   }
+}
+
+/* 四象限隐形滚动条：全局隐藏后显式恢复，默认不可见，悬停渐显 */
+.quadrant-scroll::-webkit-scrollbar {
+  display: block !important;
+  width: 3px !important;
+}
+.quadrant-scroll::-webkit-scrollbar-track { background: transparent; }
+.quadrant-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 10px;
+  transition: background 0.5s ease;
+}
+.group\/q:hover .quadrant-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
 }
 
 /* 平滑主题切换过渡 */
