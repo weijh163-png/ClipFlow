@@ -11,6 +11,7 @@ import {
   Palette,
   Check,
   ChevronDown,
+  Pin,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { save, open } from "@tauri-apps/plugin-dialog"
@@ -23,6 +24,7 @@ import TaskManager from "@/components/task-manager"
 import { exportAllData, importAllData } from "@/lib/db"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
 import { useSettings } from "@/lib/settings-context"
+import { useEdgeAutoHide } from "@/hooks/use-edge-auto-hide"
 
 type ActiveModule = "clipboard" | "todo"
 
@@ -31,7 +33,8 @@ export default function MainApp() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [skinOpen, setSkinOpen] = useState(false)
   const { theme, setTheme } = useTheme()
-  const { taxAutoReminder, setTaxAutoReminder } = useSettings()
+  const { taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop } = useSettings()
+  const { onMouseLeave, onMouseEnter } = useEdgeAutoHide()
 
   const themeColors: Record<ThemeName, string> = {
     light: "bg-slate-100 ring-slate-400",
@@ -64,7 +67,8 @@ export default function MainApp() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-background transition-colors duration-300 overflow-hidden">
+    <div className="h-screen flex flex-col bg-background transition-colors duration-300 overflow-hidden"
+      onMouseLeave={onMouseLeave} onMouseEnter={onMouseEnter}>
       {/* 自定义标题栏 */}
       <div
         data-tauri-drag-region
@@ -75,6 +79,17 @@ export default function MainApp() {
           <span className="text-xs font-medium text-foreground">效率工具</span>
         </div>
         <div className="flex items-center gap-0.5">
+          {/* 窗口置顶 */}
+          <button
+            onClick={() => setAlwaysOnTop(!alwaysOnTop)}
+            className={`h-7 w-7 rounded-full flex items-center justify-center transition-all duration-300 ${
+              alwaysOnTop
+                ? "bg-accent/15 text-accent"
+                : "text-foreground/35 hover:text-foreground/60"
+            }`}
+            title={alwaysOnTop ? "取消置顶" : "窗口置顶"}>
+            <Pin className={`h-3.5 w-3.5 transition-all duration-300 ${alwaysOnTop ? "opacity-100" : "opacity-35"}`} />
+          </button>
           <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
             <SheetTrigger asChild>
               <Button
