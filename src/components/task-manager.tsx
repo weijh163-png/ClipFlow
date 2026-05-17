@@ -20,6 +20,7 @@ import {
 } from "@dnd-kit/sortable"
 import { TaskCard, type Task } from "@/components/task-card"
 import { CompletedTasks } from "@/components/completed-tasks"
+import { loadTasks, saveTask, deleteTaskFromDb } from "@/lib/db"
 import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 
@@ -273,62 +274,9 @@ function parseTimeFromTitle(title: string): { deadline: Date; cleanTitle: string
   return null
 }
 
-// 示例数据
-const initialTasks: Task[] = [
-  {
-    id: "1",
-    title: "提交Q4财务报表",
-    description: "整理并提交第四季度的财务报表到财务系统",
-    deadline: new Date(Date.now() + 25 * 60 * 1000), // 25分钟后（测试渐变）
-    completed: false,
-    category: "work",
-    priority: "high",
-    links: [
-      { title: "财务系统", url: "https://example.com/finance" },
-      { title: "报表模板", url: "https://example.com/template" },
-    ],
-  },
-  {
-    id: "2",
-    title: "更新项目预算表格",
-    description: "根据最新的项目进度更新预算分配表",
-    deadline: new Date(Date.now() + 5 * 60 * 60 * 1000), // 5小时后
-    completed: false,
-    category: "work",
-    priority: "medium",
-    links: [{ title: "预算表", url: "https://example.com/budget" }],
-  },
-  {
-    id: "3",
-    title: "准备考试复习资料",
-    description: "整理本学期的笔记和复习要点",
-    deadline: new Date(Date.now() + 24 * 60 * 60 * 1000), // 1天后
-    completed: false,
-    category: "study",
-    priority: "medium",
-  },
-  {
-    id: "4",
-    title: "预约健康体检",
-    description: "完成年度健康体检预约",
-    deadline: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000), // 2天后
-    completed: false,
-    category: "life",
-    priority: "low",
-  },
-  {
-    id: "5",
-    title: "整理家庭账单",
-    description: "核对本月水电费和其他账单",
-    deadline: new Date(Date.now() + 4 * 24 * 60 * 60 * 1000), // 4天后
-    completed: false,
-    category: "general",
-    priority: "medium",
-  },
-]
-
 export default function TaskManager() {
-  const [tasks, setTasks] = useState<Task[]>(initialTasks)
+  const [tasks, setTasks] = useState<Task[]>([])
+  const [dbLoaded, setDbLoaded] = useState(false)
   const [isManualSort, setIsManualSort] = useState(false)
   const [draggedId, setDraggedId] = useState<string | null>(null)
   const [overId, setOverId] = useState<string | null>(null)
@@ -337,6 +285,19 @@ export default function TaskManager() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const quickInputRef = useRef<HTMLTextAreaElement>(null)
   const taskListRef = useRef<HTMLDivElement>(null)
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // 从数据库加载
+  useEffect(() => {
+    loadTasks().then(data => { if (data.length > 0) setTasks(data); setDbLoaded(true) }).catch(() => setDbLoaded(true))
+  }, [])
+
+  // 保存到数据库（500ms防抖）
+  useEffect(() => {
+    if (!dbLoaded) return
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = setTimeout(() => { tasks.forEach(t => saveTask(t).catch(() => {})) }, 500)
+  }, [tasks, dbLoaded])
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -421,6 +382,7 @@ export default function TaskManager() {
 
   const handleDelete = useCallback((id: string) => {
     setTasks((prev) => prev.filter((t) => t.id !== id))
+    deleteTaskFromDb(id).catch(() => {})
   }, [])
 
   const handleAddTask = useCallback((newTask: Omit<Task, "id" | "completed">) => {

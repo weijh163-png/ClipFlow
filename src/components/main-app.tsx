@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useState, useRef } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import {
   ClipboardList,
@@ -6,6 +6,8 @@ import {
   Settings,
   Sparkles,
   X,
+  Download,
+  Upload,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { Button } from "@/components/ui/button"
@@ -13,12 +15,33 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/co
 import { ClipboardHistory } from "@/components/clipboard-history"
 import TaskManager from "@/components/task-manager"
 import { ThemeSelector } from "@/components/theme-selector"
+import { exportAllData, importAllData } from "@/lib/db"
 
 type ActiveModule = "clipboard" | "todo"
 
 export default function MainApp() {
   const [activeModule, setActiveModule] = useState<ActiveModule>("todo")
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const handleExport = async () => {
+    const json = await exportAllData()
+    const blob = new Blob([json], { type: "application/json" })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `backup-${new Date().toISOString().slice(0, 10)}.json`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const text = await file.text()
+    await importAllData(text)
+    window.location.reload()
+  }
 
   return (
     <div className="h-screen flex flex-col bg-background transition-colors duration-300 overflow-hidden">
@@ -51,6 +74,17 @@ export default function MainApp() {
               </SheetHeader>
               <div className="mt-4">
                 <ThemeSelector />
+              </div>
+              <div className="mt-6 space-y-2">
+                <p className="text-xs text-muted-foreground">数据备份</p>
+                <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={handleExport}>
+                  <Download className="h-4 w-4" />导出数据
+                </Button>
+                <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={() => fileInputRef.current?.click()}>
+                  <Upload className="h-4 w-4" />导入数据
+                </Button>
+                <input ref={fileInputRef} type="file" accept=".json" className="hidden" onChange={handleImport} />
+                <p className="text-[10px] text-muted-foreground/50">换电脑时可用导出/导入迁移数据</p>
               </div>
             </SheetContent>
           </Sheet>
