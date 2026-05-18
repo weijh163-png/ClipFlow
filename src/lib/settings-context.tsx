@@ -34,7 +34,7 @@ const SettingsContext = createContext<SettingsContextType | undefined>(undefined
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const [showCategoryCount, setShowCategoryCount] = useState(false)
   const [alwaysOnTop, setAlwaysOnTop] = useState(false)
-  const [autoOpacity, setAutoOpacity] = useState(true)
+  const [autoOpacity, setAutoOpacity] = useState(false)
   const [desktopSticker, setDesktopSticker] = useState(false)
   const [smartHide, setSmartHide] = useState(false)
   const [smartHideDelay, setSmartHideDelay] = useState(10)

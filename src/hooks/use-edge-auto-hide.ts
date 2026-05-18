@@ -8,10 +8,12 @@ const BREATHE_LINE = 3
 const HIDE_DELAY = 300
 const ANIMATION_DURATION = 280
 const OPACITY_DELAY = 500
+const FADE_DURATION = 400
 const IDLE_OPACITY = 0.3
 
 function easeOutCubic(t: number): number { return 1 - Math.pow(1 - t, 3) }
 function easeOutBack(t: number): number { const c1 = 1.70158; const c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2) }
+function easeInOutCubic(t: number): number { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2 }
 
 export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean } = {}) {
   const stateRef = useRef({
@@ -19,6 +21,8 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     hideTimer: null as ReturnType<typeof setTimeout> | null,
     opacityTimer: null as ReturnType<typeof setTimeout> | null,
     animationFrame: null as number | null,
+    opacityAnimFrame: null as number | null,
+    currentOpacity: 1.0,
   })
 
   const getScreenRect = useCallback(async () => {
@@ -28,7 +32,33 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     return { x: 0, y: 0, w: 1920, h: 1080 }
   }, [])
 
-  const setOpacity = useCallback(async (v: number) => { invoke("set_window_opacity", { opacity: v }).catch(() => {}) }, [])
+  // 丝滑透明度渐变
+  const animateOpacity = useCallback(async (target: number) => {
+    const s = stateRef.current
+    if (s.opacityAnimFrame) cancelAnimationFrame(s.opacityAnimFrame)
+    const from = s.currentOpacity
+    if (Math.abs(from - target) < 0.01) return
+    const startTime = Date.now()
+    const animate = async () => {
+      const elapsed = Date.now() - startTime
+      const progress = Math.min(elapsed / FADE_DURATION, 1)
+      const eased = easeInOutCubic(progress)
+      const current = from + (target - from) * eased
+      s.currentOpacity = current
+      invoke("set_window_opacity", { opacity: current }).catch(() => {})
+      if (progress < 1) {
+        s.opacityAnimFrame = requestAnimationFrame(animate)
+      }
+    }
+    await animate()
+  }, [])
+
+  const setOpacity = useCallback(async (v: number) => {
+    const s = stateRef.current
+    if (s.opacityAnimFrame) cancelAnimationFrame(s.opacityAnimFrame)
+    s.currentOpacity = v
+    invoke("set_window_opacity", { opacity: v }).catch(() => {})
+  }, [])
 
   const animateWindow = useCallback(async (fromX: number, fromY: number, toX: number, toY: number, useSpring = false) => {
     const s = stateRef.current; if (s.animationFrame) cancelAnimationFrame(s.animationFrame)
@@ -55,7 +85,7 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     await setOpacity(1)
     await animateWindow(pos.x, pos.y, tx, ty, false)
     s.hidden = true
-    invoke("set_edge_hidden", { hidden: true, x: s.savedX, y: s.savedY, edge, sx: screen.x, sy: screen.y, sw: screen.w, sh: screen.h }).catch(() => {})
+    invoke("set_edge_hidden", { hidden: true, x: s.savedX, y: s.savedY, edge, sx: screen.x, sy: screen.y, sw: screen.w, h: screen.h }).catch(() => {})
   }, [getScreenRect, animateWindow, setOpacity])
 
   const doShow = useCallback(async () => {
@@ -80,21 +110,27 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     const s = stateRef.current
     if (s.opacityTimer) clearTimeout(s.opacityTimer)
     if (s.hidden) return
-    if (autoOpacity) s.opacityTimer = setTimeout(() => { if (!s.hidden) setOpacity(IDLE_OPACITY) }, OPACITY_DELAY)
+    if (autoOpacity) s.opacityTimer = setTimeout(() => { if (!s.hidden) animateOpacity(IDLE_OPACITY) }, OPACITY_DELAY)
     const edge = await checkEdge(); if (!edge) return
     if (s.hideTimer) clearTimeout(s.hideTimer)
     s.hideTimer = setTimeout(() => doHide(edge), HIDE_DELAY)
-  }, [checkEdge, doHide, setOpacity, autoOpacity])
+  }, [checkEdge, doHide, animateOpacity, autoOpacity])
 
   const onMouseEnter = useCallback(() => {
     const s = stateRef.current
     if (s.hideTimer) { clearTimeout(s.hideTimer); s.hideTimer = null }
     if (s.opacityTimer) { clearTimeout(s.opacityTimer); s.opacityTimer = null }
-    if (autoOpacity) setOpacity(1)
+    if (autoOpacity) animateOpacity(1)
     if (s.hidden) doShow()
-  }, [doShow, setOpacity, autoOpacity])
+  }, [doShow, animateOpacity, autoOpacity])
 
-  useEffect(() => { return () => { const s = stateRef.current; if (s.hideTimer) clearTimeout(s.hideTimer); if (s.opacityTimer) clearTimeout(s.opacityTimer); if (s.animationFrame) cancelAnimationFrame(s.animationFrame) } }, [])
+  useEffect(() => { return () => {
+    const s = stateRef.current
+    if (s.hideTimer) clearTimeout(s.hideTimer)
+    if (s.opacityTimer) clearTimeout(s.opacityTimer)
+    if (s.animationFrame) cancelAnimationFrame(s.animationFrame)
+    if (s.opacityAnimFrame) cancelAnimationFrame(s.opacityAnimFrame)
+  } }, [])
 
   return { onMouseLeave, onMouseEnter }
 }

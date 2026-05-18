@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "efficiency-tools",
+  "productName": "xiaomishu",
   "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "identifier": "com.xiaomishu.efficiency-tools",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "小秘书",
+        "title": "财务小秘书",
         "width": 380,
         "height": 650,
         "resizable": true,
