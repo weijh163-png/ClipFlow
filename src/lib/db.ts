@@ -3,12 +3,12 @@ import type { Task } from "@/components/task-card"
 
 let db: Database | null = null
 let initialized = false
+let dbPromise: Promise<Database> | null = null
 
-async function getDb(): Promise<Database> {
-  if (!db) {
+function initDb(): Promise<Database> {
+  if (dbPromise) return dbPromise
+  dbPromise = (async () => {
     db = await Database.load("sqlite:efficiency.db")
-  }
-  if (!initialized) {
     await db.execute(`
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
@@ -23,68 +23,59 @@ async function getDb(): Promise<Database> {
     for (const col of ["is_important", "is_urgent", "is_tax_task", "tax_id"]) {
       try { await db.execute(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`) } catch (_) {}
     }
-    await db.execute(`
-      CREATE TABLE IF NOT EXISTS deleted_tax_log (
-        tax_id TEXT PRIMARY KEY
-      )
-    `)
+    await db.execute(`CREATE TABLE IF NOT EXISTS deleted_tax_log (tax_id TEXT PRIMARY KEY)`)
     await db.execute(`
       CREATE TABLE IF NOT EXISTS clipboard_items (
         id TEXT PRIMARY KEY, content TEXT NOT NULL, type TEXT NOT NULL,
         timestamp INTEGER NOT NULL, pinned INTEGER DEFAULT 0,
-        file_path TEXT, file_name TEXT, file_size INTEGER,
-        smart_form TEXT
+        file_path TEXT, file_name TEXT, file_size INTEGER, smart_form TEXT
       )
     `)
     for (const col of ["file_path", "file_name", "file_size", "smart_form"]) {
       try { await db.execute(`ALTER TABLE clipboard_items ADD COLUMN ${col} TEXT`) } catch (_) {}
     }
     initialized = true
-  }
-  return db
+    return db
+  })()
+  return dbPromise
+}
+
+// 模块级立即启动数据库初始化（不阻塞渲染）
+initDb()
+
+async function getDb(): Promise<Database> {
+  return initDb()
 }
 
 // === Tasks ===
 
 function serializeTask(t: Task) {
   return {
-    id: t.id,
-    title: t.title,
-    description: t.description || "",
-    deadline: t.deadline.getTime(),
-    completed: t.completed ? 1 : 0,
-    category: t.category,
-    priority: t.priority || null,
+    id: t.id, title: t.title, description: t.description || "",
+    deadline: t.deadline.getTime(), completed: t.completed ? 1 : 0,
+    category: t.category, priority: t.priority || null,
     created_at: t.createdAt?.getTime() || Date.now(),
     links: t.links ? JSON.stringify(t.links) : null,
     images: t.images ? JSON.stringify(t.images) : null,
     repeat_cfg: t.repeat ? JSON.stringify(t.repeat) : null,
     reminder_cfg: t.reminder ? JSON.stringify(t.reminder) : null,
-    is_important: t.isImportant ? 1 : 0,
-    is_urgent: t.isUrgent ? 1 : 0,
-    is_tax_task: t.isTaxTask ? 1 : 0,
-    tax_id: t.taxId || null,
+    is_important: t.isImportant ? 1 : 0, is_urgent: t.isUrgent ? 1 : 0,
+    is_tax_task: t.isTaxTask ? 1 : 0, tax_id: t.taxId || null,
   }
 }
 
 function deserializeTask(row: any): Task {
   return {
-    id: row.id,
-    title: row.title,
-    description: row.description || undefined,
-    deadline: new Date(row.deadline),
-    completed: row.completed === 1,
-    category: row.category || "general",
-    priority: row.priority || undefined,
+    id: row.id, title: row.title, description: row.description || undefined,
+    deadline: new Date(row.deadline), completed: row.completed === 1,
+    category: row.category || "general", priority: row.priority || undefined,
     createdAt: new Date(row.created_at),
     links: row.links ? JSON.parse(row.links) : undefined,
     images: row.images ? JSON.parse(row.images) : undefined,
     repeat: row.repeat_cfg ? JSON.parse(row.repeat_cfg) : undefined,
     reminder: row.reminder_cfg ? JSON.parse(row.reminder_cfg) : undefined,
-    isImportant: row.is_important === 1,
-    isUrgent: row.is_urgent === 1,
-    isTaxTask: row.is_tax_task === 1,
-    taxId: row.tax_id || undefined,
+    isImportant: row.is_important === 1, isUrgent: row.is_urgent === 1,
+    isTaxTask: row.is_tax_task === 1, taxId: row.tax_id || undefined,
   }
 }
 
@@ -95,8 +86,7 @@ export async function loadTasks(): Promise<Task[]> {
 }
 
 export async function saveTask(task: Task): Promise<void> {
-  const d = await getDb()
-  const s = serializeTask(task)
+  const d = await getDb(); const s = serializeTask(task)
   await d.execute(
     `INSERT OR REPLACE INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
@@ -142,11 +132,7 @@ export async function saveAllTasks(tasks: Task[]): Promise<void> {
 // === Clipboard ===
 
 interface ClipboardItem {
-  id: string
-  content: string
-  type: string
-  timestamp: number
-  pinned: boolean
+  id: string; content: string; type: string; timestamp: number; pinned: boolean
 }
 
 export async function loadClipboard(): Promise<ClipboardItem[]> {
@@ -180,9 +166,7 @@ export async function checkTaskExists(title: string, links: { title: string; url
   if (!links || links.length === 0) return true
   for (const row of rows) {
     if (row.links) {
-      try {
-        if (JSON.stringify(JSON.parse(row.links)) === JSON.stringify(links)) return true
-      } catch (_) {}
+      try { if (JSON.stringify(JSON.parse(row.links)) === JSON.stringify(links)) return true } catch (_) {}
     }
   }
   return false
@@ -204,13 +188,7 @@ export async function saveAllClipboard(items: ClipboardItem[]): Promise<void> {
 export async function exportAllData(): Promise<string> {
   const tasks = await loadTasks()
   const clipboardItems = await loadClipboard()
-  const data = {
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    tasks,
-    clipboardItems,
-  }
-  return JSON.stringify(data, null, 2)
+  return JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), tasks, clipboardItems }, null, 2)
 }
 
 export async function importAllData(json: string): Promise<void> {

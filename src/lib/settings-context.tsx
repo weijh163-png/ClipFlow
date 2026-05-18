@@ -9,20 +9,13 @@ export const DEFAULT_TAX_LINKS: TaxLink[] = [
 ]
 
 interface SettingsContextType {
-  showCategoryCount: boolean
-  setShowCategoryCount: (v: boolean) => void
-  alwaysOnTop: boolean
-  setAlwaysOnTop: (v: boolean) => void
-  autoOpacity: boolean
-  setAutoOpacity: (v: boolean) => void
-  desktopSticker: boolean
-  setDesktopSticker: (v: boolean) => void
-  smartHide: boolean
-  setSmartHide: (v: boolean) => void
-  smartHideDelay: number
-  setSmartHideDelay: (v: number) => void
-  taxAutoReminder: boolean
-  setTaxAutoReminder: (v: boolean) => void
+  showCategoryCount: boolean; setShowCategoryCount: (v: boolean) => void
+  alwaysOnTop: boolean; setAlwaysOnTop: (v: boolean) => void
+  autoOpacity: boolean; setAutoOpacity: (v: boolean) => void
+  desktopSticker: boolean; setDesktopSticker: (v: boolean) => void
+  smartHide: boolean; setSmartHide: (v: boolean) => void
+  smartHideDelay: number; setSmartHideDelay: (v: number) => void
+  taxAutoReminder: boolean; setTaxAutoReminder: (v: boolean) => void
   viewModePreference: Record<string, "list" | "quadrant">
   setViewMode: (key: string, mode: "list" | "quadrant") => void
   globalDefaultTaxLinks: TaxLink[]
@@ -31,61 +24,56 @@ interface SettingsContextType {
 
 const SettingsContext = createContext<SettingsContextType | undefined>(undefined)
 
+// 同步读取，首次渲染即返回正确值
+function readBool(key: string, fallback: boolean): boolean {
+  try { const v = localStorage.getItem(key); return v !== null ? v === "true" : fallback } catch (_) { return fallback }
+}
+function readNum(key: string, fallback: number): number {
+  try { const v = localStorage.getItem(key); return v !== null ? parseInt(v) || fallback : fallback } catch (_) { return fallback }
+}
+function readJson<T>(key: string, fallback: T): T {
+  try { const v = localStorage.getItem(key); return v !== null ? JSON.parse(v) : fallback } catch (_) { return fallback }
+}
+
 export function SettingsProvider({ children }: { children: ReactNode }) {
-  const [showCategoryCount, setShowCategoryCount] = useState(false)
-  const [alwaysOnTop, setAlwaysOnTop] = useState(false)
-  const [autoOpacity, setAutoOpacity] = useState(false)
-  const [desktopSticker, setDesktopSticker] = useState(false)
-  const [smartHide, setSmartHide] = useState(false)
-  const [smartHideDelay, setSmartHideDelay] = useState(10)
-  const [taxAutoReminder, setTaxAutoReminder] = useState(true)
-  const [viewModePreference, setViewModePreference] = useState<Record<string, "list" | "quadrant">>({})
-  const [globalDefaultTaxLinks, setGlobalDefaultTaxLinks] = useState<TaxLink[]>(DEFAULT_TAX_LINKS)
-  const [mounted, setMounted] = useState(false)
+  const [showCategoryCount, setShowCategoryCount] = useState(() => readBool("app-show-category-count", false))
+  const [alwaysOnTop, setAlwaysOnTop] = useState(() => readBool("app-always-on-top", false))
+  const [autoOpacity, setAutoOpacity] = useState(() => readBool("app-auto-opacity", false))
+  const [desktopSticker, setDesktopSticker] = useState(() => readBool("app-desktop-sticker", false))
+  const [smartHide, setSmartHide] = useState(() => readBool("app-smart-hide", false))
+  const [smartHideDelay, setSmartHideDelay] = useState(() => readNum("app-smart-hide-delay", 10))
+  const [taxAutoReminder, setTaxAutoReminder] = useState(() => readBool("app-tax-auto-reminder", true))
+  const [viewModePreference, setViewModePreference] = useState<Record<string, "list" | "quadrant">>(() => readJson("app-view-mode-pref", {}))
+  const [globalDefaultTaxLinks, setGlobalDefaultTaxLinks] = useState<TaxLink[]>(() => readJson("app-global-tax-links", DEFAULT_TAX_LINKS))
 
+  // 副作用：窗口 API 调用（延迟到浏览器就绪）
   useEffect(() => {
-    setMounted(true)
-    const get = (k: string) => localStorage.getItem(k)
-    const sc = get("app-show-category-count")
-    const at = get("app-always-on-top")
-    const ao = get("app-auto-opacity")
-    const tr = get("app-tax-auto-reminder")
-    const vm = get("app-view-mode-pref")
-    const gl = get("app-global-tax-links")
-    if (sc !== null) setShowCategoryCount(sc === "true")
-    if (at !== null) setAlwaysOnTop(at === "true")
-    if (ao !== null) setAutoOpacity(ao === "true")
-    const ds = get("app-desktop-sticker"); if (ds !== null) setDesktopSticker(ds === "true")
-    const sh = get("app-smart-hide"); const shd = get("app-smart-hide-delay")
-    if (sh !== null) setSmartHide(sh === "true")
-    if (shd !== null) setSmartHideDelay(parseInt(shd))
-    if (tr !== null) setTaxAutoReminder(tr === "true")
-    if (vm !== null) try { setViewModePreference(JSON.parse(vm)) } catch (_) {}
-    if (gl !== null) try { setGlobalDefaultTaxLinks(JSON.parse(gl)) } catch (_) {}
-  }, [])
+    import("@tauri-apps/api/window").then(({ getCurrentWindow }) => {
+      getCurrentWindow().setAlwaysOnTop(alwaysOnTop)
+      if (desktopSticker) getCurrentWindow().setAlwaysOnBottom(true)
+    }).catch(() => {})
+  }, []) // 仅首次
 
-  useEffect(() => { if (mounted) localStorage.setItem("app-show-category-count", String(showCategoryCount)) }, [showCategoryCount, mounted])
+  // 持久化写入
+  useEffect(() => { try { localStorage.setItem("app-show-category-count", String(showCategoryCount)) } catch (_) {} }, [showCategoryCount])
   useEffect(() => {
-    if (mounted) {
-      localStorage.setItem("app-always-on-top", String(alwaysOnTop))
-      import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setAlwaysOnTop(alwaysOnTop))
-    }
-  }, [alwaysOnTop, mounted])
-  useEffect(() => { if (mounted) localStorage.setItem("app-tax-auto-reminder", String(taxAutoReminder)) }, [taxAutoReminder, mounted])
-  useEffect(() => { if (mounted) localStorage.setItem("app-view-mode-pref", JSON.stringify(viewModePreference)) }, [viewModePreference, mounted])
-  useEffect(() => { if (mounted) localStorage.setItem("app-global-tax-links", JSON.stringify(globalDefaultTaxLinks)) }, [globalDefaultTaxLinks, mounted])
-  useEffect(() => { if (mounted) localStorage.setItem("app-auto-opacity", String(autoOpacity)) }, [autoOpacity, mounted])
+    try { localStorage.setItem("app-always-on-top", String(alwaysOnTop)) } catch (_) {}
+    import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setAlwaysOnTop(alwaysOnTop)).catch(() => {})
+  }, [alwaysOnTop])
+  useEffect(() => { try { localStorage.setItem("app-auto-opacity", String(autoOpacity)) } catch (_) {} }, [autoOpacity])
   useEffect(() => {
-    if (mounted) { localStorage.setItem("app-desktop-sticker", String(desktopSticker)); import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setAlwaysOnBottom(desktopSticker)) }
-  }, [desktopSticker, mounted])
-  useEffect(() => { if (mounted) localStorage.setItem("app-smart-hide", String(smartHide)) }, [smartHide, mounted])
-  useEffect(() => { if (mounted) localStorage.setItem("app-smart-hide-delay", String(smartHideDelay)) }, [smartHideDelay, mounted])
+    try { localStorage.setItem("app-desktop-sticker", String(desktopSticker)) } catch (_) {}
+    import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setAlwaysOnBottom(desktopSticker)).catch(() => {})
+  }, [desktopSticker])
+  useEffect(() => { try { localStorage.setItem("app-smart-hide", String(smartHide)) } catch (_) {} }, [smartHide])
+  useEffect(() => { try { localStorage.setItem("app-smart-hide-delay", String(smartHideDelay)) } catch (_) {} }, [smartHideDelay])
+  useEffect(() => { try { localStorage.setItem("app-tax-auto-reminder", String(taxAutoReminder)) } catch (_) {} }, [taxAutoReminder])
+  useEffect(() => { try { localStorage.setItem("app-view-mode-pref", JSON.stringify(viewModePreference)) } catch (_) {} }, [viewModePreference])
+  useEffect(() => { try { localStorage.setItem("app-global-tax-links", JSON.stringify(globalDefaultTaxLinks)) } catch (_) {} }, [globalDefaultTaxLinks])
 
   const setViewMode = (key: string, mode: "list" | "quadrant") => {
     setViewModePreference(prev => ({ ...prev, [key]: mode }))
   }
-
-  if (!mounted) return null
 
   return (
     <SettingsContext.Provider value={{ showCategoryCount, setShowCategoryCount, alwaysOnTop, setAlwaysOnTop, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay, taxAutoReminder, setTaxAutoReminder, viewModePreference, setViewMode, globalDefaultTaxLinks, setGlobalDefaultTaxLinks }}>
