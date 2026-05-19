@@ -41,10 +41,22 @@ const TRIGGER_KEYWORDS = [
   "腾讯文档", "金山文档", "共享表格", "在线表格",
   "@全体成员", "@所有人",
   "审计", "税金计提", "资金预计使用", "纳税调整", "平账", "社保", "借款明细", "汇算清缴",
+  // 财务/办公场景扩展
+  "表格", "附件", "请查收", "请确认", "请回复", "请处理", "请完成",
+  "数据", "统计", "汇总", "台账", "明细", "清单",
+  "发票", "凭证", "报销", "预算", "支出", "收入",
+  "纳税", "申报", "缴款", "退税", "备案",
+  "excel", "sheet", "doc", "pdf",
+  "请各位", "各位同事", "大家好", "通知",
 ]
 
 function shouldTriggerSmartForm(text: string): boolean {
-  return TRIGGER_KEYWORDS.some(k => text.includes(k))
+  if (TRIGGER_KEYWORDS.some(k => text.toLowerCase().includes(k.toLowerCase()))) return true
+  // URL + 一段文字 → 大概率是任务
+  const urls = text.match(/https?:\/\/[^\s]+/g)
+  const cleaned = text.replace(/https?:\/\/[^\s]+/g, '').trim()
+  if (urls && urls.length > 0 && cleaned.length > 20) return true
+  return false
 }
 
 function parseDeadline(text: string): number | null {
@@ -158,11 +170,7 @@ export function ClipboardHistory() {
   const [dbLoaded, setDbLoaded] = useState(false)
   const [previewImage, setPreviewImage] = useState<string | null>(null)
   const [formDialog, setFormDialog] = useState<{ open: boolean; smartForm: SmartFormData; itemId: string }>({ open: false, smartForm: null as unknown as SmartFormData, itemId: "" })
-  const [taskPrompt, setTaskPrompt] = useState<{ show: boolean; smartForm: SmartFormData; itemId: string }>({ show: false, smartForm: null as unknown as SmartFormData, itemId: "" })
   const { showCategoryCount } = useSettings()
-
-  // 10秒自动关闭横幅
-  useEffect(() => { if (!taskPrompt.show) return; const t = setTimeout(() => setTaskPrompt({ show: false, smartForm: null as unknown as SmartFormData, itemId: "" }), 10000); return () => clearTimeout(t) }, [taskPrompt.show])
 
   useEffect(() => { loadClipboard().then(rows => { if (rows.length > 0) setItems(rows.map(r=>({ id: r.id, content: r.content, type: (r.type==="text"||r.type==="image"||r.type==="file"||r.type==="form")?r.type:"text", timestamp: new Date(r.timestamp), pinned: r.pinned, filePath: r.filePath, fileName: r.fileName, fileSize: r.fileSize, smartForm: r.smartForm?JSON.parse(r.smartForm):undefined }))); setDbLoaded(true) }).catch(e => { console.error("Clipboard load failed:", e); setDbLoaded(true) }) }, [])
 
@@ -188,13 +196,22 @@ export function ClipboardHistory() {
       setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 200)); persist(item)
       const now = Date.now()
       const deadlineTime = sf.deadline
+      // 有明确截止日且在未来 → 静默自动创建
       if (deadlineTime && deadlineTime > now) {
         checkTaskExists(sf.taskType, sf.relatedUrls.length > 0 ? sf.relatedUrls : undefined).then(exists => {
           if (!exists) {
             saveTask({ id: Date.now().toString(), title: sf.taskType, description: sf.requirements.join("；") || sf.description, deadline: new Date(deadlineTime), completed: false, category: "table-task", links: sf.relatedUrls, createdAt: new Date(), isImportant: false, isUrgent: false }).then(() => console.log("任务已自动创建:", sf.taskType)).catch(err => console.error("创建任务失败:", err))
-          } else { console.log("任务已存在，跳过创建:", sf.taskType) }
+          }
         })
-      } else if (!deadlineTime) { setTaskPrompt({ show: true, smartForm: sf, itemId: id }) }
+      } else {
+        // 无明确截止日 → 自动用明天17:00静默创建，不弹横幅
+        const defaultDl = new Date(); defaultDl.setDate(defaultDl.getDate() + 1); defaultDl.setHours(17, 0, 0, 0)
+        checkTaskExists(sf.taskType, sf.relatedUrls.length > 0 ? sf.relatedUrls : undefined).then(exists => {
+          if (!exists) {
+            saveTask({ id: Date.now().toString(), title: sf.taskType, description: sf.requirements.join("；") || sf.description, deadline: defaultDl, completed: false, category: "table-task", links: sf.relatedUrls, createdAt: new Date(), isImportant: false, isUrgent: false }).then(() => console.log("任务已自动创建(默认):", sf.taskType)).catch(err => console.error("创建任务失败:", err))
+          }
+        })
+      }
       return
     }
     const item: ClipboardItem = { id, content, type: "text", timestamp: new Date(), pinned: false }
@@ -224,8 +241,7 @@ export function ClipboardHistory() {
   return (
     <div className="flex h-full flex-col">
       <div className="mb-2 relative"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input placeholder="搜索剪切板..." value={searchQuery} onChange={e => setSearchQuery(e.target.value)} className="pl-9 bg-secondary/50 border-0 focus-visible:ring-1" /></div>
-      {/* 横幅提示 */}
-      {taskPrompt.show && taskPrompt.smartForm && (
+      {false && (
         <div className="mb-2 bg-orange-500 text-white px-3 py-2 rounded-lg flex items-center gap-2 animate-in slide-in-from-top-1">
           <Sparkles className="h-3.5 w-3.5" />
           <span className="text-xs flex-1">检测到任务：<strong>{taskPrompt.smartForm.taskType}</strong></span>

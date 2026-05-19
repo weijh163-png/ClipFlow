@@ -249,6 +249,12 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
     })
   }, [task.id, task.images, onUpdate])
 
+  const taxBadgeCls = compact
+    ? "ml-1.5 inline-flex items-center rounded-full bg-amber-500/15 px-1.5 py-0 text-[9px] font-medium text-amber-600"
+    : "ml-1.5 inline-flex items-center rounded-full bg-amber-500/15 px-1.5 py-0 text-[10px] font-medium text-amber-600"
+  const renderTaxBadge = () =>
+    task.isTaxTask ? <span className={taxBadgeCls}>税务</span> : null
+
   const handleInsertImage = useCallback(() => {
     const input = document.createElement("input")
     input.type = "file"
@@ -341,7 +347,8 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
           onMouseEnter={() => { setIsHovered(true); hoverTimerRef.current = setTimeout(() => setShowPreview(true), 500) }}
           onMouseLeave={() => { setIsHovered(false); setShowPreview(false); if (hoverTimerRef.current) { clearTimeout(hoverTimerRef.current); hoverTimerRef.current = null } }}
           className={cn(
-            "group relative overflow-hidden rounded-xl border border-transparent bg-card px-3 py-2.5 shadow-sm backdrop-blur-sm transition-all duration-300 hover:shadow-md hover:border-border/50",
+            "group relative overflow-hidden rounded-xl border border-transparent bg-card shadow-sm backdrop-blur-sm transition-all duration-300 hover:shadow-md hover:border-border/50",
+            compact ? "px-2 py-1.5" : "px-3 py-2.5",
             !task.completed && "cursor-pointer",
             task.completed && "opacity-50 cursor-default",
             isHighlighted && "bg-primary/10 border-primary/30",
@@ -372,8 +379,8 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
           )}
 
           <div className="relative flex items-center gap-2">
-            {/* 拖拽手柄 */}
-            <div {...attributes} {...listeners}
+            {/* 拖拽手柄（四象限模式隐藏以释放横向空间） */}
+            {!compact && <div {...attributes} {...listeners}
               className={cn(
                 "cursor-grab touch-none shrink-0 transition-all duration-200",
                 isHovered ? "opacity-100 text-muted-foreground/20" : "opacity-0",
@@ -381,7 +388,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
               )}
             >
               <GripVertical className="h-4 w-4" />
-            </div>
+            </div>}
 
             {/* 复选框（四象限模式隐藏以释放横向空间） */}
             {!compact && <motion.div
@@ -416,7 +423,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                 />
               ) : task.description && !compact ? (
                 <>
-                  <h3 className={cn("text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")}>{task.title}{task.isTaxTask ? <span className="ml-1.5 inline-flex items-center rounded-full bg-amber-500/15 px-1.5 py-0 text-[10px] font-medium text-amber-600">税务</span> : null}</h3>
+                  <h3 className={cn("text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")}>{task.title}{renderTaxBadge()}</h3>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
                     <p className="text-[11px] text-muted-foreground/60 truncate flex-1">{task.description}</p>
                     <div className="shrink-0 flex items-center gap-1">{renderRight()}</div>
@@ -424,7 +431,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                 </>
               ) : (
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className={cn(compact ? "font-medium text-foreground select-none truncate" : "text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")} style={compact ? { fontSize: "clamp(10px, 1.1vw, 11.5px)" } : undefined}>{task.title}{task.isTaxTask ? <span className="ml-1.5 inline-flex items-center rounded-full bg-amber-500/15 px-1.5 py-0 text-[10px] font-medium text-amber-600">税务</span> : null}</h3>
+                  <h3 className={cn(compact ? "font-medium text-foreground select-none truncate" : "text-sm font-medium text-foreground truncate select-none", task.completed && "text-muted-foreground line-through")} style={compact ? { fontSize: "clamp(9px, 1vw, 10.5px)" } : undefined}>{task.title}{renderTaxBadge()}</h3>
                   <div className="shrink-0 flex items-center gap-1">{renderRight()}</div>
                 </div>
               )}

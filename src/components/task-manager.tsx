@@ -21,7 +21,7 @@ import {
 import { TaskCard, type Task } from "@/components/task-card"
 import { CompletedTasks } from "@/components/completed-tasks"
 import { loadTasks, saveAllTasks, deleteTaskFromDb, findTaskByTaxId, isTaxTaskDeleted, markTaxTaskDeleted } from "@/lib/db"
-import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus, Grid3X3, List, AlertTriangle, Zap, GripVertical } from "lucide-react"
+import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus, Grid3X3, List, AlertTriangle, Zap } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useSettings } from "@/lib/settings-context"
 import { getTaxDeadline, getTaxId, getTaxTitle, getAnnualTaxNodes, getAnnualTaxDeadline, type AnnualTaxNode } from "@/services/tax-engine"
@@ -85,12 +85,8 @@ function QuadrantTaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isHi
   }
 
   return (
-    <div className="flex items-start gap-0.5 group/qcard">
-      {/* 单拖拽手柄 */}
-      <span className="shrink-0 cursor-grab active:cursor-grabbing text-muted-foreground/25 hover:text-muted-foreground/60 transition-colors mt-1.5 p-0.5"
-        onMouseDown={onMouseDown} title="拖拽移入目标象限">
-        <GripVertical className="h-3.5 w-3.5" />
-      </span>
+    <div className="flex items-start gap-0 group/qcard"
+      onMouseDown={onMouseDown} title="拖拽移入目标象限">
       <div className="flex-1 min-w-0">
         <TaskCard task={task} onToggle={onToggle} onUpdate={onUpdate}
           onPostpone={onPostpone} onDelete={onDelete}
