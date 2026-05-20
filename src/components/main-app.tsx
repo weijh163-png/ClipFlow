@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
   Download, Upload, Palette, Check, ChevronDown, Pin, Wrench, FolderPlus, Power, Info,
-  Layout, ChevronRight, Bell, Package, Landmark,
+  Layout, ChevronRight, Bell, Package, Building2,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { save, open } from "@tauri-apps/plugin-dialog"
@@ -192,7 +192,7 @@ export default function MainApp() {
                     exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2 }} className="overflow-hidden">
                     <div className="space-y-1 pt-0.5">
                       <div className="rounded-md px-2 py-1.5 hover:bg-secondary/50 transition-colors">
-                        <div className="flex items-center gap-1.5 mb-1"><Landmark className="h-3 w-3 text-blue-500"/><span className="text-[11px] font-medium">银行对账</span></div>
+                        <div className="flex items-center gap-1.5 mb-1"><Building2 className="h-3 w-3 text-blue-500"/><span className="text-[11px] font-medium">银行对账</span></div>
                         <Button variant="outline" size="sm" className="w-full h-6 text-[10px]" onClick={() => invoke("open_bank_recon").catch(console.error)}>打开独立窗口</Button>
                       </div>
                       <div className="rounded-md px-2 py-1.5 hover:bg-secondary/50 transition-colors">
