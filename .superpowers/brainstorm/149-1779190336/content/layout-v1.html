@@ -1,0 +1,77 @@
+<h2>对账功能 UI 布局方案</h2>
+<p class="subtitle">选项 B — 对账升级为独立 Tag，与剪切板、待办同级</p>
+
+<div class="split">
+  <div class="mockup">
+    <div class="mockup-header">当前布局</div>
+    <div class="mockup-body">
+      <div class="mock-nav">效率工具</div>
+      <div style="display:flex; gap:4px; margin:8px 0;">
+        <button class="mock-button" style="background:var(--muted); color:white;">剪切板</button>
+        <button class="mock-button" style="background:var(--primary); color:white;">待办</button>
+      </div>
+      <div class="placeholder" style="height:200px;">待办任务列表</div>
+    </div>
+  </div>
+  <div class="mockup">
+    <div class="mockup-header">方案 B：新增"对账"Tab</div>
+    <div class="mockup-body">
+      <div class="mock-nav">效率工具</div>
+      <div style="display:flex; gap:4px; margin:8px 0;">
+        <button class="mock-button" style="background:var(--muted); color:white;">剪切板</button>
+        <button class="mock-button" style="background:var(--muted); color:white;">待办</button>
+        <button class="mock-button" style="background:var(--primary); color:white;font-weight:bold;">对账</button>
+      </div>
+      <div class="placeholder" style="height:200px;">
+        <div style="display:flex; gap:4px; margin-bottom:8px;">
+          <button class="mock-button" style="font-size:10px; padding:2px 6px;">应收对账</button>
+          <button class="mock-button" style="font-size:10px; padding:2px 6px; background:var(--muted);">银行对账</button>
+        </div>
+        <div style="font-size:10px; color:var(--muted-foreground); margin-bottom:4px;">┌ 导入发票 ── 导入流水 ── 自动匹配 ── 查看报告 ─┐</div>
+        <div class="placeholder" style="height:120px; font-size:11px;">匹配结果表格 + 置信度标识</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="section">
+  <h3>工作流：导入 → 匹配 → 确认 → 报告</h3>
+  <div style="display:flex; gap:12px; align-items:center; padding:12px 0;">
+    <div style="text-align:center; padding:8px 12px; background:var(--secondary); border-radius:8px;">
+      <div style="font-weight:bold; font-size:13px;">1. 导入</div>
+      <div style="font-size:10px; color:var(--muted-foreground);">拖放/浏览 Excel<br>自动识别列映射</div>
+    </div>
+    <div style="font-size:18px;">→</div>
+    <div style="text-align:center; padding:8px 12px; background:var(--secondary); border-radius:8px;">
+      <div style="font-weight:bold; font-size:13px;">2. 匹配</div>
+      <div style="font-size:10px; color:var(--muted-foreground);">6轮自动匹配<br>置信度分级展示</div>
+    </div>
+    <div style="font-size:18px;">→</div>
+    <div style="text-align:center; padding:8px 12px; background:var(--secondary); border-radius:8px;">
+      <div style="font-weight:bold; font-size:13px;">3. 确认</div>
+      <div style="font-size:10px; color:var(--muted-foreground);">待确认列表<br>批量确认/拒绝</div>
+    </div>
+    <div style="font-size:18px;">→</div>
+    <div style="text-align:center; padding:8px 12px; background:var(--secondary); border-radius:8px;">
+      <div style="font-weight:bold; font-size:13px;">4. 报告</div>
+      <div style="font-size:10px; color:var(--muted-foreground);">应收账款明细表<br>按项目/客商导出 Excel</div>
+    </div>
+  </div>
+</div>
+
+<div class="options">
+  <div class="option" data-choice="a" onclick="toggleSelect(this)">
+    <div class="letter">A</div>
+    <div class="content">
+      <h3>OK，就按这个布局</h3>
+      <p>对账独立 Tab，4 步工作流。继续细化数据模型和表结构</p>
+    </div>
+  </div>
+  <div class="option" data-choice="b" onclick="toggleSelect(this)">
+    <div class="letter">B</div>
+    <div class="content">
+      <h3>对账不要占一个 Tag</h3>
+      <p>放在锦囊里作为大工具，或放在待办下面的子 Tab</p>
+    </div>
+  </div>
+</div>

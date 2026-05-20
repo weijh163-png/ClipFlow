@@ -3,10 +3,13 @@
   "identifier": "default",
   "description": "enables the default permissions",
   "windows": [
-    "main"
+    "main",
+    "bank-recon"
   ],
   "permissions": [
     "core:default",
+    "core:window:allow-create",
+    "core:window:allow-show",
     "core:window:allow-start-dragging",
     "core:window:allow-close",
     "core:window:allow-set-always-on-top",

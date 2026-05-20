@@ -82,6 +82,20 @@ fn set_window_opacity(_window: tauri::Window, _opacity: f64) -> Result<(), Strin
     Ok(()) // non-Windows: no-op
 }
 
+mod reconciliation;
+
+#[tauri::command]
+fn open_bank_recon(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::WebviewUrl;
+    use tauri::WebviewWindowBuilder;
+    let label = "bank-recon";
+    if let Some(w) = app.get_webview_window(label) { let _ = w.set_focus(); return Ok(()); }
+    WebviewWindowBuilder::new(&app, label, WebviewUrl::App("bank-recon.html".into()))
+        .title("银行对账工具").inner_size(1100.0, 750.0).min_inner_size(800.0, 500.0).center()
+        .build().map_err(|e| format!("{}", e))?;
+    Ok(())
+}
+
 #[tauri::command]
 fn schedule_shutdown(minutes: u32) -> Result<(), String> {
     Command::new("shutdown")
@@ -114,7 +128,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(Arc::new(Mutex::new(EdgeHideState::default())))
-        .invoke_handler(tauri::generate_handler![schedule_shutdown, cancel_shutdown, set_edge_hidden, set_window_opacity])
+        .invoke_handler(tauri::generate_handler![schedule_shutdown, cancel_shutdown, set_edge_hidden, set_window_opacity, open_bank_recon])
         .setup(|app| {
             // 全局光标轮询 → 唤醒贴边隐藏的窗口
             let h = app.handle().clone();
