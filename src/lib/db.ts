@@ -138,7 +138,7 @@ interface ClipboardItem {
 
 export async function loadClipboard(): Promise<ClipboardItem[]> {
   const d = await getDb()
-  const rows: any[] = await d.select("SELECT * FROM clipboard_items ORDER BY timestamp DESC LIMIT 200")
+  const rows: any[] = await d.select("SELECT * FROM clipboard_items ORDER BY timestamp DESC LIMIT 100")
   return rows.map(r => ({ ...r, pinned: r.pinned === 1, filePath: r.file_path, fileName: r.file_name, fileSize: r.file_size, smartForm: r.smart_form }))
 }
 

@@ -122,7 +122,7 @@ pub fn run() {
             let es = edge_state.inner().clone();
             thread::spawn(move || {
                 loop {
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(200));
                     let s = es.lock().unwrap();
                     if !s.hidden { drop(s); continue; }
                     let edge = s.edge.clone();
@@ -224,40 +224,58 @@ pub fn run() {
                 )?;
             }
 
-            // 剪贴板监控
+            // 剪贴板监控（性能优化：降频+先指纹比对再PNG+大图跳过+空闲检测）
             let handle = app.handle().clone();
-            let last_fp = Arc::new(Mutex::new(String::new()));
+            let last_text = Arc::new(Mutex::new(String::new()));
+            let last_img_fp = Arc::new(Mutex::new(String::new()));
 
             thread::spawn(move || {
+                let mut interval = 2000u64;
+                let mut idle_count = 0u32;
                 thread::sleep(Duration::from_millis(500));
                 loop {
-                    thread::sleep(Duration::from_millis(800));
+                    thread::sleep(Duration::from_millis(interval));
                     let mut clipboard = match arboard::Clipboard::new() {
                         Ok(c) => c,
-                        Err(_) => continue,
+                        Err(_) => { idle_count += 1; continue; }
                     };
+
                     if let Ok(text) = clipboard.get_text() {
                         let trimmed = text.trim().to_string();
                         if !trimmed.is_empty() {
-                            let mut last = last_fp.lock().unwrap();
+                            let mut last = last_text.lock().unwrap();
                             if *last != trimmed {
                                 *last = trimmed.clone();
                                 let _ = handle.emit("clipboard-change", ClipboardPayload { r#type: "text".into(), content: trimmed });
+                                idle_count = 0; interval = 2000;
                             }
                             continue;
                         }
                     }
+
+                    // 图片：先指纹，有变化才PNG转换
                     if let Ok(image_data) = clipboard.get_image() {
-                        if let Some(data_url) = image_to_data_url(&image_data) {
-                            let fp = format!("{}x{}-{:?}", image_data.width, image_data.height,
-                                &image_data.bytes.iter().take(64).collect::<Vec<_>>());
-                            let mut last = last_fp.lock().unwrap();
-                            if *last != fp {
-                                *last = fp;
+                        let fp = format!("{}x{}-{:?}", image_data.width, image_data.height,
+                            &image_data.bytes.iter().take(64).collect::<Vec<_>>());
+                        let mut last = last_img_fp.lock().unwrap();
+                        if *last != fp {
+                            *last = fp.clone();
+                            // >10MB 大图跳过
+                            if image_data.bytes.len() > 10_000_000 {
+                                let _ = handle.emit("clipboard-change", ClipboardPayload {
+                                    r#type: "image".into(),
+                                    content: format!("data:image/png;base64,(图片过大:{}MB)", image_data.bytes.len() / 1_000_000),
+                                });
+                            } else if let Some(data_url) = image_to_data_url(&image_data) {
                                 let _ = handle.emit("clipboard-change", ClipboardPayload { r#type: "image".into(), content: data_url });
                             }
+                            idle_count = 0; interval = 2000;
                         }
+                        continue;
                     }
+
+                    idle_count += 1;
+                    if idle_count > 30 { interval = 5000; }
                 }
             });
 
@@ -280,8 +298,13 @@ fn image_to_data_url(img: &arboard::ImageData) -> Option<String> {
     if w == 0 || h == 0 || img.bytes.len() < 4 { return None; }
     let rgba: Vec<u8> = img.bytes.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
     let img_buffer = image::RgbaImage::from_raw(w, h, rgba)?;
+    // 缩略图 max 300px → 内存降 90%+
+    let thumb = if w > 300 || h > 300 {
+        let ratio = 300.0 / w.max(h) as f64;
+        image::imageops::resize(&img_buffer, (w as f64 * ratio) as u32, (h as f64 * ratio) as u32, image::imageops::FilterType::Lanczos3)
+    } else { img_buffer };
     let mut png_bytes = Vec::new();
-    { let mut cursor = std::io::Cursor::new(&mut png_bytes); img_buffer.write_to(&mut cursor, image::ImageFormat::Png).ok()?; }
+    { let mut cursor = std::io::Cursor::new(&mut png_bytes); thumb.write_to(&mut cursor, image::ImageFormat::Png).ok()?; }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
     Some(format!("data:image/png;base64,{}", b64))
 }

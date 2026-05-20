@@ -183,17 +183,17 @@ export function ClipboardHistory() {
     const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
     if (eventType === "image") {
       const item: ClipboardItem = { id, content, type: "image", timestamp: new Date(), pinned: false }
-      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 200)); persist(item); return
+      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 100)); persist(item); return
     }
     const file = detectFilePath(content)
     if (file) {
       const item: ClipboardItem = { id, content, type: "file", timestamp: new Date(), pinned: false, fileName: file.fileName, filePath: file.filePath }
-      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 200)); persist(item); return
+      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 100)); persist(item); return
     }
     if (shouldTriggerSmartForm(content)) {
       const sf = processSmartForm(content)
       const item: ClipboardItem = { id, content, type: "form", timestamp: new Date(), pinned: false, smartForm: sf }
-      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 200)); persist(item)
+      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 100)); persist(item)
       const now = Date.now()
       const deadlineTime = sf.deadline
       // 有明确截止日且在未来 → 静默自动创建
@@ -215,7 +215,7 @@ export function ClipboardHistory() {
       return
     }
     const item: ClipboardItem = { id, content, type: "text", timestamp: new Date(), pinned: false }
-    setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 200)); persist(item)
+    setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 100)); persist(item)
   }, [persist])
 
   useEffect(() => { const unlisten = listen<ClipboardEventPayload>("clipboard-change", e => addItem(e.payload.content, e.payload.type)); return () => { unlisten.then(f => f()) } }, [addItem])
