@@ -1,0 +1,32 @@
+
+> efficiency-tools@0.0.0 tauri
+> tauri build --verbose
+
+       Debug [tauri_cli::helpers::app_paths] Found Tauri project inside E:\历史粘贴-tauri\src-tauri on early lookup
+        Info [tauri_cli::build] Looking up installed tauri packages to check mismatched versions...
+     Running [tauri_cli::helpers] beforeBuildCommand `npm run build`
+       Debug [tauri_cli::helpers] Setting environment for hook {"TAURI_ENV_ARCH": "x86_64", "TAURI_ENV_PLATFORM": "windows", "TAURI_ENV_TARGET_TRIPLE": "x86_64-pc-windows-msvc", "TAURI_ENV_FAMILY": "windows", "TAURI_ENV_PLATFORM_VERSION": "10.0.28000"}
+     Running [tauri_cli] Command `cmd /S /C npm run build`
+
+> efficiency-tools@0.0.0 build
+> tsc --noEmit && vite build
+
+[36mvite v8.0.13 [32mbuilding client environment for production...[36m[39m
+[2Ktransforming...✓ 2273 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.52 kB │ gzip:   0.34 kB
+dist/assets/index-DdusWE1G.css  135.51 kB │ gzip:  20.74 kB
+dist/assets/index-v79KeWpF.js   673.11 kB │ gzip: 205.94 kB
+
+[33m[33m[INEFFECTIVE_DYNAMIC_IMPORT] [0mnode_modules/@tauri-apps/api/window.js is dynamically imported by src/lib/settings-context.tsx but also statically imported by src/components/main-app.tsx, src/hooks/use-edge-auto-hide.ts, dynamic import will not move module into another chunk.
+[39m
+[33m[33m[INEFFECTIVE_DYNAMIC_IMPORT] [0mnode_modules/@tauri-apps/plugin-shell/dist-js/index.js is dynamically imported by src/components/clipboard-history.tsx but also statically imported by src/components/task-card.tsx, dynamic import will not move module into another chunk.
+[39m
+[32m✓ built in 1.74s[39m
+     Running [tauri_cli] Command `cargo build --bins --features tauri/custom-protocol --release`
+   Compiling app v0.1.0 (E:\历史粘贴-tauri\src-tauri)
+    Finished `release` profile [optimized] target(s) in 1m 56s
+       Built [tauri_cli::build] application at: E:\历史粘贴-tauri\src-tauri\target\release\xiaomishu.exe
+failed to bundle project `系统找不到指定的文件。 (os error 2)`
+       Error [tauri_cli_node] failed to bundle project `系统找不到指定的文件。 (os error 2)`
