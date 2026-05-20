@@ -133,19 +133,20 @@ export async function saveAllTasks(tasks: Task[]): Promise<void> {
 
 interface ClipboardItem {
   id: string; content: string; type: string; timestamp: number; pinned: boolean
+  filePath?: string; fileName?: string; fileSize?: number; smartForm?: string
 }
 
 export async function loadClipboard(): Promise<ClipboardItem[]> {
   const d = await getDb()
   const rows: any[] = await d.select("SELECT * FROM clipboard_items ORDER BY timestamp DESC LIMIT 200")
-  return rows.map(r => ({ ...r, pinned: r.pinned === 1 }))
+  return rows.map(r => ({ ...r, pinned: r.pinned === 1, filePath: r.file_path, fileName: r.file_name, fileSize: r.file_size, smartForm: r.smart_form }))
 }
 
 export async function saveClipboardItem(item: ClipboardItem): Promise<void> {
   const d = await getDb()
   await d.execute(
-    "INSERT OR REPLACE INTO clipboard_items (id, content, type, timestamp, pinned) VALUES ($1, $2, $3, $4, $5)",
-    [item.id, item.content, item.type, item.timestamp, item.pinned ? 1 : 0]
+    "INSERT OR REPLACE INTO clipboard_items (id, content, type, timestamp, pinned, file_path, file_name, file_size, smart_form) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    [item.id, item.content, item.type, item.timestamp, item.pinned ? 1 : 0, item.filePath || null, item.fileName || null, item.fileSize || null, item.smartForm || null]
   )
 }
 
@@ -177,8 +178,8 @@ export async function saveAllClipboard(items: ClipboardItem[]): Promise<void> {
   await d.execute("DELETE FROM clipboard_items")
   for (const item of items) {
     await d.execute(
-      "INSERT INTO clipboard_items (id, content, type, timestamp, pinned) VALUES ($1, $2, $3, $4, $5)",
-      [item.id, item.content, item.type, item.timestamp, item.pinned ? 1 : 0]
+      "INSERT INTO clipboard_items (id, content, type, timestamp, pinned, file_path, file_name, file_size, smart_form) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+      [item.id, item.content, item.type, item.timestamp, item.pinned ? 1 : 0, (item as any).filePath || null, (item as any).fileName || null, (item as any).fileSize || null, (item as any).smartForm || null]
     )
   }
 }
