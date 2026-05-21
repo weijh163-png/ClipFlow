@@ -116,6 +116,12 @@ export default function MainApp() {
           <span className="text-xs font-medium text-foreground">效率工具</span>
         </div>
         <div className="flex items-center gap-0.5">
+          {/* 银行对账 — 标题栏直接入口 */}
+          <button onClick={() => invoke("open_bank_recon").catch(console.error)}
+            className="h-6 px-2 text-[10px] font-medium rounded-md bg-blue-500 text-white hover:bg-blue-600 transition-colors"
+            title="银行对账">🏦 对账</button>
+        </div>
+        <div className="flex items-center gap-0.5">
           {/* 窗口置顶 */}
           <button
             onClick={() => setAlwaysOnTop(!alwaysOnTop)}
