@@ -1,73 +1,45 @@
-# React + TypeScript + Vite
+# Flux 🚀
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+> **A minimalist, lightning-fast, and beautiful clipboard manager built with Rust and Tauri.**
+> 一个基于 Rust 和 Tauri 构建的、极简、丝滑且高颜值的跨平台剪切板管理工具。
 
-Currently, two official plugins are available:
+[![GitHub license](https://img.shields.io/github/license/YOUR_USERNAME/flux)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/YOUR_USERNAME/flux)](https://github.com/YOUR_USERNAME/flux/stargazers)
+[![GitHub issues](https://img.shields.io/github/issues/YOUR_USERNAME/flux)](https://github.com/YOUR_USERNAME/flux/issues)
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+---
 
-## React Compiler
+## ✨ 核心特性
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+*   **极致轻量**：基于 Rust 后端与 Tauri 框架，启动极快，内存占用几乎可忽略。
+*   **现代 UI 设计**：采用极简主义美学，完美支持深色模式与毛玻璃特效，专注内容本身。
+*   **隐私优先**：所有历史记录均本地存储，绝不触碰任何网络连接，保护你的复制数据。
+*   **智能分类**：自动识别文本、图片、代码片段，并进行可视化排列。
+*   **键盘驱动**：支持全局热键唤出，支持快捷键直接粘贴，让手指离开鼠标完成工作。
+*   **跨平台**：完美适配 Windows, macOS, Linux。
 
-## Expanding the ESLint configuration
+## 📸 预览
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+*(在此处插入你的软件运行截图，建议一张主界面，一张设置页面)*
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+## 🚀 快速开始
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
+### 安装
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
+你可以通过以下方式安装 Flux：
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+*   **Windows**: 下载 `.msi` 或 `.exe` 安装包。
+*   **macOS**: 下载 `.dmg` 文件安装。
+*   **Linux**: 下载 `.deb` 或 `.AppImage` 文件。
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+[👉 点击此处查看最新发布版本](https://github.com/YOUR_USERNAME/flux/releases)
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
+## 🛠 开发指南
+
+如果你想参与贡献或自定义构建：
+
+1. **环境准备**：确保已安装 [Rust](https://www.rust-lang.org/) 环境。
+2. **克隆项目**：
+```bash
+   git clone [https://github.com/YOUR_USERNAME/flux.git](https://github.com/YOUR_USERNAME/flux.git)
+   cd flux
