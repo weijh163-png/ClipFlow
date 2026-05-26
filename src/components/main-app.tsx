@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
   Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, Power,
-  Layout, ChevronRight, Building2,
+  Layout, ChevronRight, Building2, ReceiptText,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { listen } from "@tauri-apps/api/event"
@@ -223,6 +223,11 @@ export default function MainApp() {
                     {/* 灵犀对账 — 行内点击 */}
                     <div onClick={() => invoke("open_bank_recon").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
                       <span className="flex items-center gap-1.5 text-[11px]"><Building2 className="h-3 w-3 text-blue-500" />灵犀对账</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </div>
+                    {/* 发票对账 — 行内点击 */}
+                    <div onClick={() => invoke("open_invoice_recon").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-[11px]"><ReceiptText className="h-3 w-3 text-purple-500" />发票对账</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
                     {/* 批量创建文件夹 — 行内点击 */}

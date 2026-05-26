@@ -5,7 +5,8 @@
   "windows": [
     "main",
     "bank-recon",
-    "clipboard-popup"
+    "clipboard-popup",
+    "invoice-recon"
   ],
   "permissions": [
     "core:default",

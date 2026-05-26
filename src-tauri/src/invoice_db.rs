@@ -74,6 +74,12 @@ pub struct ARAgingSummary {
 }
 
 #[derive(Debug, Serialize, Clone)]
+pub struct ReconResultData {
+    pub matches: Vec<MatchResult>,
+    pub summary: ReconSummary,
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct ReconSummary {
     pub total_invoices: i64,
     pub total_bank_txns: i64,
@@ -364,7 +370,7 @@ fn days_between(a: &str, b: &str) -> i64 {
 }
 
 #[tauri::command]
-pub fn run_invoice_recon() -> Result<(Vec<MatchResult>, ReconSummary), String> {
+pub fn run_invoice_recon() -> Result<ReconResultData, String> {
     init_db_once();
     let conn = get_conn()?;
 
@@ -425,7 +431,8 @@ pub fn run_invoice_recon() -> Result<(Vec<MatchResult>, ReconSummary), String> {
             let bk_tokens = cn_tokens(&bk_text);
             if !inv_tokens.is_empty() && !bk_tokens.is_empty() {
                 let hits = inv_tokens.iter().filter(|t| bk_tokens.contains(t)).count();
-                if hits as f64 / inv_tokens.len() as f64 < 0.25 {
+                let ratio = hits as f64 / inv_tokens.len() as f64;
+                if ratio < 0.25 {
                     continue;
                 }
             }
@@ -525,10 +532,9 @@ pub fn run_invoice_recon() -> Result<(Vec<MatchResult>, ReconSummary), String> {
     // R5: Unique amount auto-match — same direction, unique amount on both sides
     let mut amt_inv_map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
     let mut amt_bank_map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
-    for (inv_id, _, _, _, _, inv_amt, inv_dir) in &invoices {
+    for (inv_id, _, _, _, _, inv_amt, _inv_dir) in &invoices {
         if used_invoices.contains(inv_id) { continue; }
         let key = (inv_amt * 100.0).round() as i64;
-        let dir_key = format!("{}_{}", inv_dir, key);
         amt_inv_map.entry(key).or_default().push(*inv_id);
     }
     for (bk_id, _, bk_amt, bk_dir, _, _) in &bank_txns {
@@ -604,7 +610,7 @@ pub fn run_invoice_recon() -> Result<(Vec<MatchResult>, ReconSummary), String> {
         total_matched_amount,
     };
 
-    Ok((matched_results, summary))
+    Ok(ReconResultData { matches: matched_results, summary })
 }
 
 #[tauri::command]
@@ -707,7 +713,7 @@ pub fn get_ar_aging(today_override: Option<String>) -> Result<(Vec<ARAgingItem>,
 
     let mut items = Vec::new();
     for r in rows {
-        let (id, date_str, inv_no, cp, summary, amount) = r.map_err(|e| format!("{}", e))?;
+        let (_id, date_str, inv_no, cp, summary, amount) = r.map_err(|e| format!("{}", e))?;
         let inv_date = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
             .unwrap_or(today);
         let days_outstanding = today.signed_duration_since(inv_date).num_days();
@@ -842,35 +848,280 @@ pub fn get_recon_summary() -> Result<ReconSummary, String> {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Parse Excel/CSV (thin wrapper around reconciliation.rs)
+//  File Parsers — 银行:灵犀对账引擎 / 发票:电子税务局格式
+// ═══════════════════════════════════════════════════════
+
+use calamine::{open_workbook_auto, Reader};
+
+// ─── CSV/Excel 文件加载 ─────────────────────────────────
+
+fn load_rows(fp: &str) -> Result<Vec<Vec<String>>, String> {
+    if let Ok(meta) = std::fs::metadata(fp) {
+        if meta.len() > 100_000_000 { return Err("文件过大(>100MB),请分批导入".into()); }
+    }
+    let path = std::path::Path::new(fp);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if ext == "csv" || ext == "txt" || ext == "tsv" { return load_text(fp); }
+    match open_workbook_auto(fp) {
+        Ok(mut wb) => {
+            let names = wb.sheet_names().to_vec();
+            if names.is_empty() { return Err("无工作表".into()); }
+            match wb.worksheet_range(&names[0]) {
+                Ok(r) => {
+                    let rows: Vec<Vec<String>> = r.rows().take(100_000).map(|r| r.iter().map(|c| c.to_string().trim().to_string()).collect()).collect();
+                    Ok(rows)
+                }
+                Err(_) => Err("读取工作表失败,请另存为xlsx格式后重试".into()),
+            }
+        }
+        Err(e) => {
+            let msg = format!("{}", e);
+            if msg.contains("_rels") || msg.contains("zip") || msg.contains("not found") { return load_text(fp); }
+            Err(format!("文件无法打开,请确认是Excel或CSV格式"))
+        }
+    }
+}
+
+/// 加载指定名称的工作表（用于多Sheet Excel）
+fn load_sheet_by_name(fp: &str, sheet_name: &str) -> Result<Vec<Vec<String>>, String> {
+    let path = std::path::Path::new(fp);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if ext == "csv" || ext == "txt" || ext == "tsv" { return load_rows(fp); }
+    match open_workbook_auto(fp) {
+        Ok(mut wb) => {
+            let names = wb.sheet_names().to_vec();
+            // 优先精确匹配，其次包含匹配
+            let target = names.iter().find(|n| *n == sheet_name)
+                .or_else(|| names.iter().find(|n| n.contains(sheet_name)))
+                .or_else(|| names.first());
+            match target {
+                Some(name) => match wb.worksheet_range(name) {
+                    Ok(r) => {
+                        let rows: Vec<Vec<String>> = r.rows().take(100_000).map(|r| r.iter().map(|c| c.to_string().trim().to_string()).collect()).collect();
+                        Ok(rows)
+                    }
+                    Err(_) => Err(format!("读取工作表[{}]失败", name)),
+                },
+                None => Err("工作簿无可用工作表".into()),
+            }
+        }
+        Err(e) => Err(format!("文件无法打开: {}", e)),
+    }
+}
+
+fn load_text(fp: &str) -> Result<Vec<Vec<String>>, String> {
+    let bytes = std::fs::read(fp).map_err(|e| format!("读文件失败:{}", e))?;
+    let text = decode_to_string(&bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let delim = if text.chars().filter(|&c| c == '\t').count() > text.lines().count() { b'\t' } else { b',' };
+    let mut rdr = csv::ReaderBuilder::new().has_headers(false).flexible(true).delimiter(delim).from_reader(text.as_bytes());
+    let mut rows = Vec::new();
+    for rec in rdr.records() {
+        let row: Vec<String> = rec.map_err(|e| format!("CSV解析失败:{}", e))?.iter().map(|s| s.trim().to_string()).collect();
+        if row.iter().any(|v| !v.is_empty()) { rows.push(row); }
+    }
+    Ok(rows)
+}
+
+fn decode_to_string(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) { return s.to_string(); }
+    let (cow, _, had_err) = encoding_rs::GB18030.decode(bytes);
+    if !had_err { return cow.into_owned(); }
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+fn find_col(header: &[String], candidates: &[&str]) -> Option<usize> {
+    candidates.iter().find_map(|c| header.iter().position(|h| h.contains(c)))
+}
+
+fn clean_amount(s: &str) -> Option<f64> {
+    let s = s.trim().replace(',', "").replace('"', "").replace('¥', "").replace('$', "").replace('￥', "").replace(' ', "");
+    if s.is_empty() || s == "-" || s == "—" { return None; }
+    s.parse::<f64>().ok()
+}
+
+fn clean_date(s: &str) -> String {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 8 { return format!("{}-{}-{}", &digits[..4], &digits[4..6], &digits[6..8]); }
+    let parts: Vec<&str> = s.split(&['-', '/', '.', '年', '月', '日'][..]).collect();
+    if parts.len() >= 3 {
+        if let (Ok(y), Ok(m), Ok(d)) = (parts[0].trim().parse::<i32>(), parts[1].trim().parse::<u32>(), parts[2].split_whitespace().next().unwrap_or("1").trim().parse::<u32>()) {
+            if y >= 2000 && m <= 12 && d <= 31 { return format!("{}-{:02}-{:02}", y, m, d); }
+        }
+    }
+    s.trim().to_string()
+}
+
+// ═══════════════════════════════════════════════════════
+//  发票解析 — 电子税务局 全量发票查询 导出格式
+//  支持: Sheet1"发票基础信息" / Sheet2"货物清单" / Sheet3"信息汇总表"
+//  也兼容: 税控盘导出发票明细、通用CSV发票格式、ERP借方/贷方格式
 // ═══════════════════════════════════════════════════════
 
 #[tauri::command]
 pub fn parse_invoice_file(fp: String) -> Result<Vec<Invoice>, String> {
-    // Reuse existing reconciliation.rs parser for enterprise data
-    let recs = crate::reconciliation::parse_enterprise_raw(&fp)
-        .map_err(|e| format!("解析发票文件失败: {}", e))?;
-    Ok(recs
-        .into_iter()
-        .map(|r| Invoice {
+    // 尝试多个Sheet名称，优先匹配电子税务局标准格式
+    let sheet_names = ["发票基础信息", "开具发票", "销项发票", "发票明细", "Sheet1"];
+    let mut rows = None;
+    let mut used_sheet = "";
+    for name in &sheet_names {
+        if let Ok(r) = load_sheet_by_name(&fp, name) {
+            if r.len() > 1 {
+                let header_line = r[0].join(" ");
+                // 检查是否包含发票关键字段
+                let kw_hits = ["发票号码","数电票号码","开票日期","购方名称","金额","价税合计"]
+                    .iter().filter(|k| header_line.contains(*k)).count();
+                if kw_hits >= 2 {
+                    rows = Some(r);
+                    used_sheet = name;
+                    break;
+                }
+            }
+        }
+    }
+    // Fallback: 加载第一个Sheet
+    if rows.is_none() {
+        rows = Some(load_rows(&fp).map_err(|e| format!("文件加载失败: {}", e))?);
+        used_sheet = "Sheet1";
+    }
+    let rows = rows.unwrap();
+    if rows.len() < 2 { return Err("文件为空或只有表头".into()); }
+
+    let hdr = &rows[0];
+
+    // ── 电子税务局格式列检测 ──
+    // 发票号码列
+    let no_col = find_col(hdr, &["数电票号码","发票号码","发票号","发票代码","发票编号","凭证号"]);
+    // 购方名称列
+    let cp_col = find_col(hdr, &["购方名称","购买方名称","客户名称","对方单位","客户","纳税人名称"]);
+    // 销方名称（如果购方为空，用销方作为counterparty）
+    let seller_col = find_col(hdr, &["销方名称","销售方名称","开票方名称"]);
+    // 开票日期列
+    let date_col = find_col(hdr, &["开票日期","发票日期","日期","开具日期"]);
+    // 金额列（不含税）
+    let amt_col = find_col(hdr, &["金额"]);
+    // 税额列
+    let tax_col = find_col(hdr, &["税额"]);
+    // 价税合计列
+    let total_col = find_col(hdr, &["价税合计","总金额","发票金额","含税金额"]);
+    // 发票状态
+    let status_col = find_col(hdr, &["发票状态","状态"]);
+    // 备注
+    let remark_col = find_col(hdr, &["备注","摘要","货物或应税劳务名称","品名"]);
+
+    // ── 兼容ERP格式（借方/贷方分列） ──
+    let debit_col = find_col(hdr, &["借方金额","借方发生额","本期发生额借方","发生额借方","借方"]);
+    let credit_col = find_col(hdr, &["贷方金额","贷方发生额","本期发生额贷方","发生额贷方","贷方"]);
+    // ERP月/日分列
+    let month_col = find_col(hdr, &["月"]);
+    let day_col = find_col(hdr, &["日"]);
+
+    let is_erp = debit_col.is_some() || credit_col.is_some();
+
+    // Try to determine the year
+    let current_year = chrono::Local::now().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
+
+    // Determine the effective counterparty column
+    let effective_cp_col = cp_col.or(seller_col);
+
+    if !is_erp && amt_col.is_none() && total_col.is_none() {
+        return Err(format!(
+            "未识别到金额列。\n工作表: {}\n检测到的表头: {}\n\n支持的格式:\n· 电子税务局全量发票查询导出\n· 税控盘发票明细导出\n· 通用CSV(日期/发票号/对方/金额)\n· ERP明细账(借方/贷方)",
+            used_sheet,
+            hdr.iter().take(12).map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+
+    let all_cols = [no_col, effective_cp_col, seller_col, date_col, amt_col, tax_col, total_col,
+                    status_col, remark_col, debit_col, credit_col, month_col, day_col];
+    let max_col = all_cols.iter().filter_map(|&c| c).max().unwrap_or(0);
+
+    let mut invoices = Vec::new();
+    for row in rows.iter().skip(1) {
+        if row.iter().all(|c| c.trim().is_empty()) { continue; }
+        if row.len() <= max_col { continue; }
+
+        let get = |c: Option<usize>| -> String {
+            c.and_then(|i| row.get(i)).map(|s| s.trim().to_string()).unwrap_or_default()
+        };
+
+        // ── Date ──
+        let date = if date_col.is_some() {
+            clean_date(&get(date_col))
+        } else if let (Some(mc), Some(dc)) = (month_col, day_col) {
+            let m: u32 = get(Some(mc)).split('.').next().unwrap_or("0").parse().unwrap_or(0);
+            let d: u32 = get(Some(dc)).split('.').next().unwrap_or("0").parse().unwrap_or(0);
+            if m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+                format!("{}-{:02}-{:02}", current_year, m, d)
+            } else { String::new() }
+        } else { String::new() };
+
+        if date.is_empty() || !date.starts_with(|c: char| c.is_ascii_digit()) { continue; }
+
+        // ── Amount + Direction ──
+        let (amount, direction) = if is_erp {
+            let d = clean_amount(&get(debit_col)).unwrap_or(0.0);
+            let c = clean_amount(&get(credit_col)).unwrap_or(0.0);
+            if d > 0.001 { (d, "in".to_string()) }
+            else if c > 0.001 { (c, "out".to_string()) }
+            else { continue; }
+        } else {
+            // 优先使用价税合计，其次金额
+            let amt = clean_amount(&get(total_col))
+                .or_else(|| clean_amount(&get(amt_col)))
+                .unwrap_or(0.0);
+            if amt < 0.001 { continue; }
+            // 检查发票状态排除红冲/作废
+            let st = get(status_col);
+            let is_out = st.contains("红冲") || st.contains("作废") || st.contains("负数");
+            (amt, if is_out { "out".to_string() } else { "in".to_string() })
+        };
+
+        // ── Invoice No ──
+        let invoice_no = get(no_col);
+
+        // ── Counterparty ──
+        let counterparty = get(effective_cp_col);
+
+        // ── Summary (备注 或 货物名称) ──
+        let summary = get(remark_col);
+
+        // ── Status ──
+        let st = get(status_col);
+        let status = if st.contains("作废") || st.contains("红冲") { "cancelled" } else { "unpaid" };
+
+        invoices.push(Invoice {
             id: None,
-            date: r.date,
-            invoice_no: r.voucher_no,
-            counterparty: r.counterparty,
-            summary: r.summary,
-            amount: r.amount,
-            direction: r.direction,
+            date,
+            invoice_no,
+            counterparty,
+            summary,
+            amount,
+            direction,
             category: String::new(),
-            status: "unpaid".to_string(),
+            status: status.to_string(),
             matched: false,
-        })
-        .collect())
+        });
+    }
+
+    if invoices.is_empty() {
+        return Err(format!(
+            "未解析到有效数据行。\n工作表: {}\n表头: {}\n\n请确认文件为电子税务局【全量发票查询】→【导出】的Excel文件",
+            used_sheet,
+            hdr.iter().take(12).map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(invoices)
 }
+
+// ═══════════════════════════════════════════════════════
+//  银行流水解析 — 直接调用灵犀对账成熟引擎
+// ═══════════════════════════════════════════════════════
 
 #[tauri::command]
 pub fn parse_bank_file(fp: String) -> Result<Vec<BankTransaction>, String> {
     let recs = crate::reconciliation::parse_bank_statement(&fp)
-        .map_err(|e| format!("解析银行流水文件失败: {}", e))?;
+        .map_err(|e| format!("银行流水解析失败: {}", e))?;
     Ok(recs
         .into_iter()
         .map(|r| BankTransaction {
@@ -883,4 +1134,156 @@ pub fn parse_bank_file(fp: String) -> Result<Vec<BankTransaction>, String> {
             matched: false,
         })
         .collect())
+}
+
+// ═══════════════════════════════════════════════════════
+//  Tests
+// ═══════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_full_flow() {
+        let _ = ensure_tables();
+        let _ = clear_all_data(); // Ensure clean state
+
+        // Import test invoices
+        let invoices = vec![
+            Invoice { id: None, date: "2026-05-01".into(), invoice_no: "FP001".into(), counterparty: "南京大学".into(), summary: "蔬菜采购".into(), amount: 15000.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+            Invoice { id: None, date: "2026-05-03".into(), invoice_no: "FP002".into(), counterparty: "苏州大学".into(), summary: "冻品采购".into(), amount: 28000.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+            Invoice { id: None, date: "2026-05-05".into(), invoice_no: "FP003".into(), counterparty: "扬大".into(), summary: "粮油采购".into(), amount: 12000.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+        ];
+        let count = import_invoices(invoices).unwrap();
+        assert_eq!(count, 3);
+
+        // Import test bank transactions
+        let txns = vec![
+            BankTransaction { id: None, date: "2026-05-02".into(), amount: 15000.0, direction: "in".into(), counterparty: "南京大学".into(), summary: "蔬菜款".into(), matched: false },
+            BankTransaction { id: None, date: "2026-05-04".into(), amount: 28000.0, direction: "in".into(), counterparty: "苏州大学".into(), summary: "冻品货款".into(), matched: false },
+            BankTransaction { id: None, date: "2026-05-10".into(), amount: 35000.0, direction: "in".into(), counterparty: "镇江公司".into(), summary: "预付款".into(), matched: false },
+        ];
+        let count = import_bank_transactions(txns).unwrap();
+        assert_eq!(count, 3);
+
+        // Run reconciliation
+        let result = run_invoice_recon().unwrap();
+        assert!(result.summary.matched_count >= 2);
+        // FP001 should match 南京大学 15000
+        // FP002 should match 苏州大学 28000
+        // FP003 (扬大 12000) has no match
+        // Bank 镇江公司 35000 has no match
+
+        // Verify invoices
+        let all_inv = get_all_invoices("all".into()).unwrap();
+        let paid: Vec<_> = all_inv.iter().filter(|i| i.matched).collect();
+        let unpaid: Vec<_> = all_inv.iter().filter(|i| !i.matched).collect();
+        assert!(paid.len() >= 2, "Expected >=2 paid, got {}", paid.len());
+        assert_eq!(unpaid.len(), 1); // FP003 unmatched
+
+        // Verify match results
+        let matches = get_match_results().unwrap();
+        assert!(matches.len() >= 2);
+
+        // Verify AR aging
+        let (ar_items, _ar_summary) = get_ar_aging(Some("2026-05-26".into())).unwrap();
+        assert_eq!(ar_items.len(), 1); // Only FP003 is unpaid
+        assert_eq!(ar_items[0].invoice_no, "FP003");
+        assert_eq!(ar_items[0].aging_bucket, "0-30天");
+
+        // Verify stats
+        let stats = get_invoice_stats().unwrap();
+        assert_eq!(stats.len(), 1); // All in 2026-05
+        assert_eq!(stats[0].month, "2026-05");
+        assert_eq!(stats[0].count, 3);
+
+        let cp_stats = get_invoice_stats_by_counterparty().unwrap();
+        assert_eq!(cp_stats.len(), 3);
+
+        // Clean up
+        clear_all_data().unwrap();
+    }
+
+    #[test]
+    fn test_cn_tokens() {
+        let tokens = cn_tokens("支付原材料采购货款");
+        assert!(tokens.contains(&"原材料采购".to_string()) || tokens.contains(&"支付原材料采购货款".to_string()));
+    }
+
+    #[test]
+    fn test_days_between() {
+        assert_eq!(days_between("2026-05-01", "2026-05-03"), 2);
+        assert_eq!(days_between("2026-05-01", "2026-05-01"), 0);
+        assert!(days_between("2026-05-01", "2026-06-01") > 30);
+    }
+
+    #[test]
+    fn test_recon_unique_amount() {
+        let _ = ensure_tables();
+        clear_all_data().unwrap();
+
+        let invoices = vec![
+            Invoice { id: None, date: "2026-05-10".into(), invoice_no: "UQ001".into(), counterparty: "测试公司A".into(), summary: "唯一金额测试".into(), amount: 9999.99, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+        ];
+        import_invoices(invoices).unwrap();
+
+        let txns = vec![
+            BankTransaction { id: None, date: "2026-05-12".into(), amount: 9999.99, direction: "in".into(), counterparty: "测试公司A".into(), summary: "唯一金额银行".into(), matched: false },
+        ];
+        import_bank_transactions(txns).unwrap();
+
+        let result = run_invoice_recon().unwrap();
+        assert_eq!(result.summary.matched_count, 1);
+        assert_eq!(result.summary.unmatched_invoice_count, 0);
+
+        clear_all_data().unwrap();
+    }
+
+    #[test]
+    fn test_parse_invoice_csv() {
+        // Write test CSV to temp file
+        let dir = std::env::temp_dir();
+        let fp = dir.join("test_inv_parse.csv");
+        let csv_content = "日期,发票号,对方单位,摘要,金额\n2026-05-01,FP001,南京大学,蔬菜采购,15000\n2026-05-03,FP002,苏州大学,冻品采购,28000\n";
+        std::fs::write(&fp, csv_content).unwrap();
+
+        let invoices = parse_invoice_file(fp.to_str().unwrap().to_string()).unwrap();
+        assert_eq!(invoices.len(), 2);
+        assert_eq!(invoices[0].invoice_no, "FP001");
+        assert_eq!(invoices[0].amount, 15000.0);
+        assert_eq!(invoices[1].counterparty, "苏州大学");
+        let _ = std::fs::remove_file(&fp);
+    }
+
+    #[test]
+    fn test_parse_bank_csv() {
+        let dir = std::env::temp_dir();
+        let fp = dir.join("test_bank_parse.csv");
+        let csv_content = "交易日期,交易金额,付款人名称,附言\n2026-05-02,15000,南京大学,蔬菜款\n2026-05-04,-5000,某公司,退款\n";
+        std::fs::write(&fp, csv_content).unwrap();
+
+        let txns = parse_bank_file(fp.to_str().unwrap().to_string()).unwrap();
+        assert_eq!(txns.len(), 2);
+        assert_eq!(txns[0].amount, 15000.0);
+        assert_eq!(txns[0].direction, "in");
+        assert_eq!(txns[1].direction, "out"); // negative amount → out
+        let _ = std::fs::remove_file(&fp);
+    }
+
+    #[test]
+    fn test_parse_invoice_erp_format() {
+        let dir = std::env::temp_dir();
+        let fp = dir.join("test_erp_inv.csv");
+        let csv_content = "月,日,凭证号,摘要,本期发生额借方,本期发生额贷方\n5,1,记-0001,原材料采购,15000,\n5,3,记-0002,退款给客户,,8000\n";
+        std::fs::write(&fp, csv_content).unwrap();
+
+        let invoices = parse_invoice_file(fp.to_str().unwrap().to_string()).unwrap();
+        assert_eq!(invoices.len(), 2);
+        assert_eq!(invoices[0].amount, 15000.0);
+        assert_eq!(invoices[0].direction, "in");
+        assert_eq!(invoices[1].amount, 8000.0);
+        assert_eq!(invoices[1].direction, "out");
+        let _ = std::fs::remove_file(&fp);
+    }
 }
