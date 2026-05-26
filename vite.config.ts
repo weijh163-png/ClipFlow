@@ -8,13 +8,15 @@ export default defineConfig({
   base: './',
   resolve: { alias: { "@": path.resolve(__dirname, "./src") } },
   clearScreen: false,
-  server: { port: 5173, strictPort: true },
+  server: { port: 5173, strictPort: false, host: '127.0.0.1' },
   build: {
     chunkSizeWarningLimit: 1000,
     rollupOptions: {
       input: {
         main: resolve(__dirname, 'index.html'),
         'bank-recon': resolve(__dirname, 'bank-recon.html'),
+        'clipboard-popup': resolve(__dirname, 'clipboard-popup.html'),
+        'invoice-recon': resolve(__dirname, 'invoice-recon.html'),
       }
     }
   }

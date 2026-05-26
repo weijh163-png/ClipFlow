@@ -8,6 +8,7 @@
 @custom-variant sand (&:is(.sand *));
 @custom-variant forest (&:is(.forest *));
 @custom-variant transparent (&:is(.transparent *));
+@custom-variant bailu (&:is(.bailu *));
 
 /* 薄雾灰 - 默认主题 (Apple 风格低饱和度灰调) */
 :root,
@@ -157,6 +158,42 @@
   --ring: oklch(0.5 0 0 / 0.5);
 }
 
+/* 白露 - Copy Creator 风格纯白磨砂，清晨白霜 */
+.bailu {
+  --background: oklch(0.985 0.002 260);
+  --foreground: oklch(0.22 0.004 260);
+  --card: oklch(1 0 0 / 0.85);
+  --card-foreground: oklch(0.22 0.004 260);
+  --popover: oklch(1 0 0 / 0.92);
+  --popover-foreground: oklch(0.22 0.004 260);
+  --primary: oklch(0.5 0.02 250);
+  --primary-foreground: oklch(0.99 0 0);
+  --secondary: oklch(0.96 0.001 260);
+  --secondary-foreground: oklch(0.28 0.004 260);
+  --muted: oklch(0.955 0.001 260);
+  --muted-foreground: oklch(0.48 0.006 260);
+  --accent: oklch(0.6 0.025 240);
+  --accent-foreground: oklch(0.99 0 0);
+  --destructive: oklch(0.52 0.2 25);
+  --destructive-foreground: oklch(0.99 0 0);
+  --success: oklch(0.5 0.15 145);
+  --success-foreground: oklch(0.99 0 0);
+  --warning: oklch(0.6 0.15 75);
+  --warning-foreground: oklch(0.99 0 0);
+  --border: oklch(0.9 0.003 260 / 0.6);
+  --input: oklch(0.94 0.002 260 / 0.5);
+  --ring: oklch(0.55 0.025 245);
+}
+.bailu body {
+  background: oklch(0.985 0.002 260);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+}
+.bailu .bg-card\\/50 {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
 /* 森林 - 沉稳自然，静谧暗绿色调 */
 .forest {
   --background: oklch(0.12 0.025 160);
@@ -287,7 +324,7 @@ body {
     background-color 0.35s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-/* 滚动条 */
+/* 极简滚动条 — 4px磨砂半透明，hover微显 */
 ::-webkit-scrollbar {
   width: 4px;
   height: 4px;
@@ -296,10 +333,9 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--muted-foreground);
-  opacity: 0.3;
-  border-radius: 2px;
+  background: oklch(0.55 0.02 260 / 0.25);
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  opacity: 0.5;
+  background: oklch(0.55 0.02 260 / 0.45);
 }

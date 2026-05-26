@@ -1,180 +1,455 @@
-import { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
-import { getCurrentWindow } from '@tauri-apps/api/window'
 import { save, message, ask } from '@tauri-apps/plugin-dialog'
 import { writeTextFile } from '@tauri-apps/plugin-fs'
+import { Allotment } from 'allotment'
+import 'allotment/dist/style.css'
+
+const LS = {
+  get(k: string, def: any) { try { const v = localStorage.getItem('brs_'+k); return v ? JSON.parse(v) : def } catch { return def } },
+  set(k: string, v: any) { try { localStorage.setItem('brs_'+k, JSON.stringify(v)) } catch {} },
+}
+
+const ResizeHandle = ({ onResize }: { onResize: (dx: number) => void }) => {
+  const onMD = (e: React.MouseEvent) => {
+    e.preventDefault(); e.stopPropagation()
+    let lastX = e.clientX
+    const onM = (ev: MouseEvent) => { onResize(ev.clientX - lastX); lastX = ev.clientX }
+    const onU = () => { document.removeEventListener('mousemove', onM); document.removeEventListener('mouseup', onU); document.body.style.cursor = '' }
+    document.body.style.cursor = 'col-resize'
+    document.addEventListener('mousemove', onM); document.addEventListener('mouseup', onU)
+  }
+  return <span onMouseDown={onMD} style={{ width: 3, minWidth: 3, cursor: 'col-resize', flexShrink: 0, userSelect: 'none', background: 'transparent' }}
+    onMouseEnter={e => (e.target as HTMLElement).style.background = '#d1d5db'}
+    onMouseLeave={e => (e.target as HTMLElement).style.background = 'transparent'}
+  />
+}
 
 const fmt = (n: number) => n.toLocaleString('zh-CN', { minimumFractionDigits: 2 })
 
-function DropZone({ file, label, onFile, dragRef }: { file: string; label: string; onFile: (v: string) => void; dragRef: React.MutableRefObject<string> }) {
-  const [drag, setDrag] = useState(false)
+const cnTokens = (s: string): string[] => { const m = s.match(/[一-鿿]{2,}/g); return m || [] }
+const smartRemark = (it: any): string => {
+  if (it.normalized_summary) return it.normalized_summary
+  const r = it.extracted_remark || it.summary || ''
+  const cp = it.counterparty || ''
+  if (!cp || r === cp) return r
+  if (r.includes(cp)) return r
+  return cp + ' ' + r
+}
+
+function DropZone({ file, label, onFile }: { file: string; label: string; onFile: (v: string) => void }) {
+  const [busy, setBusy] = useState(false)
+  const handleClick = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const p = await open({ multiple: false, filters: [{ name: 'Excel/CSV', extensions: ['xlsx', 'xls', 'csv'] }] })
+      if (p) onFile(Array.isArray(p) ? p[0] ?? '' : p as string)
+    } catch (e) {
+      console.error('[灵犀对账] 文件选择失败:', e)
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <div style={{ flex: 1 }}>
-      <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 3 }}>{label}</div>
-      <div onDragOver={e => { e.preventDefault(); setDrag(true) }} onDragLeave={e => { e.preventDefault(); setDrag(false) }}
-        onDragEnter={() => { dragRef.current = label }} onDrop={e => { e.preventDefault(); setDrag(false); const f = (e.dataTransfer.files[0] as any)?.path; if (f) onFile(f) }}
-        onClick={async () => { try { const p = await open({ filters: [{ name: 'Excel/CSV', extensions: ['xlsx', 'xls', 'csv'] }] }); if (p) onFile(Array.isArray(p) ? p[0] ?? '' : p) } catch (e) { } }}
-        style={{ border: drag ? '2px dashed #6366f1' : file ? '2px solid #22c55e' : '2px dashed #d4d4d8', borderRadius: 6, padding: '8px 12px', cursor: 'pointer', background: drag ? '#eef2ff' : file ? '#f0fdf4' : '#fafafa', fontSize: 12, color: file ? '#166534' : '#a8a29e', transition: 'all .2s' }}>
-        {file ? file.split(/[/\\]/).pop() : `拖放或点击选择 ${label}`}
+      <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 3, color: '#4B5563' }}>{label}</div>
+      <div onClick={handleClick}
+        style={{ border: file ? '1px solid #059669' : '1px dashed #D1D5DB', borderRadius: 6, padding: '6px 10px', cursor: busy ? 'wait' : 'pointer', background: file ? '#ECFDF5' : '#FFFFFF', fontSize: 12, color: file ? '#065F46' : busy ? '#C7C9CC' : '#9CA3AF', transition: 'all .15s', opacity: busy ? 0.6 : 1 }}>
+        {file ? file.split(/[/\\]/).pop() : busy ? '选择文件中...' : `点击选择 ${label}`}
       </div>
     </div>
   )
 }
 
+// ── 极简金融工作台设计系统 ──
+const T = {
+  bg: '#F8F9FA', card: '#FFFFFF', border: '#F3F4F6',
+  t1: '#111827', t2: '#6B7280', t3: '#9CA3AF',
+  brand: '#1F2937', green: '#059669', greenBg: '#ECFDF5',
+  amber: '#D97706', amberBg: '#FFFBEB', red: '#DC2626', redBg: '#FEF2F2',
+  blue: '#2563EB', blueBg: '#EFF6FF',
+  shadow: '0 10px 30px rgba(0,0,0,0.04)',
+}
 const S = {
-  stmt: { border: '1px solid #e5e7eb', borderRadius: 8, overflow: 'hidden', fontSize: 10 } as const,
-  stmtHdr: { background: '#f8fafc', padding: '5px 10px', fontWeight: 600, fontSize: 10, borderBottom: '1px solid #e5e7eb' } as const,
-  stmtRow: { padding: '2px 10px', display: 'flex', alignItems: 'center', gap: 4 } as const,
-  stmtSec: { padding: '2px 10px', fontSize: 9, fontWeight: 600 } as const,
-  warnRow: { padding: '2px 10px', display: 'flex', alignItems: 'center', gap: 4, background: '#fffbeb', borderLeft: '3px solid #f59e0b', cursor: 'pointer' } as const,
-  warnLabel: { fontSize: 8, color: '#92400e' } as const,
-  btn: { width: '100%', padding: '8px 0', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer' } as const,
+  stmt: { borderRadius: 12, overflow: 'hidden', fontSize: 10, background: T.card, boxShadow: T.shadow } as const,
+  stmtHdr: { background: T.card, padding: '10px 16px', fontWeight: 600, fontSize: 11, borderBottom: `1px solid ${T.border}`, color: T.t1 } as const,
+  stmtRow: { padding: '10px 16px', display: 'flex', alignItems: 'center', gap: 8 } as const,
+  stmtSec: { padding: '8px 16px 4px', fontSize: 10, fontWeight: 600 } as const,
+  btn: { width: '100%', padding: '8px 0', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer', transition: 'all .15s' } as const,
+}
+const mono = { fontFamily: '"JetBrains Mono", "Fira Code", "SF Mono", monospace', fontVariantNumeric: 'tabular-nums' } as const
+
+type EBState = { hasError: boolean; err: string }
+class ErrorBoundary extends React.Component<{ children: React.ReactNode; fallback?: React.ReactNode }, EBState> {
+  constructor(props: any) { super(props); this.state = { hasError: false, err: '' } }
+  static getDerivedStateFromError(e: any): EBState { return { hasError: true, err: String(e) } }
+  componentDidCatch(error: Error, info: React.ErrorInfo) { console.error('[灵犀对账] 组件崩溃:', error.message, info.componentStack?.slice(0, 200)) }
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback || <div style={{ padding: 40, textAlign: 'center', fontFamily: 'sans-serif' }}>
+        <div style={{ fontSize: 14, fontWeight: 600, color: '#DC2626', marginBottom: 8 }}>界面渲染异常</div>
+        <div style={{ fontSize: 11, color: '#9CA3AF', marginBottom: 12 }}>{this.state.err}</div>
+        <button onClick={() => this.setState({ hasError: false, err: '' })} style={{ padding: '4px 16px', border: '1px solid #D1D5DB', borderRadius: 6, background: '#fff', cursor: 'pointer', fontSize: 12 }}>重试</button>
+      </div>
+    }
+    return this.props.children
+  }
 }
 
 export default function App() {
   const [fileA, setFileA] = useState(''); const [fileB, setFileB] = useState('')
   const [loading, setLoading] = useState(false); const [result, setResult] = useState<any>(null)
-  const [error, setError] = useState(''); const dragRef = useRef('')
+  const [error, setError] = useState('')
   const [selectedGroup, setSelectedGroup] = useState<any>(null)
   const [selectedAlert, setSelectedAlert] = useState<any>(null)
-  const [checked, setChecked] = useState<Set<string>>(new Set())
+  const [fixedItems, setFixedItems] = useState<Set<string>>(new Set())
+  const [bookChecked, setBookChecked] = useState<Set<number>>(new Set())
+  const [bankChecked, setBankChecked] = useState<Set<number>>(new Set())
+  const [smartPairs, setSmartPairs] = useState<Set<string>>(new Set())
   const [snapshots, setSnapshots] = useState<any[]>([])
   const [showSnaps, setShowSnaps] = useState(false)
-  const [carryOver, setCarryOver] = useState<any>(null) // 期初未达数据
+  const [carryOver, setCarryOver] = useState<any>(null)
+  const [dataPeriod, setDataPeriod] = useState('')
+  const [isSidebarVisible, setSidebarVisible] = useState(true)
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  const [showFields, setShowFields] = useState(LS.get('fields', { voucher: true, summary: true, cp: true, remark: true, date: true }))
+  const toggleField = (k: string) => { const n = { ...showFields, [k]: !(showFields as any)[k] }; setShowFields(n); LS.set('fields', n) }
+  const [colWidths, setColWidths] = useState<Record<string, number>>(LS.get('colWidths', {}))
+  const resizeCol = useCallback((key: string, delta: number) => {
+    setColWidths(prev => { const n = { ...prev, [key]: Math.max(30, Math.min(300, (prev[key] || 60) + delta)) }; LS.set('colWidths', n); return n })
+  }, [])
 
-  useEffect(() => { getCurrentWindow().onDragDropEvent(ev => { if (ev.payload.type === 'drop' && ev.payload.paths.length > 0) { if (dragRef.current.includes('B') || dragRef.current.includes('银行')) setFileB(ev.payload.paths[0]); else setFileA(ev.payload.paths[0]) } }) }, [])
-  useEffect(() => { loadSnaps() }, [])
+  useEffect(() => { loadSnaps().catch(e => console.error('[灵犀对账] 加载快照失败:', e)) }, [])
+  const [, setResizeKey] = useState(0)
+  useEffect(() => {
+    let timer: any = null
+    const h = () => { clearTimeout(timer); timer = setTimeout(() => setResizeKey(k => k + 1), 150) }
+    window.addEventListener('resize', h)
+    return () => { window.removeEventListener('resize', h); clearTimeout(timer) }
+  }, [])
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key === 'b') { e.preventDefault(); setSidebarVisible(v => !v) } }
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [])
+  // 智能配对：模糊匹配 — 扩展搜索空间(counterparty+summary+remark), 子串+词元双重匹配
+  useEffect(() => {
+    if (!selectedGroup) return
+    const bis = selectedGroup.book_items || []
+    const bks = selectedGroup.bank_items || []
+    const pairs = new Set<string>()
+    const usedBk = new Set<number>()
+    for (let bi = 0; bi < bis.length; bi++) {
+      const bt = cnTokens(bis[bi].summary)
+      if (bt.length === 0) continue
+      let best: { idx: number; score: number } | null = null
+      for (let bki = 0; bki < bks.length; bki++) {
+        if (usedBk.has(bki)) continue
+        const bkIt = bks[bki]
+        const bkText = [bkIt.counterparty, bkIt.summary, bkIt.extracted_remark].filter(Boolean).join(' ')
+        const bkt = cnTokens(bkText)
+        if (bkt.length === 0 && bkText.length === 0) continue
+        const exactHits = bt.filter(t => bkt.includes(t)).length
+        const substrHits = bt.filter(t => t.length >= 2 && bkText.includes(t)).length
+        const effHits = Math.max(exactHits, substrHits)
+        const ov = effHits / Math.max(bt.length, bkt.length || 1)
+        if (ov >= 0.25 && (!best || ov > best.score)) best = { idx: bki, score: ov }
+      }
+      if (best) { pairs.add(`${bi}-${best.idx}`); usedBk.add(best.idx) }
+    }
+    setSmartPairs(pairs)
+    const bc = new Set<number>(); const bkc = new Set<number>()
+    for (const p of pairs) { const [bi, bki] = p.split('-').map(Number); bc.add(bi); bkc.add(bki) }
+    setBookChecked(bc); setBankChecked(bkc)
+  }, [selectedGroup])
 
-  const loadSnaps = async () => { try { setSnapshots(await invoke('load_snapshots')) } catch (e) { } }
+  const loadSnaps = async () => { try { const s = await invoke('load_snapshots'); if (Array.isArray(s)) setSnapshots(s) } catch (e) { console.error('加载快照失败:', e) } }
 
   const run = async () => {
     if (!fileA || !fileB) { setError('请选择两个文件'); return }
-    setLoading(true); setError(''); setResult(null); setSelectedGroup(null); setSelectedAlert(null); setChecked(new Set()); setCarryOver(null)
+    setLoading(true); setError(''); setResult(null); setSelectedGroup(null); setSelectedAlert(null); setFixedItems(new Set()); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()); setCarryOver(null); setDataPeriod('')
     try {
       const r = await invoke('run_recon', { fileBook: fileA, fileBank: fileB, opts: { key_col: null, amount_col: null, date_col: null, tolerance: 0.5, date_tolerance: 30 } })
+      if (!r || !(r as any).summary) { setError('对账返回数据异常'); setLoading(false); return }
       setResult(r)
-      // 诊断默认展开第一个异常
+      // 自动识别数据月份
+      const allDates = [...(r as any).unmatched_book||[], ...(r as any).unmatched_bank||[], ...(r as any).matched||[]]
+        .map((x: any) => x.date || x.book_row?.[0]).filter(Boolean)
+      if (allDates.length > 0) {
+        const monthCount: Record<string,number> = {}
+        for (const d of allDates) { const m = String(d).slice(0,7); if (/^\d{4}-\d{2}$/.test(m)) monthCount[m] = (monthCount[m]||0)+1 }
+        const top = Object.entries(monthCount).sort((a,b) => b[1]-a[1])[0]
+        if (top) setDataPeriod(top[0])
+      }
       setTimeout(() => {
         const r2 = r as any
         if (r2.same_amount_groups?.length > 0) setSelectedGroup(r2.same_amount_groups[0])
         else if (r2.refund_alerts?.length > 0) setSelectedAlert(r2.refund_alerts[0])
       }, 100)
-    } catch (e: any) { setError(String(e)) }
+    } catch (e: any) { setError(String(e)); console.error('对账失败:', e) }
     setLoading(false)
   }
 
   const saveSnap = async () => {
     if (!result) return
-    const period = new Date().toISOString().slice(0, 7)
-    const meta = { period, created_at: new Date().toISOString(), matched_count: result.summary.matched_count, unmatched_count: result.summary.unmatched_book + result.summary.unmatched_bank, match_rate: result.summary.match_rate, bank_balance: 0, book_balance: 0 }
-    await invoke('save_snapshot', { period, meta, data: JSON.stringify(result) })
-    await loadSnaps(); alert(`已暂存: ${period}`)
+    try {
+      const period = new Date().toISOString().slice(0, 7)
+      const meta = { period, created_at: new Date().toISOString(), matched_count: result.summary?.matched_count ?? 0, unmatched_count: (result.summary?.unmatched_book ?? 0) + (result.summary?.unmatched_bank ?? 0), match_rate: result.summary?.match_rate ?? 0, bank_balance: 0, book_balance: 0 }
+      await invoke('save_snapshot', { period, meta, data: JSON.stringify(result) })
+      await loadSnaps(); alert(`已暂存: ${period}`)
+    } catch (e: any) { console.error('暂存失败:', e); alert('暂存失败: ' + String(e)) }
   }
 
   const loadCarryOver = async (snap: any) => {
-    try { setCarryOver(JSON.parse(snap.data)); setShowSnaps(false) } catch (e) { }
+    try {
+      if (!snap?.meta?.period) { alert('快照数据异常,缺少period字段'); return }
+      const period = snap.meta.period
+      let dataStr: string | null = null
+      // 策略1: 新命令按需加载
+      try { dataStr = await invoke('load_snapshot_data', { period }) as string } catch { /* 新命令失败, 回退 */ }
+      // 策略2: 回退到旧模式 (snap.data 可能仍有值)
+      if (!dataStr && snap?.data && typeof snap.data === 'string') {
+        try { const test = JSON.parse(snap.data); if (test?.summary) dataStr = snap.data } catch { /* 旧数据损坏 */ }
+      }
+      if (!dataStr || typeof dataStr !== 'string') { alert('无法加载快照数据,文件可能不存在或已损坏'); return }
+      // 严格校验数据结构
+      const parsed = JSON.parse(dataStr)
+      if (!parsed?.summary) { alert('快照数据缺少summary'); return }
+      if (!Array.isArray(parsed?.unmatched_book)) parsed.unmatched_book = []
+      if (!Array.isArray(parsed?.unmatched_bank)) parsed.unmatched_bank = []
+      setCarryOver(parsed); setShowSnaps(false)
+    } catch (e: any) {
+      console.error('调入快照失败:', e)
+      alert('调入快照失败: ' + String(e))
+    }
   }
 
   const s = result?.summary
   const sameGroups = result?.same_amount_groups || []
   const refundAlerts = result?.refund_alerts || []
+  const itemKey = (it: any) => `${it.date}|${it.amount}|${it.summary}`
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', fontFamily: 'system-ui, sans-serif', background: '#f5f5f5' }}>
-      <div style={{ background: '#fff', borderBottom: '1px solid #e5e7eb', padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
-        <span style={{ fontWeight: 700, fontSize: 15 }}>银行对账工具</span>
-        <div style={{ display: 'flex', gap: 8, flex: 1 }}>
-          <DropZone file={fileA} label="来源A：银行科目明细" onFile={setFileA} dragRef={dragRef} />
-          <DropZone file={fileB} label="来源B：银行对账单" onFile={setFileB} dragRef={dragRef} />
+    <ErrorBoundary>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif', background: T.bg }}>
+      {/* ── 顶部标题栏 ── */}
+      <div style={{ background: T.card, flexShrink: 0, borderBottom: `1px solid ${T.border}` }}>
+        <div style={{ padding: '10px 20px', display: 'flex', alignItems: 'center', gap: 16 }}>
+          {/* Logo + 标题 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+            <div style={{ width: 30, height: 30, borderRadius: 8, background: 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 50%, #A855F7 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 14, fontWeight: 700, color: '#fff', flexShrink: 0 }}>灵</div>
+            <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.2 }}>
+              <span style={{ fontWeight: 650, fontSize: 15, color: T.t1, letterSpacing: '0.01em' }}>灵犀对账</span>
+              <span style={{ fontSize: 10, color: T.t3, fontWeight: 400 }}>基于AI语义匹配的企业银行对账工作台</span>
+            </div>
+          </div>
+          {/* 文件选择 + 操作 */}
+          <div style={{ display: 'flex', gap: 8, flex: 1, alignItems: 'center' }}>
+            <DropZone file={fileA} label="来源A：银行科目明细" onFile={setFileA} />
+            <DropZone file={fileB} label="来源B：银行对账单" onFile={setFileB} />
+            <button onClick={run} disabled={loading || !fileA || !fileB} style={{ background: loading ? '#D1D5DB' : T.brand, color: '#fff', border: 'none', borderRadius: 6, padding: '8px 24px', fontSize: 12, fontWeight: 600, cursor: loading ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>{loading ? '匹配中...' : '开始对账'}</button>
+            {error && <span style={{ color: T.red, fontSize: 11, flexShrink: 0 }}>{error}</span>}
+          </div>
         </div>
-        <button onClick={run} disabled={loading || !fileA || !fileB} style={{ background: loading ? '#d4d4d8' : '#6366f1', color: '#fff', border: 'none', borderRadius: 6, padding: '6px 20px', fontSize: 13, fontWeight: 600, cursor: loading ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap' }}>{loading ? '匹配中...' : '开始对账'}</button>
-        {error && <span style={{ color: '#ef4444', fontSize: 11 }}>{error}</span>}
+        {/* 数据信息栏 */}
+        <div style={{ padding: '4px 20px 8px 56px', display: 'flex', gap: 20, fontSize: 10, color: T.t3 }}>
+          {dataPeriod ? (
+            <span>对账期间：<span style={{ color: T.t1, fontWeight: 500 }}>{dataPeriod}</span></span>
+          ) : (
+            <span>对账期间：<span style={{ color: T.t3 }}>—</span></span>
+          )}
+        </div>
       </div>
 
       {!s ? (
-        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#a8a29e', fontSize: 13 }}>选择两个文件后点击"开始对账"</div>
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: T.t3, fontSize: 13 }}>选择两个文件后点击"开始对账"</div>
       ) : (
-        <div style={{ flex: 1, display: 'flex', gap: 10, padding: 10, overflow: 'hidden', minHeight: 0 }}>
-          <div style={{ flex: 1.5, display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto' }}>
-            {/* Stats */}
-            <div style={{ display: 'flex', gap: 8 }}>
-              {[{ l: '已匹配', v: s.matched_count, bg: '#dcfce7', c: '#166534' }, { l: '企业未达', v: s.unmatched_book, bg: '#fef3c7', c: '#92400e' }, { l: '银行未达', v: s.unmatched_bank, bg: '#dbeafe', c: '#1e40af' }, { l: '匹配率', v: s.match_rate + '%', bg: '#f1f5f9', c: '#475569' }].map(x => (
-                <div key={x.l} style={{ background: x.bg, borderRadius: 6, padding: '5px 12px', textAlign: 'center' }}><div style={{ fontSize: 18, fontWeight: 700, color: x.c }}>{x.v}</div><div style={{ fontSize: 9, color: x.c }}>{x.l}</div></div>
+        <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+        <Allotment key={isSidebarVisible ? 'vis' : 'hid'} defaultSizes={isSidebarVisible ? LS.get('panelSizes', [30, 47, 23]) : [50, 50, 0]} onChange={(sizes: number[]) => { if (isSidebarVisible) LS.set('panelSizes', sizes) }}>
+          <Allotment.Pane minSize={180}>
+          <div style={{ height: '100%', display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', padding: '8px 4px 8px 0', minHeight: 0 }}>
+            {/* Stats Cards */}
+            <div style={{ display: 'flex', gap: 12, padding: '0 4px 8px' }}>
+              {[{ l: '已对账', v: s.matched_count, c: T.green }, { l: '未匹配', v: s.unmatched_book + s.unmatched_bank, c: T.amber }, { l: '待确认', v: sameGroups.length, c: T.red }, { l: '对账率', v: s.match_rate + '%', c: T.brand }].map(x => (
+                <div key={x.l} style={{ flex: 1, background: T.card, borderRadius: 10, padding: '14px 18px', boxShadow: '0 1px 2px rgba(0,0,0,0.04)' }}>
+                  <div style={{ fontSize: 10, color: T.t3, marginBottom: 4, fontWeight: 500 }}>{x.l}</div>
+                  <div style={{ fontSize: 22, fontWeight: 700, color: x.c, ...mono }}>{x.v}</div>
+                </div>
               ))}
             </div>
 
-            {/* 期初未达（调入历史快照后显示） */}
-            {carryOver && (
-              <div style={{ ...S.stmt, border: '2px solid #f59e0b' }}>
-                <div style={{ ...S.stmtHdr, background: '#fef3c7', fontWeight: 700, display: 'flex', justifyContent: 'space-between' }}>
-                  <span>📋 期初未达 — {carryOver.meta?.period || '历史'}结转 ({carryOver.summary?.unmatched_book + carryOver.summary?.unmatched_bank || 0}笔未核销)</span>
+            {/* 期初未达 — 带防御渲染 */}
+            {carryOver?.unmatched_book?.length > 0 && (
+              <div style={{ ...S.stmt, border: `2px solid ${T.amber}` }}>
+                <div style={{ ...S.stmtHdr, background: T.amberBg, fontWeight: 700, display: 'flex', justifyContent: 'space-between' }}>
+                  <span>📋 期初未达 — {carryOver.meta?.period || '历史'}结转</span>
                   <button onClick={() => setCarryOver(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14 }}>✕</button>
                 </div>
-                <div style={{ ...S.stmtSec, background: '#f0fdf4', color: '#166534' }}>+ 企业已收银行未收 ({carryOver.unmatched_book?.filter((x: any) => x.amount > 0).length || 0})</div>
-                {carryOver.unmatched_book?.filter((x: any) => x.amount > 0).map((it: any, i: number) => (
-                  <div key={i} style={S.stmtRow}><span style={{ fontSize: 9, color: '#a8a29e' }}>来源: {carryOver.meta?.period || '-'}</span><span style={{ flex: 1, fontSize: 10 }}>{it.counterparty || it.summary}</span><span style={{ fontWeight: 600, fontSize: 10 }}>¥{fmt(it.amount)}</span></div>
+                <div style={{ ...S.stmtSec, background: '#E6F4EA', color: '#0D533A' }}>+ 企业已收银行未收 ({(carryOver.unmatched_book?.filter((x: any) => x.direction === 'in') || []).length})</div>
+                {(carryOver.unmatched_book?.filter((x: any) => x.direction === 'in') || []).map((it: any, i: number) => (
+                  <div key={i} style={S.stmtRow}><span style={{ fontSize: 9, color: '#9CA3AF' }}>来源: {carryOver.meta?.period || '-'}</span><span style={{ flex: 1, fontSize: 10 }}>{it.summary}</span><span style={{ fontWeight: 600, fontSize: 10, ...mono }}>¥{fmt(Math.abs(it.amount))}</span></div>
                 ))}
-                <div style={{ ...S.stmtSec, background: '#fef2f2', color: '#dc2626' }}>- 企业已付银行未付 ({carryOver.unmatched_book?.filter((x: any) => x.amount < 0).length || 0})</div>
-                {carryOver.unmatched_book?.filter((x: any) => x.amount < 0).map((it: any, i: number) => (
-                  <div key={i} style={S.stmtRow}><span style={{ fontSize: 8, color: '#a8a29e', width: 35 }}>{it.date}</span><span style={{ flex: 1, fontSize: 10 }}>{it.summary}</span><span style={{ fontWeight: 600, fontSize: 10 }}>¥{fmt(Math.abs(it.amount))}</span></div>
+                <div style={{ ...S.stmtSec, background: T.redBg, color: T.red }}>- 企业已付银行未付 ({(carryOver.unmatched_book?.filter((x: any) => x.direction === 'out') || []).length})</div>
+                {(carryOver.unmatched_book?.filter((x: any) => x.direction === 'out') || []).map((it: any, i: number) => (
+                  <div key={i} style={S.stmtRow}><span style={{ fontSize: 9, color: '#9CA3AF', width: 35 }}>{it.date}</span><span style={{ flex: 1, fontSize: 10 }}>{it.summary}</span><span style={{ fontWeight: 600, fontSize: 10, ...mono }}>¥{fmt(Math.abs(it.amount))}</span></div>
                 ))}
               </div>
             )}
 
-            {/* BRS Dual */}
-            <div style={{ display: 'flex', gap: 8 }}>
+            {/* BRS Collapsible Cards — 双栏布局 */}
+            <div style={{ display: 'flex', gap: 10 }}>
               {[{
-                title: '银行对账单调节', secs: [
-                  { bg: '#f0fdf4', c: '#166534', label: '+ 企业已收，银行未收', items: result.unmatched_book?.filter((x: any) => x.amount > 0) || [] },
-                  { bg: '#fef2f2', c: '#dc2626', label: '- 企业已付，银行未付', items: result.unmatched_book?.filter((x: any) => x.amount < 0) || [] },
+                title: '企业账面调节', cards: [
+                  { key: 'bank_recv', isBank: true, dir: 'in', label: '银行已收，企业未收', icon: '🏦' },
+                  { key: 'bank_pay', isBank: true, dir: 'out', label: '银行已付，企业未付', icon: '🏦' },
                 ]
               }, {
-                title: '企业账面调节', secs: [
-                  { bg: '#fef2f2', c: '#dc2626', label: '± 银行已收，企业未收', items: result.unmatched_bank?.filter((x: any) => x.amount > 0) || [] },
-                  { bg: '#fef2f2', c: '#dc2626', label: '± 银行已付，企业未付', items: result.unmatched_bank?.filter((x: any) => x.amount < 0) || [] },
+                title: '银行对账单调节', cards: [
+                  { key: 'ent_recv', isBank: false, dir: 'in', label: '企业已收，银行未收', icon: '📥' },
+                  { key: 'ent_pay', isBank: false, dir: 'out', label: '企业已付，银行未付', icon: '📤' },
                 ]
               }].map((col, ci) => (
-                <div key={ci} style={{ flex: 1, ...S.stmt }}>
-                  <div style={S.stmtHdr}>{col.title}</div>
-                  {col.secs.map((sec, si) => (
-                    <div key={si}>
-                      <div style={{ ...S.stmtSec, background: sec.bg, color: sec.c }}>{sec.label} ({sec.items.length})</div>
-                      {sec.items.map((it: any, i: number) => {
-                        const isWarn = it.warn_label
-                        const g = isWarn ? sameGroups.find((g: any) => g.book_items?.some((bi: any) => bi.date === it.date && Math.abs(bi.amount - it.amount) < 0.01) || g.bank_items?.some((bi: any) => bi.date === it.date && Math.abs(bi.amount - it.amount) < 0.01)) : null
-                        return (
-                          <div key={i} style={isWarn ? { ...S.warnRow, background: selectedGroup === g ? '#fef3c7' : '#fffbeb' } : S.stmtRow}
-                            onClick={() => { if (isWarn && g) { setSelectedGroup(g); setSelectedAlert(null) } }}>
-                            <span style={{ fontSize: 8, color: '#a8a29e', width: 35 }}>{it.date}</span>
-                            <span style={{ flex: 1, fontSize: 10 }}>{it.summary || it.counterparty}</span>
-                            <span style={{ fontWeight: 600, fontSize: 10 }}>¥{fmt(Math.abs(it.amount))}</span>
-                            {isWarn ? <span style={S.warnLabel}>{it.warn_label}</span> : <span style={{ fontSize: 8, color: '#22c55e', width: 20 }}>✓</span>}
-                          </div>
-                        )
-                      })}
+                <div key={ci} style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ fontWeight: 600, fontSize: 11, color: T.t3, padding: '0 4px', letterSpacing: '0.02em' }}>{col.title}</div>
+                  {col.cards.map(card => {
+                const src = card.isBank ? (result.unmatched_bank || []) : (result.unmatched_book || [])
+                const opp = card.isBank ? (result.unmatched_book || []) : (result.unmatched_bank || [])
+                const items = src.filter((x: any) => x.direction === card.dir && !fixedItems.has(itemKey(x)))
+                const oppItems = opp.filter((x: any) => x.direction === card.dir)
+                if (!items || !Array.isArray(items)) return null
+                const totalAmt = items.reduce((s: number, x: any) => s + Math.abs(x?.amount ?? 0), 0)
+                const amtMap = new Map<number, any[]>()
+                for (const it of items) { const k = Math.round(it.amount * 100); if (!amtMap.has(k)) amtMap.set(k, []); amtMap.get(k)!.push(it) }
+                const oppCountMap = new Map<number, number>()
+                for (const it of oppItems) { const k = Math.round(it.amount * 100); oppCountMap.set(k, (oppCountMap.get(k) || 0) + 1) }
+                const nk = (a: number) => Math.round(a * 100)
+                const sortedKeys = [...amtMap.keys()].sort((a, b) => {
+                  const ga = amtMap.get(a)!; const gb = amtMap.get(b)!
+                  const gA = sameGroups.find((sg: any) => sg.direction === card.dir && nk(sg.amount) === a)
+                  const gB = sameGroups.find((sg: any) => sg.direction === card.dir && nk(sg.amount) === b)
+                  const ta = gA ? gA.book_items.length + gA.bank_items.length : ga.length + (oppCountMap.get(a)||0)
+                  const tb = gB ? gB.book_items.length + gB.bank_items.length : gb.length + (oppCountMap.get(b)||0)
+                  const aM = ta > 1; const bM = tb > 1
+                  if (aM !== bM) return aM ? -1 : 1
+                  if (aM) return b - a
+                  return (ga[0]?.voucher_no || '').localeCompare(gb[0]?.voucher_no || '')
+                })
+                const isOpen = !collapsed.has(card.key)
+                return (
+                  <div key={card.key} style={{ background: T.card, borderRadius: 10, boxShadow: T.shadow, overflow: 'hidden' }}>
+                    <div onClick={() => setCollapsed(prev => { const n = new Set(prev); if (n.has(card.key)) n.delete(card.key); else n.add(card.key); return n })}
+                      style={{ padding: '10px 16px', display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', userSelect: 'none', background: '#FAFAFA', borderBottom: isOpen ? `1px solid ${T.border}` : 'none', transition: 'background .15s' }}>
+                      <span style={{ fontSize: 14 }}>{card.icon}</span>
+                      <span style={{ fontWeight: 600, fontSize: 12, color: T.t1, flex: 1 }}>{card.label}</span>
+                      <span style={{ fontSize: 10, color: T.t3, background: '#F3F4F6', borderRadius: 9999, padding: '2px 10px', fontWeight: 500 }}>{sortedKeys.length}笔</span>
+                      <span style={{ fontSize: 11, color: T.t2, fontWeight: 600, ...mono }}>¥{fmt(totalAmt)}</span>
+                      <span style={{ fontSize: 10, color: T.t3 }}>{isOpen ? '▲' : '▼'}</span>
                     </div>
-                  ))}
+                    {isOpen && sortedKeys.length > 0 && (
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', padding: '3px 16px', fontSize: 8, color: T.t3, borderBottom: `1px solid ${T.border}`, background: '#FAFAFA', userSelect: 'none' }}>
+                          {card.isBank ? (
+                            <><span style={{ width: colWidths.bkDate || 72, flexShrink: 0 }}>日期</span><ResizeHandle onResize={dx => resizeCol('bkDate', dx)} />
+                            <span style={{ width: colWidths.bkCp || 64, flexShrink: 0 }}>收付款人</span><ResizeHandle onResize={dx => resizeCol('bkCp', dx)} />
+                            <span style={{ flex: 1 }}>用途/摘要</span></>
+                          ) : (
+                            <><span style={{ width: colWidths.entVoucher || 54, flexShrink: 0 }}>凭证号</span><ResizeHandle onResize={dx => resizeCol('entVoucher', dx)} />
+                            <span style={{ flex: 1 }}>摘要</span></>
+                          )}
+                          <ResizeHandle onResize={dx => resizeCol('amount', dx)} />
+                          <span style={{ width: colWidths.amount || 80, flexShrink: 0, textAlign: 'right' }}>金额</span>
+                          <span style={{ width: 40, flexShrink: 0 }} />
+                        </div>
+                        {sortedKeys.map(amtK => {
+                          const group = amtMap.get(amtK)!
+                          const g = sameGroups.find((sg: any) => sg.direction === card.dir && nk(sg.amount) === amtK)
+                          const totalN = g ? g.book_items.length : group.length
+                          const totalM = g ? g.bank_items.length : (oppCountMap.get(amtK) || 0)
+                          const unmatchedN = group.length; const unmatchedM = oppCountMap.get(amtK) || 0
+                          const isMulti = totalN + totalM > 1
+                          if (isMulti) {
+                            const diff = unmatchedN - unmatchedM
+                            return (
+                              <div key={'g'+amtK} style={{ padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid #F3F4F6', background: selectedGroup === g ? '#F9FAFB' : 'transparent', transition: 'background .1s' }}
+                                onMouseEnter={e => { if (!selectedGroup || selectedGroup !== g) (e.currentTarget as HTMLElement).style.background = '#F9FAFB' }}
+                                onMouseLeave={e => { if (!selectedGroup || selectedGroup !== g) (e.currentTarget as HTMLElement).style.background = 'transparent' }}>
+                                <span style={{ fontWeight: 700, fontSize: 13, color: T.t1, flexShrink: 0, minWidth: 90, ...mono }}>¥{fmt(amtK / 100)}</span>
+                                <span style={{ fontSize: 9, color: T.blue, background: T.blueBg, borderRadius: 9999, padding: '2px 8px', flexShrink: 0, fontWeight: 500 }}>企:{totalN}笔</span>
+                                <span style={{ fontSize: 9, color: T.green, background: T.greenBg, borderRadius: 9999, padding: '2px 8px', flexShrink: 0, fontWeight: 500 }}>银:{totalM}笔</span>
+                                {diff !== 0 && <span style={{ fontSize: 9, fontWeight: 600, color: '#fff', background: diff > 0 ? T.blue : T.red, borderRadius: 4, padding: '2px 8px', flexShrink: 0 }}>差:{diff > 0 ? '+' : ''}{diff}笔</span>}
+                                <span style={{ flex: 1 }} />
+                                {g && <span onClick={(e) => { e.stopPropagation(); setSelectedGroup(g); setSelectedAlert(null); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()) }}
+                                  style={{ fontSize: 10, color: T.blue, cursor: 'pointer', flexShrink: 0, whiteSpace: 'nowrap', fontWeight: 600, background: T.blueBg, borderRadius: 6, padding: '3px 10px' }}>查看详情</span>}
+                              </div>
+                            )
+                          } else {
+                            const it = group[0]; const isMarked = fixedItems.has(itemKey(it)); const diff = unmatchedN - unmatchedM
+                            return (
+                              <div key={'d'+amtK} style={{ ...S.stmtRow, opacity: isMarked ? 0.35 : 1, borderBottom: '1px solid #F3F4F6', justifyContent: 'space-between' }}
+                                onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#F9FAFB'}
+                                onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+                                {card.isBank ? (
+                                  <><span style={{ fontSize: 10, color: T.t3, flexShrink: 0, width: colWidths.bkDate || 72, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }}>{it.date}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('bkDate', dx)} /><span style={{ fontSize: 10, color: T.t2, fontWeight: 600, flexShrink: 0, width: colWidths.bkCp || 64, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={it.counterparty}>{it.counterparty}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('bkCp', dx)} /><span style={{ flex: 1, fontSize: 10, color: T.t2, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={smartRemark(it)}>{smartRemark(it)}</span></>
+                                ) : (
+                                  <><span style={{ fontSize: 10, color: T.t2, fontWeight: 600, flexShrink: 0, width: colWidths.entVoucher || 54, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={it.voucher_no}>{it.voucher_no}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('entVoucher', dx)} /><span style={{ flex: 1, fontSize: 10, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap', color: isMarked ? T.t3 : T.t2 }}>{it.summary}</span></>
+                                )}
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                <span style={{ fontWeight: 600, fontSize: 12, color: T.t1, width: colWidths.amount || 80, textAlign: 'right', flexShrink: 0, ...mono }}>¥{fmt(Math.abs(it.amount))}</span>
+                                <span style={{ fontSize: 9, fontWeight: 500, color: T.t3, background: '#F3F4F6', borderRadius: 4, padding: '2px 6px', flexShrink: 0 }}>{diff !== 0 ? (diff > 0 ? `+${diff}` : `${diff}`) : '+0'}</span>
+                                <span onClick={(e) => { e.stopPropagation(); setFixedItems(prev => { const n = new Set(prev); const k = itemKey(it); if (n.has(k)) n.delete(k); else n.add(k); return n }) }}
+                                  style={{ fontSize: 12, color: isMarked ? T.green : T.t3, cursor: 'pointer', flexShrink: 0, userSelect: 'none', width: 18, textAlign: 'center' }} title="标记切换">{isMarked ? '✓' : '○'}</span>
+                                </div>
+                              </div>
+                            )
+                          }
+                        })}
+                      </div>
+                    )}
+                    {isOpen && sortedKeys.length === 0 && (
+                      <div style={{ padding: '16px', textAlign: 'center', fontSize: 10, color: T.t3 }}>暂无差异项</div>
+                    )}
+                  </div>
+                )
+              })}
                 </div>
               ))}
             </div>
 
             {/* Refund alerts */}
             {refundAlerts.map((ra: any, i: number) => (
-              <div key={i} style={{ ...S.warnRow, padding: '6px 10px', borderRadius: 6, background: selectedAlert === ra ? '#fef3c7' : '#fffbeb', border: '1px solid #fcd34d' }} onClick={() => { setSelectedAlert(ra); setSelectedGroup(null) }}>
+              <div key={i} style={{ padding: '6px 12px', borderRadius: 8, background: selectedAlert === ra ? T.amberBg : T.redBg, border: `1px solid ${selectedAlert === ra ? T.amber : '#FCA5A5'}`, cursor: 'pointer', fontSize: 10, display: 'flex', alignItems: 'center', gap: 6 }} onClick={() => { setSelectedAlert(ra); setSelectedGroup(null) }}>
                 <span style={{ fontSize: 11 }}>⚠</span><span style={{ fontSize: 10 }}><b>疑似退款重付</b> — {ra.diagnosis}</span><span style={{ fontSize: 9, color: '#6366f1', marginLeft: 'auto' }}>查看详情→</span>
               </div>
             ))}
-          </div>
 
-          {/* RIGHT panel */}
-          <div style={{ flex: 0.7, display: 'flex', flexDirection: 'column', gap: 6, overflowY: 'auto', minWidth: 280 }}>
-            {/* Diagnosis — default expanded */}
+            {/* Cross-period alerts — 摘要月份 vs 银行月份不符 */}
+            {(result?.cross_period_alerts || []).map((ca: any, i: number) => !ca ? null : (
+              <div key={'cp'+i} style={{ background: '#fef3c7', border: '1px solid #fcd34d', borderRadius: 6, padding: '6px 10px', fontSize: 10 }}>
+                <span style={{ fontSize: 11 }}>📆</span> <b>可能前期未达</b> — {ca.hint}
+                <div style={{ fontSize: 9, color: '#92400e', marginTop: 2 }}>¥{ca.item.amount.toLocaleString()} | {ca.item.summary}</div>
+              </div>
+            ))}
+          </div>
+          </Allotment.Pane>
+          <Allotment.Pane minSize={isSidebarVisible ? 280 : 0} preferredSize={isSidebarVisible ? undefined : 0}>
+          <div style={{ height: '100%', display: 'flex', flexDirection: 'column', gap: 6, overflowY: 'auto', padding: '4px 0 4px 4px', transition: 'all .3s ease-in-out', opacity: isSidebarVisible ? 1 : 0, pointerEvents: isSidebarVisible ? 'auto' : 'none' }}>
+            {/* Actions + Collapse */}
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <button onClick={() => setFixedItems(new Set())} style={{ ...S.btn, background: T.card, color: T.t2, border: `1px solid ${T.border}`, fontSize: 11, flex: 1 }}>🔄 刷新</button>
+              <button onClick={run} style={{ ...S.btn, background: T.brand, color: '#fff', fontSize: 11, flex: 1 }}>重新匹配</button>
+              <button onClick={() => setSidebarVisible(false)} title="折叠面板 (Ctrl+B)" style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14, color: T.t3, padding: '2px 4px', flexShrink: 0 }}>⟩</button>
+            </div>
+
+            {/* Diagnosis — dual tables with manual matching */}
             {(selectedGroup || selectedAlert) && (
               <div style={{ border: '1px solid #fcd34d', borderRadius: 8, overflow: 'hidden', background: '#fffbeb' }}>
                 <div style={{ background: '#fef3c7', padding: '6px 10px', fontWeight: 600, fontSize: 11, display: 'flex', justifyContent: 'space-between' }}>
                   <span>🔍 {selectedGroup ? `同金额比对 — ¥${fmt(selectedGroup.amount)}` : '退款重付详情'}</span>
-                  <button onClick={() => { setSelectedGroup(null); setSelectedAlert(null); setChecked(new Set()) }} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14 }}>✕</button>
+                  <button onClick={() => { setSelectedGroup(null); setSelectedAlert(null); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()) }} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14 }}>✕</button>
                 </div>
                 <div style={{ padding: '6px 8px' }}>
                   <div style={{ background: '#fff', border: '1px solid #fcd34d', borderRadius: 6, padding: '6px 10px', marginBottom: 8 }}>
@@ -183,55 +458,152 @@ export default function App() {
                     <div style={{ fontSize: 10, lineHeight: 1.5, marginTop: 2 }}><b>原因：</b>{selectedGroup?.cause || '银行流水一进一出多笔,企业只记了一笔'}</div>
                     <div style={{ fontSize: 10, lineHeight: 1.5, marginTop: 2 }}><b>处理：</b>{selectedGroup?.suggestion || '补录退款入账+二次付款2张凭证'}</div>
                   </div>
-                  {(selectedGroup || selectedAlert) && (
-                    <>
-                      <div style={{ fontSize: 9, fontWeight: 600, marginBottom: 2 }}>📋 企业科目明细</div>
-                      <table style={{ width: '100%', fontSize: 9, borderCollapse: 'collapse', marginBottom: 6 }}>
-                        <thead><tr style={{ background: '#f8fafc' }}>{['日期', '凭证号', '摘要', '金额'].map(c => <th key={c} style={{ textAlign: 'left', padding: '3px 6px', fontSize: 9, fontWeight: 600 }}>{c}</th>)}</tr></thead>
-                        <tbody>{(selectedGroup?.book_items || selectedAlert?.book_items || []).map((it: any, i: number) => (
-                          <tr key={i} style={{ borderTop: '1px solid #f1f5f9', background: i === 0 ? '#fef2f2' : 'transparent' }}>
-                            <td style={{ padding: '3px 6px' }}>{it.date}</td><td style={{ padding: '3px 6px' }}>{it.voucher_no}</td><td style={{ padding: '3px 6px' }}>{it.summary}</td><td style={{ padding: '3px 6px', textAlign: 'right' }}>{fmt(it.amount)}</td>
-                          </tr>
-                        ))}</tbody>
-                      </table>
-                      <div style={{ fontSize: 9, fontWeight: 600, marginBottom: 2 }}>🏦 银行流水 — 智能提取备注</div>
-                      <table style={{ width: '100%', fontSize: 9, borderCollapse: 'collapse', marginBottom: 6 }}>
-                        <thead><tr style={{ background: '#f8fafc' }}>{['日期', '收付款人', '提取备注', '金额'].map(c => <th key={c} style={{ textAlign: 'left', padding: '3px 6px', fontSize: 9, fontWeight: 600 }}>{c}</th>)}</tr></thead>
-                        <tbody>{(selectedGroup?.bank_items || selectedAlert?.bank_items || []).map((it: any, i: number) => (
-                          <tr key={i} style={{ borderTop: '1px solid #f1f5f9', background: i === 0 ? '#fef2f2' : 'transparent' }}>
-                            <td style={{ padding: '3px 6px' }}>{it.date}</td><td style={{ padding: '3px 6px' }}>{it.counterparty}</td><td style={{ padding: '3px 6px', color: '#6366f1' }}>{it.extracted_remark}</td><td style={{ padding: '3px 6px', textAlign: 'right' }}>{fmt(it.amount)}</td>
-                          </tr>
-                        ))}</tbody>
-                      </table>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 6 }}>
-                        {(selectedGroup?.book_items || []).map((it: any, i: number) => (
-                          <label key={i} style={{ fontSize: 9, display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
-                            <input type="checkbox" checked={checked.has(`${it.date}-${it.amount}`)} onChange={() => { const n = new Set(checked); n.has(`${it.date}-${it.amount}`) ? n.delete(`${it.date}-${it.amount}`) : n.add(`${it.date}-${it.amount}`); setChecked(n) }} />
-                            {it.summary} ¥{fmt(it.amount)}
-                          </label>
-                        ))}
+                  {/* 双栏明细表 — 智能配对颜色区分 */}
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {/* 左栏：企业明细 */}
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontSize: 9, fontWeight: 600, marginBottom: 2 }}>📋 企业明细 ({(selectedGroup?.book_items || selectedAlert?.book_items || []).length})</div>
+                      <div style={{ maxHeight: Math.max(120, Math.min((selectedGroup?.book_items?.length || 0) * 32 + 28, 500)), overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: 4 }}>
+                        <table style={{ width: '100%', fontSize: 9, borderCollapse: 'collapse' }}>
+                          <thead><tr style={{ background: '#f8fafc', position: 'sticky', top: 0 }}>{['', '凭证号', '摘要', '金额'].map(c => <th key={c} style={{ textAlign: 'left', padding: '3px 6px', fontSize: 9, fontWeight: 600 }}>{c}</th>)}</tr></thead>
+                          <tbody>{(() => {
+                            const items = (selectedGroup?.book_items || selectedAlert?.book_items || []) as any[]
+                            const bks = (selectedGroup?.bank_items || selectedAlert?.bank_items || []) as any[]
+                            // 解析配对列表，保持一一对应顺序
+                            const pairList: {bi: number, bki: number}[] = []
+                            for (const p of smartPairs) { const [bi, bki] = p.split('-').map(Number); pairList.push({bi, bki}) }
+                            const safePairs = pairList.filter(p => items[p.bi])
+                            const pairedBi = new Set(safePairs.map(p => p.bi))
+                            const sorted = [
+                              ...safePairs.map(p => ({ it: items[p.bi], i: p.bi })),
+                              ...items.map((it: any, i: number) => ({it, i})).filter(({i}) => !pairedBi.has(i))
+                            ]
+                            return sorted.map(({ it, i }) => {
+                              if (!it) return null
+                              const isPaired = pairedBi.has(i)
+                              return (
+                            <tr key={i} style={{ borderTop: '1px solid #f1f5f9', height: 30,
+                              background: isPaired ? '#f0fdf4' : '#fff5f5',
+                              borderLeft: isPaired ? '3px solid #22c55e' : '3px solid #ef4444'
+                            }}>
+                              <td style={{ padding: '3px 6px' }}>
+                                <input type="checkbox" checked={bookChecked.has(i)} onChange={() => { const n = new Set(bookChecked); if (n.has(i)) n.delete(i); else n.add(i); setBookChecked(n) }} style={{ cursor: 'pointer' }} />
+                              </td>
+                              <td style={{ padding: '3px 6px', color: '#6366f1' }}>{it.voucher_no}</td>
+                              <td style={{ padding: '3px 6px', fontSize: 9 }}>{it.summary}</td>
+                              <td style={{ padding: '3px 6px', textAlign: 'right' }}>{fmt(it.amount)}</td>
+                            </tr>
+                          )})})()}</tbody>
+                        </table>
                       </div>
-                      <button onClick={() => { setResult((prev: any) => { const n = { ...prev }; n.same_amount_groups = n.same_amount_groups.filter((g: any) => g !== selectedGroup); n.summary.matched_count += checked.size; return n }); setChecked(new Set()); setSelectedGroup(null) }} style={{ ...S.btn, background: '#6366f1', color: '#fff', fontSize: 11 }}>✅ 确认手工匹配 ({checked.size})</button>
-                    </>
-                  )}
+                    </div>
+                    {/* 右栏：银行明细 — 增加用途/摘要列 */}
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontSize: 9, fontWeight: 600, marginBottom: 2 }}>🏦 银行明细 ({(selectedGroup?.bank_items || selectedAlert?.bank_items || []).length})</div>
+                      <div style={{ maxHeight: Math.max(120, Math.min((selectedGroup?.bank_items?.length || 0) * 32 + 28, 500)), overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: 4 }}>
+                        <table style={{ width: '100%', fontSize: 9, borderCollapse: 'collapse' }}>
+                          <thead><tr style={{ background: '#f8fafc', position: 'sticky', top: 0 }}>{['', '日期', '收付款人', '用途/摘要', '金额'].map(c => <th key={c} style={{ textAlign: 'left', padding: '3px 6px', fontSize: 9, fontWeight: 600 }}>{c}</th>)}</tr></thead>
+                          <tbody>{(() => {
+                            const items = (selectedGroup?.bank_items || selectedAlert?.bank_items || []) as any[]
+                            const pairList: {bi: number, bki: number}[] = []
+                            for (const p of smartPairs) { const [bi, bki] = p.split('-').map(Number); pairList.push({bi, bki}) }
+                            const safePairs = pairList.filter(p => items[p.bki])
+                            const pairedBki = new Set(safePairs.map(p => p.bki))
+                            const sorted = [
+                              ...safePairs.map(p => ({ it: items[p.bki], i: p.bki })),
+                              ...items.map((it: any, i: number) => ({it, i})).filter(({i}) => !pairedBki.has(i))
+                            ].filter(({it}) => it)
+                            return sorted.map(({ it, i }) => {
+                              if (!it) return null
+                              const isPaired = pairedBki.has(i)
+                              return (
+                            <tr key={i} style={{ borderTop: '1px solid #f1f5f9', height: 30,
+                              background: isPaired ? '#f0fdf4' : '#fff5f5',
+                              borderLeft: isPaired ? '3px solid #22c55e' : '3px solid #ef4444'
+                            }}>
+                              <td style={{ padding: '3px 6px' }}>
+                                <input type="checkbox" checked={bankChecked.has(i)} onChange={() => { const n = new Set(bankChecked); if (n.has(i)) n.delete(i); else n.add(i); setBankChecked(n) }} style={{ cursor: 'pointer' }} />
+                              </td>
+                              <td style={{ padding: '3px 6px' }}>{it.date}</td>
+                              <td style={{ padding: '3px 6px' }}>{it.counterparty}</td>
+                              <td style={{ padding: '3px 6px', fontSize: 9, color: '#6366f1', maxWidth: 160, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={smartRemark(it)}>{smartRemark(it)}</td>
+                              <td style={{ padding: '3px 6px', textAlign: 'right' }}>{fmt(it.amount)}</td>
+                            </tr>
+                          )})})()}</tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                  {/* 确认匹配按钮 — 多选批量 + 即时刷新诊断区 + 灰显左侧 */}
+                  <button onClick={() => {
+                    if (bookChecked.size === 0 || bankChecked.size === 0) return
+                    const bIdxs = [...bookChecked].sort((a,b)=>a-b)
+                    const bkIdxs = [...bankChecked].sort((a,b)=>a-b)
+                    const bookItems = (selectedGroup?.book_items || selectedAlert?.book_items || []) as any[]
+                    const bankItems = (selectedGroup?.bank_items || selectedAlert?.bank_items || []) as any[]
+                    const matchCount = Math.min(bIdxs.length, bkIdxs.length)
+                    let matched = 0
+                    const newFixed = new Set(fixedItems)
+                    for (let p = 0; p < matchCount; p++) {
+                      const bIt = bookItems[bIdxs[p]]; const bkIt = bankItems[bkIdxs[p]]
+                      if (!bIt || !bkIt) continue
+                      if (Math.abs(bIt.amount - bkIt.amount) > 0.01) continue
+                      newFixed.add(`${bIt.date}|${bIt.amount}|${bIt.summary}`)
+                      newFixed.add(`${bkIt.date}|${bkIt.amount}|${bkIt.summary}`)
+                      matched++
+                    }
+                    setFixedItems(newFixed)
+                    setBookChecked(new Set()); setBankChecked(new Set())
+                    // 同步更新 result
+                    setResult((prev: any) => {
+                      const n = structuredClone(prev)
+                      n.summary.matched_count += matched
+                      const gs = n.same_amount_groups || []
+                      const target = selectedGroup ? gs.find((g: any) => g.amount === selectedGroup.amount && g.direction === selectedGroup.direction) : null
+                      if (target) {
+                        const rmBook = bIdxs.slice(0, matchCount).sort((a,b)=>b-a)
+                        const rmBank = bkIdxs.slice(0, matchCount).sort((a,b)=>b-a)
+                        for (const idx of rmBook) target.book_items.splice(idx, 1)
+                        for (const idx of rmBank) target.bank_items.splice(idx, 1)
+                        target.book_count = target.book_items.length
+                        target.bank_count = target.bank_items.length
+                        if (target.book_count === 0 && target.bank_count === 0) {
+                          n.same_amount_groups = gs.filter((g: any) => g !== target)
+                        }
+                      }
+                      return n
+                    })
+                    // 即时刷新 selectedGroup 让诊断区立即变化
+                    setSelectedGroup((prev: any) => {
+                      if (!prev) return null
+                      const rmBook = new Set(bIdxs.slice(0, matchCount))
+                      const rmBank = new Set(bkIdxs.slice(0, matchCount))
+                      const newBis = prev.book_items.filter((_: any, i: number) => !rmBook.has(i))
+                      const newBkis = prev.bank_items.filter((_: any, i: number) => !rmBank.has(i))
+                      if (newBis.length === 0 && newBkis.length === 0) return null
+                      return { ...prev, book_items: newBis, bank_items: newBkis, book_count: newBis.length, bank_count: newBkis.length }
+                    })
+                    // 同步清除已匹配的 smartPairs
+                    setSmartPairs(prev => {
+                      const n = new Set(prev)
+                      const rmBook = new Set(bIdxs.slice(0, matchCount))
+                      const rmBank = new Set(bkIdxs.slice(0, matchCount))
+                      for (const p of n) {
+                        const [bi, bki] = p.split('-').map(Number)
+                        if (rmBook.has(bi) || rmBank.has(bki)) n.delete(p)
+                      }
+                      return n
+                    })
+                  }} disabled={bookChecked.size === 0 || bankChecked.size === 0}
+                    style={{ ...S.btn, background: (bookChecked.size > 0 && bankChecked.size > 0) ? '#6366f1' : '#d4d4d8', color: '#fff', fontSize: 11, marginTop: 6 }}>
+                    ✅ 确认匹配 ({Math.min(bookChecked.size, bankChecked.size)}对){smartPairs.size > 0 ? ` — 智能匹配${smartPairs.size}对` : ''}
+                  </button>
                 </div>
               </div>
             )}
 
-            {/* Matched list */}
-            {result.matched.length > 0 && (
-              <div style={{ border: '1px solid #e5e7eb', borderRadius: 8, overflow: 'hidden' }}>
-                <div style={{ background: '#f8fafc', padding: '5px 10px', fontWeight: 600, fontSize: 10 }}>已匹配明细 ({result.matched.length})</div>
-                <div style={{ padding: '4px 8px', fontSize: 8, maxHeight: 100, overflowY: 'auto' }}>
-                  {result.matched.slice(0, 50).map((m: any, i: number) => (
-                    <div key={i} style={{ padding: '1px 0' }}>{m.details} ¥{fmt(m.book_amount)}</div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Actions */}
-            <button onClick={run} style={{ ...S.btn, background: '#6366f1', color: '#fff' }}>🔄 重新匹配</button>
+            {/* Snapshot actions */}
+            <button onClick={saveSnap} disabled={!result} style={{ ...S.btn, background: result ? T.amber : '#D1D5DB', color: '#fff', fontSize: 11 }}>💾 暂存本期</button>
 
             {/* Snapshots */}
             <div>
@@ -240,12 +612,12 @@ export default function App() {
               </button>
               {showSnaps && (
                 <div style={{ border: '1px solid #e5e7eb', borderRadius: 8, marginTop: 4, overflow: 'hidden' }}>
-                  {snapshots.length === 0 ? <div style={{ padding: 8, fontSize: 10, color: '#a8a29e' }}>暂无快照</div> :
+                  {!snapshots?.length ? <div style={{ padding: 8, fontSize: 10, color: '#a8a29e' }}>暂无快照</div> :
                     snapshots.map((snap: any, i: number) => (
                       <div key={i} style={{ padding: '6px 10px', borderBottom: '1px solid #f1f5f9', display: 'flex', alignItems: 'center', gap: 8, fontSize: 10 }}>
-                        <span style={{ fontWeight: 600 }}>{snap.meta.period}</span>
-                        <span style={{ color: '#a8a29e', fontSize: 9 }}>匹配率 {snap.meta.match_rate}%</span>
-                        <span style={{ color: '#a8a29e', fontSize: 9 }}>未达 {snap.meta.unmatched_count}笔</span>
+                        <span style={{ fontWeight: 600 }}>{snap?.meta?.period || '未知'}</span>
+                        <span style={{ color: '#a8a29e', fontSize: 9 }}>匹配率 {snap?.meta?.match_rate ?? '?'}%</span>
+                        <span style={{ color: '#a8a29e', fontSize: 9 }}>未达 {snap?.meta?.unmatched_count ?? '?'}笔</span>
                         <button onClick={() => loadCarryOver(snap)} style={{ marginLeft: 'auto', background: '#6366f1', color: '#fff', border: 'none', borderRadius: 4, padding: '2px 8px', fontSize: 10, cursor: 'pointer' }}>调入本期</button>
                       </div>
                     ))}
@@ -253,18 +625,79 @@ export default function App() {
               )}
             </div>
 
-            <button onClick={saveSnap} disabled={!result} style={{ ...S.btn, background: result ? '#f59e0b' : '#e5e7eb', color: '#fff', fontSize: 11 }}>💾 暂存本期</button>
             <button onClick={async () => {
-              if (!result) return
-              let csv = '类型,日期,凭证号/对方户名,摘要,金额,提取备注\n'
-              for (const m of result?.matched || []) csv += `已匹配,,,"${m.details}",${fmt(m.book_amount)},\n`
-              for (const it of result?.unmatched_book || []) csv += `企业未达,${it.date},${it.voucher_no},${it.summary},${fmt(it.amount)},\n`
-              for (const it of result?.unmatched_bank || []) csv += `银行未达,${it.date},${it.counterparty},${it.summary},${fmt(it.amount)},${it.extracted_remark}\n`
-              try { const p = await save({ defaultPath: '对账报告.csv', filters: [{ name: 'CSV', extensions: ['csv'] }] }); if (p) { await writeTextFile(p, csv) } } catch (e) { }
-            }} disabled={!result} style={{ ...S.btn, background: '#22c55e', color: '#fff', fontSize: 11 }}>📥 导出 Excel</button>
+              const today = new Date().toISOString().slice(0, 10)
+              const minRows = 5
+              const mkRows = (items: any[], getSummary: (it: any) => string) => {
+                const rows: string[] = []
+                const n = Math.max(items.length, minRows)
+                for (let i = 0; i < n; i++) {
+                  const it = items[i]
+                  rows.push(`<tr><td style="text-align:center">${i+1}</td><td>${it ? getSummary(it) : ''}</td><td style="text-align:right">${it ? fmt(it.amount) : ''}</td></tr>`)
+                }
+                return rows.join('')
+              }
+              const secHdr = (title: string, bg: string) => `<tr><td colspan="3" style="background:${bg};font-weight:600;text-align:center;padding:4px">${title}</td></tr>`
+              const stl = (w?: string) => `style="border:1px solid #999;padding:4px 6px;font-size:10pt;${w||''}"`
+              const hdr = `<tr><th ${stl('text-align:center;width:40px')}>序号</th><th ${stl()}>摘要</th><th ${stl('text-align:right;width:120px')}>金额</th></tr>`
+              const ub = result?.unmatched_book || []
+              const ubk = result?.unmatched_bank || []
+              const leftData = [
+                {label:'银行已收、企业未收', bg:'#E8F5E9', items: ubk.filter((x:any)=>x.direction==='in'), getSum: (it:any) => it.counterparty + ' ' + it.summary},
+                {label:'银行已付、企业未付', bg:'#FCE4EC', items: ubk.filter((x:any)=>x.direction==='out'), getSum: (it:any) => it.counterparty + ' ' + it.summary},
+              ]
+              const rightData = [
+                {label:'企业已收、银行未收', bg:'#E8F5E9', items: ub.filter((x:any)=>x.direction==='in'), getSum: (it:any) => it.summary},
+                {label:'企业已付、银行未付', bg:'#FCE4EC', items: ub.filter((x:any)=>x.direction==='out'), getSum: (it:any) => it.summary},
+              ]
+              const buildTable = (title: string, secs: typeof leftData) => {
+                let h = `<table style="border-collapse:collapse;width:100%"><tr><td colspan="3" ${stl('text-align:center;font-weight:700;font-size:11pt;background:#D9E2F3')}>${title}</td></tr>`
+                for (const s of secs) h += secHdr(s.label, s.bg) + hdr + mkRows(s.items, s.getSum)
+                return h + '</table>'
+              }
+              const h = `<!DOCTYPE html><html><head><meta charset="UTF-8"><style>body{font-family:SimSun,serif;margin:20px}@media print{@page{size:A4 landscape;margin:8mm}}</style></head><body>
+                <h2 style="text-align:center;margin:0 0 4px">银行余额调节表</h2>
+                <table style="width:100%;font-size:10pt;margin-bottom:8px"><tr><td>日期：${today}</td><td style="text-align:right">单位名称：____________________</td></tr></table>
+                <table style="border-collapse:collapse;width:100%"><tr>
+                <td style="vertical-align:top;width:50%;padding-right:8px">${buildTable('企业日记账未达账项', leftData)}</td>
+                <td style="vertical-align:top;width:50%;padding-left:8px;border-left:2px solid #333">${buildTable('银行对账单未达账项', rightData)}</td>
+                </tr></table>
+                <table style="width:100%;font-size:10pt;margin-top:12px"><tr><td>制表人：______________</td><td>复核人：______________</td><td style="text-align:right">制表日期：${today}</td></tr></table>
+              </body></html>`
+              try { const p = await save({ defaultPath: '银行余额调节表.xls', filters: [{ name: 'Excel', extensions: ['xls'] }] }); if (p) { await writeTextFile(p, h) } } catch (e) { }
+            }} style={{ ...S.btn, background: T.green, color: '#fff', fontSize: 11 }}>📥 导出 Excel</button>
+
+            {/* Matched details — pushed down after diagnosis */}
+            <div style={{ flex: 1 }} />
+            {(result?.matched?.length ?? 0) > 0 && (
+              <div style={{ border: '1px solid #e5e7eb', borderRadius: 8, overflow: 'hidden', marginTop: 'auto' }}>
+                <div style={{ background: '#f8fafc', padding: '5px 10px', fontWeight: 600, fontSize: 10 }}>已匹配明细 ({result.matched.length})</div>
+                <div style={{ padding: '4px 8px', fontSize: 8, maxHeight: 120, overflowY: 'auto' }}>
+                  {result.matched.slice(0, 50).map((m: any, i: number) => (
+                    <div key={i} style={{ padding: '2px 0', fontSize: 8, borderBottom: '1px solid #f1f5f9' }}>
+                      <div style={{ display:'flex', justifyContent:'space-between' }}>
+                        <span>{m.details} ¥{fmt(m.book_amount)}</span>
+                        {m.score > 0 && <span style={{ color: m.score >= 85 ? '#16a34a' : m.score >= 70 ? '#d97706' : '#a8a29e', fontWeight: 600 }}>{m.score}分</span>}
+                      </div>
+                      {m.evidence && <div style={{ color: '#6366f1' }}>{m.evidence}</div>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
+          </Allotment.Pane>
+        </Allotment>
+        {/* 悬浮恢复条 — 右侧面板折叠时显示 */}
+        {!isSidebarVisible && (
+          <div onClick={() => setSidebarVisible(true)} title="展开诊断面板 (Ctrl+B)"
+            style={{ position: 'absolute', right: 0, top: '50%', transform: 'translateY(-50%)', width: 24, height: 80, background: 'rgba(243,244,246,0.9)', border: '1px solid #E5E7EB', borderRight: 'none', borderRadius: '8px 0 0 8px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', zIndex: 50, backdropFilter: 'blur(4px)' }}>
+            <span style={{ fontSize: 16, color: T.t3, transform: 'rotate(180deg)' }}>⟩</span>
+          </div>
+        )}
         </div>
       )}
     </div>
+    </ErrorBoundary>
   )
 }

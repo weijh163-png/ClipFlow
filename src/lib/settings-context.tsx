@@ -15,6 +15,9 @@ interface SettingsContextType {
   desktopSticker: boolean; setDesktopSticker: (v: boolean) => void
   smartHide: boolean; setSmartHide: (v: boolean) => void
   smartHideDelay: number; setSmartHideDelay: (v: number) => void
+  clipboardMaxItems: number; setClipboardMaxItems: (v: number) => void
+  clipboardRetentionDays: number; setClipboardRetentionDays: (v: number) => void
+  autoLaunch: boolean; setAutoLaunch: (v: boolean) => void
   taxAutoReminder: boolean; setTaxAutoReminder: (v: boolean) => void
   viewModePreference: Record<string, "list" | "quadrant">
   setViewMode: (key: string, mode: "list" | "quadrant") => void
@@ -42,6 +45,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [desktopSticker, setDesktopSticker] = useState(() => readBool("app-desktop-sticker", false))
   const [smartHide, setSmartHide] = useState(() => readBool("app-smart-hide", false))
   const [smartHideDelay, setSmartHideDelay] = useState(() => readNum("app-smart-hide-delay", 10))
+  const [clipboardMaxItems, setClipboardMaxItems] = useState(() => readNum("app-clipboard-max-items", 100))
+  const [clipboardRetentionDays, setClipboardRetentionDays] = useState(() => readNum("app-clipboard-retention-days", 30))
+  const [autoLaunch, setAutoLaunch] = useState(() => readBool("app-auto-launch", false))
   const [taxAutoReminder, setTaxAutoReminder] = useState(() => readBool("app-tax-auto-reminder", true))
   const [viewModePreference, setViewModePreference] = useState<Record<string, "list" | "quadrant">>(() => readJson("app-view-mode-pref", {}))
   const [globalDefaultTaxLinks, setGlobalDefaultTaxLinks] = useState<TaxLink[]>(() => readJson("app-global-tax-links", DEFAULT_TAX_LINKS))
@@ -67,6 +73,15 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }, [desktopSticker])
   useEffect(() => { try { localStorage.setItem("app-smart-hide", String(smartHide)) } catch (_) {} }, [smartHide])
   useEffect(() => { try { localStorage.setItem("app-smart-hide-delay", String(smartHideDelay)) } catch (_) {} }, [smartHideDelay])
+  useEffect(() => { try { localStorage.setItem("app-clipboard-max-items", String(clipboardMaxItems)) } catch (_) {} }, [clipboardMaxItems])
+  useEffect(() => { try { localStorage.setItem("app-clipboard-retention-days", String(clipboardRetentionDays)) } catch (_) {} }, [clipboardRetentionDays])
+  useEffect(() => {
+    try { localStorage.setItem("app-auto-launch", String(autoLaunch)) } catch (_) {}
+    import("@tauri-apps/plugin-autostart").then(m => {
+      if (autoLaunch) m.enable().catch(() => {})
+      else m.disable().catch(() => {})
+    }).catch(() => {})
+  }, [autoLaunch])
   useEffect(() => { try { localStorage.setItem("app-tax-auto-reminder", String(taxAutoReminder)) } catch (_) {} }, [taxAutoReminder])
   useEffect(() => { try { localStorage.setItem("app-view-mode-pref", JSON.stringify(viewModePreference)) } catch (_) {} }, [viewModePreference])
   useEffect(() => { try { localStorage.setItem("app-global-tax-links", JSON.stringify(globalDefaultTaxLinks)) } catch (_) {} }, [globalDefaultTaxLinks])
@@ -76,7 +91,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <SettingsContext.Provider value={{ showCategoryCount, setShowCategoryCount, alwaysOnTop, setAlwaysOnTop, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay, taxAutoReminder, setTaxAutoReminder, viewModePreference, setViewMode, globalDefaultTaxLinks, setGlobalDefaultTaxLinks }}>
+    <SettingsContext.Provider value={{ clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, autoLaunch, setAutoLaunch, showCategoryCount, setShowCategoryCount, alwaysOnTop, setAlwaysOnTop, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay, taxAutoReminder, setTaxAutoReminder, viewModePreference, setViewMode, globalDefaultTaxLinks, setGlobalDefaultTaxLinks }}>
       {children}
     </SettingsContext.Provider>
   )

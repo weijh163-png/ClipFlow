@@ -1,10 +1,10 @@
-import { useEffect, useRef, useCallback } from "react"
+import { useEffect, useRef, useCallback, useState } from "react"
 import { getCurrentWindow, availableMonitors } from "@tauri-apps/api/window"
 import { PhysicalPosition } from "@tauri-apps/api/dpi"
 import { invoke } from "@tauri-apps/api/core"
 
 const EDGE_THRESHOLD = 5
-const BREATHE_LINE = 3
+const BREATHE_LINE = 4
 const HIDE_DELAY = 300
 const ANIMATION_DURATION = 280
 const OPACITY_DELAY = 500
@@ -16,6 +16,7 @@ function easeOutBack(t: number): number { const c1 = 1.70158; const c3 = c1 + 1;
 function easeInOutCubic(t: number): number { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2 }
 
 export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean } = {}) {
+  const [isEdgeHidden, setIsEdgeHidden] = useState(false)
   const stateRef = useRef({
     hidden: false, savedX: 0, savedY: 0, edge: "" as "" | "top" | "left" | "right",
     hideTimer: null as ReturnType<typeof setTimeout> | null,
@@ -32,7 +33,6 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     return { x: 0, y: 0, w: 1920, h: 1080 }
   }, [])
 
-  // 丝滑透明度渐变
   const animateOpacity = useCallback(async (target: number) => {
     const s = stateRef.current
     if (s.opacityAnimFrame) cancelAnimationFrame(s.opacityAnimFrame)
@@ -85,6 +85,7 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     await setOpacity(1)
     await animateWindow(pos.x, pos.y, tx, ty, false)
     s.hidden = true
+    setIsEdgeHidden(true)
     invoke("set_edge_hidden", { hidden: true, x: s.savedX, y: s.savedY, edge, sx: screen.x, sy: screen.y, sw: screen.w, h: screen.h }).catch(() => {})
   }, [getScreenRect, animateWindow, setOpacity])
 
@@ -93,6 +94,7 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     const win = getCurrentWindow(); const pos = await win.outerPosition()
     await animateWindow(pos.x, pos.y, s.savedX, s.savedY, true)
     s.hidden = false; s.edge = ""
+    setIsEdgeHidden(false)
     invoke("set_edge_hidden", { hidden: false, x: 0, y: 0, edge: "", sx: 0, sy: 0, sw: 0, sh: 0 }).catch(() => {})
   }, [animateWindow])
 
@@ -124,6 +126,25 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     if (s.hidden) doShow()
   }, [doShow, animateOpacity, autoOpacity])
 
+  // 失焦即隐
+  useEffect(() => {
+    const unlisten = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+      if (!focused) {
+        const s = stateRef.current
+        if (!s.hidden) {
+          // 延迟检查：短暂失焦（如弹窗）不触发隐藏
+          setTimeout(async () => {
+            const s2 = stateRef.current
+            if (s2.hidden) return
+            const edge = await checkEdge()
+            if (edge) doHide(edge)
+          }, 400)
+        }
+      }
+    })
+    return () => { unlisten.then((f: () => void) => f()) }
+  }, [checkEdge, doHide])
+
   useEffect(() => { return () => {
     const s = stateRef.current
     if (s.hideTimer) clearTimeout(s.hideTimer)
@@ -132,5 +153,5 @@ export function useEdgeAutoHide({ autoOpacity = true }: { autoOpacity?: boolean 
     if (s.opacityAnimFrame) cancelAnimationFrame(s.opacityAnimFrame)
   } }, [])
 
-  return { onMouseLeave, onMouseEnter }
+  return { onMouseLeave, onMouseEnter, isEdgeHidden }
 }

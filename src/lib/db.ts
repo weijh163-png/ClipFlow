@@ -9,6 +9,11 @@ function initDb(): Promise<Database> {
   if (dbPromise) return dbPromise
   dbPromise = (async () => {
     db = await Database.load("sqlite:efficiency.db")
+    await db.execute(`CREATE TABLE IF NOT EXISTS _migrations (version INTEGER PRIMARY KEY)`)
+    const rows: any[] = await db.select("SELECT MAX(version) as v FROM _migrations")
+    const currentVersion = rows[0]?.v || 0
+
+    // 初始建表始终执行（幂等）
     await db.execute(`
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
@@ -20,8 +25,10 @@ function initDb(): Promise<Database> {
         is_tax_task INTEGER DEFAULT 0, tax_id TEXT
       )
     `)
-    for (const col of ["is_important", "is_urgent", "is_tax_task", "tax_id"]) {
-      try { await db.execute(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`) } catch (_) {}
+    if (currentVersion < 1) {
+      for (const col of ["is_important", "is_urgent", "is_tax_task", "tax_id"]) {
+        try { await db.execute(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`) } catch (_) {}
+      }
     }
     await db.execute(`CREATE TABLE IF NOT EXISTS deleted_tax_log (tax_id TEXT PRIMARY KEY)`)
     await db.execute(`
@@ -31,9 +38,39 @@ function initDb(): Promise<Database> {
         file_path TEXT, file_name TEXT, file_size INTEGER, smart_form TEXT
       )
     `)
-    for (const col of ["file_path", "file_name", "file_size", "smart_form"]) {
-      try { await db.execute(`ALTER TABLE clipboard_items ADD COLUMN ${col} TEXT`) } catch (_) {}
+    if (currentVersion < 1) {
+      for (const col of ["file_path", "file_name", "file_size", "smart_form"]) {
+        try { await db.execute(`ALTER TABLE clipboard_items ADD COLUMN ${col} TEXT`) } catch (_) {}
+      }
     }
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS snippets (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL,
+        category TEXT, created_at INTEGER NOT NULL
+      )
+    `)
+    if (currentVersion < 2) {
+      try { await db.execute(`ALTER TABLE snippets ADD COLUMN category TEXT`) } catch (_) {}
+    }
+
+    if (currentVersion < 1) await db.execute("INSERT OR REPLACE INTO _migrations (version) VALUES (1)")
+    if (currentVersion < 2) await db.execute("INSERT OR REPLACE INTO _migrations (version) VALUES (2)")
+
+    // 保留期清理：删除过期条目 + 限制最大条数
+    try {
+      const retentionDays = parseInt(localStorage.getItem("app-clipboard-retention-days") || "30")
+      const cutoff = Date.now() - retentionDays * 86400000
+      await db.execute("DELETE FROM clipboard_items WHERE timestamp < $1 AND pinned = 0", [cutoff])
+    } catch (_) {}
+    try {
+      const maxItems = parseInt(localStorage.getItem("app-clipboard-max-items") || "100")
+      const rows: any[] = await db.select("SELECT id FROM clipboard_items WHERE pinned = 0 ORDER BY timestamp DESC")
+      if (rows.length > maxItems) {
+        const toDelete = rows.slice(maxItems).map((r: any) => `'${r.id}'`).join(',')
+        if (toDelete) await db.execute(`DELETE FROM clipboard_items WHERE id IN (${toDelete})`)
+      }
+    } catch (_) {}
+
     initialized = true
     return db
   })()
@@ -122,7 +159,7 @@ export async function saveAllTasks(tasks: Task[]): Promise<void> {
   for (const t of tasks) {
     const s = serializeTask(t)
     await d.execute(
-      `INSERT OR REPLACE INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id)
+      `INSERT INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
       [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg, s.is_important, s.is_urgent, s.is_tax_task, s.tax_id]
     )
@@ -138,7 +175,8 @@ interface ClipboardItem {
 
 export async function loadClipboard(): Promise<ClipboardItem[]> {
   const d = await getDb()
-  const rows: any[] = await d.select("SELECT * FROM clipboard_items ORDER BY timestamp DESC LIMIT 100")
+  const maxItems = Math.max(10, Math.min(1000, parseInt(localStorage.getItem("app-clipboard-max-items") || "100")))
+  const rows: any[] = await d.select(`SELECT * FROM clipboard_items ORDER BY timestamp DESC LIMIT ${maxItems}`)
   return rows.map(r => ({ ...r, pinned: r.pinned === 1, filePath: r.file_path, fileName: r.file_name, fileSize: r.file_size, smartForm: r.smart_form }))
 }
 
@@ -184,16 +222,47 @@ export async function saveAllClipboard(items: ClipboardItem[]): Promise<void> {
   }
 }
 
+// === Snippets ===
+
+export interface Snippet {
+  id: string; title: string; content: string; category?: string; createdAt: number
+}
+
+export async function loadSnippets(): Promise<Snippet[]> {
+  const d = await getDb()
+  const rows: any[] = await d.select("SELECT * FROM snippets ORDER BY created_at ASC")
+  return rows.map(r => ({ id: r.id, title: r.title, content: r.content, category: r.category || undefined, createdAt: r.created_at }))
+}
+
+export async function saveSnippet(s: Snippet): Promise<void> {
+  const d = await getDb()
+  await d.execute(
+    "INSERT OR REPLACE INTO snippets (id, title, content, category, created_at) VALUES ($1, $2, $3, $4, $5)",
+    [s.id, s.title, s.content, s.category || null, s.createdAt]
+  )
+}
+
+export async function deleteSnippet(id: string): Promise<void> {
+  const d = await getDb()
+  await d.execute("DELETE FROM snippets WHERE id = $1", [id])
+}
+
 // === Export/Import ===
 
 export async function exportAllData(): Promise<string> {
   const tasks = await loadTasks()
   const clipboardItems = await loadClipboard()
-  return JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), tasks, clipboardItems }, null, 2)
+  const snippets = await loadSnippets()
+  return JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), tasks, clipboardItems, snippets }, null, 2)
 }
 
 export async function importAllData(json: string): Promise<void> {
   const data = JSON.parse(json)
   if (data.tasks) await saveAllTasks(data.tasks)
   if (data.clipboardItems) await saveAllClipboard(data.clipboardItems)
+  if (data.snippets) {
+    const d = await getDb()
+    await d.execute("DELETE FROM snippets")
+    for (const s of data.snippets) await saveSnippet(s)
+  }
 }

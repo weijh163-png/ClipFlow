@@ -4,7 +4,8 @@
   "description": "enables the default permissions",
   "windows": [
     "main",
-    "bank-recon"
+    "bank-recon",
+    "clipboard-popup"
   ],
   "permissions": [
     "core:default",
@@ -28,6 +29,13 @@
     "fs:allow-read-text-file",
     "fs:allow-write-text-file",
     "fs:read-all",
-    "fs:write-all"
+    "fs:write-all",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-register-all",
+    "global-shortcut:allow-unregister",
+    "global-shortcut:allow-is-registered",
+    "autostart:allow-enable",
+    "autostart:allow-disable",
+    "autostart:allow-is-enabled"
   ]
 }

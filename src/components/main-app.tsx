@@ -1,12 +1,13 @@
-import { useState } from "react"
+import { useState, useEffect } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { invoke } from "@tauri-apps/api/core"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
-  Download, Upload, Palette, Check, ChevronDown, Pin, Wrench, FolderPlus, Power, Info,
-  Layout, ChevronRight, Bell, Package, Building2,
+  Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, Power,
+  Layout, ChevronRight, Building2,
 } from "lucide-react"
 import { getCurrentWindow } from "@tauri-apps/api/window"
+import { listen } from "@tauri-apps/api/event"
 import { save, open } from "@tauri-apps/plugin-dialog"
 import { writeTextFile, readTextFile, mkdir } from "@tauri-apps/plugin-fs"
 import { Button } from "@/components/ui/button"
@@ -16,6 +17,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
 import { ClipboardHistory } from "@/components/clipboard-history"
+import { SnippetsPanel } from "@/components/snippets-panel"
 import TaskManager from "@/components/task-manager"
 import { exportAllData, importAllData } from "@/lib/db"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
@@ -24,9 +26,9 @@ import { AboutDialog } from "@/components/about-dialog"
 import { APP_INFO } from "@/lib/app-info"
 import { useSmartHide } from "@/hooks/use-smart-hide"
 import { TaskReminder } from "@/components/task-reminder"
-import { useEdgeAutoHide } from "@/hooks/use-edge-auto-hide"
+import { ShortcutInput } from "@/components/shortcut-input"
 
-type ActiveModule = "clipboard" | "todo"
+type ActiveModule = "clipboard" | "todo" | "snippets"
 
 export default function MainApp() {
   const [activeModule, setActiveModule] = useState<ActiveModule>("todo")
@@ -36,6 +38,18 @@ export default function MainApp() {
   const [windowSettingsOpen, setWindowSettingsOpen] = useState(false)
   const [shutdownTime, setShutdownTime] = useState("")
   const [shutdownScheduled, setShutdownScheduled] = useState(false)
+  const [shortcutToggle, setShortcutToggle] = useState("Alt+C")
+  const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+X")
+
+  useEffect(() => {
+    invoke("get_shortcut_config").then((cfg: any) => {
+      if (cfg?.toggle) setShortcutToggle(cfg.toggle)
+      if (cfg?.screenshot) setShortcutScreenshot(cfg.screenshot)
+    }).catch(() => {})
+  }, [])
+  const updateShortcut = (action: string, value: string) => {
+    invoke("update_global_shortcut", { action, newShortcut: value }).catch(e => console.error("快捷键更新失败:", e))
+  }
 
   const handleScheduleShutdown = async () => {
     if (!shutdownTime) return
@@ -49,7 +63,6 @@ export default function MainApp() {
     setShutdownScheduled(false)
     setShutdownTime("")
   }
-  const [toolsOpen, setToolsOpen] = useState(false)
   const [batchFolderOpen, setBatchFolderOpen] = useState(false)
   const [folderPrefix, setFolderPrefix] = useState("")
   const [folderCount, setFolderCount] = useState(1)
@@ -65,13 +78,17 @@ export default function MainApp() {
   }
 
   const { theme, setTheme } = useTheme()
-  const { taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
-  const { onMouseLeave, onMouseEnter } = useEdgeAutoHide({ autoOpacity })
-
+  const { clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
   useSmartHide({ enabled: smartHide, delayMinutes: smartHideDelay,
     onIdle: () => getCurrentWindow().hide(),
     onActive: () => { getCurrentWindow().show(); getCurrentWindow().setFocus() },
   })
+
+  // Ctrl+Shift+V 快捷呼出剪贴板
+  useEffect(() => {
+    const unlisten = listen("switch-to-clipboard", () => setActiveModule("clipboard"))
+    return () => { unlisten.then(f => f()) }
+  }, [])
 
   const themeColors: Record<ThemeName, string> = {
     light: "bg-slate-100 ring-slate-400",
@@ -79,6 +96,7 @@ export default function MainApp() {
     fresh: "bg-sky-200 ring-sky-400",
     sunny: "bg-amber-200 ring-amber-400",
     sand: "bg-amber-100 ring-amber-400",
+    bailu: "bg-slate-100 ring-slate-300",
     forest: "bg-emerald-800 ring-emerald-500",
     transparent: "bg-white/10 ring-white/20",
   }
@@ -104,8 +122,7 @@ export default function MainApp() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-background transition-colors duration-300 overflow-hidden"
-      onMouseLeave={onMouseLeave} onMouseEnter={onMouseEnter}>
+    <div className="h-screen flex flex-col bg-background transition-colors duration-300 overflow-hidden">
       {/* 自定义标题栏 */}
       <div
         data-tauri-drag-region
@@ -114,10 +131,6 @@ export default function MainApp() {
         <div className="flex items-center gap-2">
           <Sparkles className="h-3.5 w-3.5 text-primary" />
           <span className="text-xs font-medium text-foreground">效率工具</span>
-          <span onClick={() => invoke("open_bank_recon").catch(console.error)}
-            style={{color:'red',fontWeight:'bold',fontSize:'11px',cursor:'pointer',textDecoration:'underline',marginLeft:'8px'}}>
-            [银行对账]
-          </span>
         </div>
         <div className="flex items-center gap-0.5">
           {/* 窗口置顶 */}
@@ -148,102 +161,120 @@ export default function MainApp() {
                   设置
                 </SheetTitle>
               </SheetHeader>
-              <div className="mt-3 space-y-1.5">
-                <p className="text-[11px] text-muted-foreground">外观</p>
-                <Button variant="outline" size="sm" className="w-full justify-start gap-1.5 h-7"
-                  onClick={() => setSkinOpen(!skinOpen)}>
-                  <Palette className="h-3.5 w-3.5" />
-                  <span className="flex-1 text-left text-[11px]">换肤</span>
-                  <span className="text-[10px] text-muted-foreground/60">{themes[theme].name}</span>
-                  <motion.span animate={{ rotate: skinOpen ? 180 : 0 }} transition={{ duration: 0.2 }}>
-                    <ChevronDown className="h-3 w-3 text-muted-foreground" />
-                  </motion.span>
-                </Button>
-                <AnimatePresence initial={false}>
-                  {skinOpen && (
-                    <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2 }} className="overflow-hidden">
-                      <div className="space-y-0.5 pt-0.5">
-                        {(Object.keys(themes) as ThemeName[]).map((t) => {
-                          const active = theme === t
-                          return (
-                            <motion.button key={t} whileTap={{ scale: 0.97 }} onClick={() => setTheme(t)}
-                              className={`w-full flex items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] transition-colors ${active ? "bg-primary/10" : "hover:bg-secondary"}`}>
-                              <span className="flex-1">{themes[t].name}</span>
-                              {active && <Check className="h-3 w-3 text-primary" />}
-                            </motion.button>
-                          )
-                        })}
+              <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-y-auto pr-1">
+                {/* ═══ 卡片1: 常规设置 ═══ */}
+                <div className="rounded-xl border bg-card/60 shadow-sm">
+                  <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">常规设置</p>
+                  <div className="divide-y divide-border/20">
+                    {/* 换肤 */}
+                    <div className="px-4 py-2.5">
+                      <button
+                        onClick={() => setSkinOpen(!skinOpen)}
+                        className="w-full flex items-center justify-between text-[11px] hover:opacity-80">
+                        <span className="flex items-center gap-1.5"><Palette className="h-3 w-3 text-muted-foreground" />换肤</span>
+                        <span className="flex items-center gap-1 text-[10px] text-muted-foreground/50">
+                          {themes[theme].name}
+                          <motion.span animate={{ rotate: skinOpen ? 180 : 0 }} transition={{ duration: 0.2 }}>
+                            <ChevronDown className="h-3 w-3" />
+                          </motion.span>
+                        </span>
+                      </button>
+                      <AnimatePresence initial={false}>
+                        {skinOpen && (
+                          <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.15 }} className="overflow-hidden">
+                            <div className="pt-2 space-y-0.5">
+                              {(Object.keys(themes) as ThemeName[]).map((t) => {
+                                const active = theme === t
+                                return (
+                                  <motion.button key={t} whileTap={{ scale: 0.97 }} onClick={() => setTheme(t)}
+                                    className={`w-full flex items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] transition-colors ${active ? "bg-primary/10" : "hover:bg-secondary/50"}`}>
+                                    <span className="flex-1">{themes[t].name}</span>
+                                    {active && <Check className="h-3 w-3 text-primary" />}
+                                  </motion.button>
+                                )
+                              })}
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
+                    {/* 窗口设置入口 */}
+                    <div onClick={() => setWindowSettingsOpen(true)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-[11px]"><Layout className="h-3 w-3 text-muted-foreground" />窗口</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </div>
+                    {[
+                      { k: "开机自动启动", v: autoLaunch, fn: setAutoLaunch },
+                      { k: "税务申报自动提醒", v: taxAutoReminder, fn: setTaxAutoReminder },
+                    ].map(item => (
+                      <div key={item.k} className="px-4 py-2.5 flex items-center justify-between">
+                        <span className="text-[11px]">{item.k}</span>
+                        <Switch checked={item.v} onCheckedChange={item.fn} className="scale-75" />
                       </div>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-              {/* 锦囊 + 窗口 */}
-              <div className="flex gap-1.5">
-                <Button variant="outline" size="sm" className="flex-1 justify-start gap-1.5 h-7"
-                  onClick={() => setToolsOpen(!toolsOpen)}>
-                  <Wrench className="h-3.5 w-3.5" /><span className="text-[11px]">锦囊</span>
-                </Button>
-                <Button variant="outline" size="sm" className="flex-1 justify-start gap-1.5 h-7"
-                  onClick={() => setWindowSettingsOpen(true)}>
-                  <Layout className="h-3.5 w-3.5" /><span className="text-[11px]">窗口</span>
-                </Button>
-              </div>
-              <AnimatePresence initial={false}>
-                {toolsOpen && (
-                  <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.2 }} className="overflow-hidden">
-                    <div className="space-y-1 pt-0.5">
-                      <div className="rounded-md px-2 py-1.5 hover:bg-secondary/50 transition-colors">
-                        <div className="flex items-center gap-1.5 mb-1"><Building2 className="h-3 w-3 text-blue-500"/><span className="text-[11px] font-medium">银行对账</span></div>
-                        <Button variant="outline" size="sm" className="w-full h-6 text-[10px]" onClick={() => invoke("open_bank_recon").catch(console.error)}>打开独立窗口</Button>
-                      </div>
-                      <div className="rounded-md px-2 py-1.5 hover:bg-secondary/50 transition-colors">
-                        <div className="flex items-center gap-1.5 mb-1"><Power className="h-3 w-3 text-orange-500"/><span className="text-[11px] font-medium">定时关机</span></div>
-                        <div className="flex items-center gap-1.5">
-                          <input type="datetime-local" value={shutdownTime}
-                            onFocus={e => { if (!shutdownTime) { const now = new Date(); setShutdownTime(now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0')+'T'+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0')) }}}
-                            onChange={e => setShutdownTime(e.target.value)}
-                            className="flex-1 bg-secondary/50 text-[10px] rounded px-1.5 py-1 border border-border/50 outline-none focus:ring-1 focus:ring-primary/50 [color-scheme:dark]" />
-                          {shutdownScheduled ? (
-                            <Button variant="ghost" size="sm" className="h-6 text-[10px] text-destructive shrink-0 px-1.5" onClick={handleCancelShutdown}>取消</Button>
-                          ) : (
-                            <Button variant="default" size="sm" className="h-6 text-[10px] shrink-0 px-1.5" onClick={handleScheduleShutdown} disabled={!shutdownTime}>设定</Button>
-                          )}
-                        </div>
-                      </div>
-                      <div className="rounded-md px-2 py-1.5 hover:bg-secondary/50 transition-colors">
-                        <div className="flex items-center gap-1.5 mb-1"><FolderPlus className="h-3 w-3 text-blue-500"/><span className="text-[11px] font-medium">批量创建文件夹</span></div>
-                        <Button variant="outline" size="sm" className="w-full h-6 text-[10px]" onClick={() => setBatchFolderOpen(true)}>打开工具</Button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* ═══ 卡片2: 效率锦囊 ═══ */}
+                <div className="rounded-xl border bg-card/60 shadow-sm">
+                  <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">效率锦囊</p>
+                  <div className="divide-y divide-border/20">
+                    {/* 灵犀对账 — 行内点击 */}
+                    <div onClick={() => invoke("open_bank_recon").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-[11px]"><Building2 className="h-3 w-3 text-blue-500" />灵犀对账</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </div>
+                    {/* 批量创建文件夹 — 行内点击 */}
+                    <div onClick={() => setBatchFolderOpen(true)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-[11px]"><FolderPlus className="h-3 w-3 text-blue-500" />批量创建文件夹</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </div>
+                    {/* 定时关机 */}
+                    <div className="px-4 py-2.5">
+                      <div className="flex items-center gap-1.5 mb-2"><Power className="h-3 w-3 text-orange-500" /><span className="text-[11px] font-medium">定时关机</span></div>
+                      <div className="flex items-center gap-2">
+                        <input type="datetime-local" value={shutdownTime}
+                          onFocus={e => { if (!shutdownTime) { const now = new Date(); setShutdownTime(now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0')+'T'+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0')) }}}
+                          onChange={e => setShutdownTime(e.target.value)}
+                          className="flex-1 bg-secondary/50 text-[10px] rounded px-1.5 py-1 border border-border/50 outline-none focus:ring-1 focus:ring-primary/50 [color-scheme:dark]" />
+                        {shutdownScheduled ? (
+                          <Button variant="ghost" size="sm" className="h-6 text-[10px] text-destructive shrink-0 px-1.5" onClick={handleCancelShutdown}>取消</Button>
+                        ) : (
+                          <Button variant="default" size="sm" className="h-6 text-[10px] shrink-0 px-2" onClick={handleScheduleShutdown} disabled={!shutdownTime}>设定</Button>
+                        )}
                       </div>
                     </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-              {/* 提醒 */}
-              <div className="mt-2 space-y-0.5">
-                <div className="flex items-center justify-between rounded-md px-2 py-1 hover:bg-secondary/50 transition-colors">
-                  <span className="text-[11px]">税务申报自动提醒</span>
-                  <Switch checked={taxAutoReminder} onCheckedChange={setTaxAutoReminder} className="scale-75" />
+                  </div>
                 </div>
-                <div className="flex items-center justify-between rounded-md px-2 py-1 hover:bg-secondary/50 transition-colors">
-                  <span className="text-[11px]">开机自动启动</span>
-                  <Switch checked={autoLaunch} onCheckedChange={setAutoLaunch} className="scale-75" />
+
+                {/* ═══ 卡片3: 数据管理 ═══ */}
+                <div className="rounded-xl border bg-card/60 shadow-sm">
+                  <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">数据管理</p>
+                  <div className="divide-y divide-border/20">
+                    <div className="px-4 py-2.5 flex items-center justify-between">
+                      <span className="text-[11px]">剪贴板保留条数</span>
+                      <select value={clipboardMaxItems} onChange={e => setClipboardMaxItems(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                        <option value={50}>50</option><option value={100}>100</option><option value={200}>200</option><option value={500}>500</option>
+                      </select>
+                    </div>
+                    <div className="px-4 py-2.5 flex items-center justify-between">
+                      <span className="text-[11px]">保留天数</span>
+                      <select value={clipboardRetentionDays} onChange={e => setClipboardRetentionDays(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                        <option value={7}>7天</option><option value={14}>14天</option><option value={30}>30天</option><option value={90}>90天</option>
+                      </select>
+                    </div>
+                    <div className="px-4 py-2.5 flex gap-2">
+                      <Button variant="outline" size="sm" className="flex-1 h-7 text-[10px] gap-1" onClick={handleExport}><Download className="h-3 w-3" />导出</Button>
+                      <Button variant="outline" size="sm" className="flex-1 h-7 text-[10px] gap-1" onClick={handleImport}><Upload className="h-3 w-3" />导入</Button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-              {/* 数据备份 */}
-              <div className="flex gap-1.5">
-                <Button variant="outline" size="sm" className="flex-1 h-7 text-[10px] gap-1" onClick={handleExport}>
-                  <Download className="h-3 w-3" />导出</Button>
-                <Button variant="outline" size="sm" className="flex-1 h-7 text-[10px] gap-1" onClick={handleImport}>
-                  <Upload className="h-3 w-3" />导入</Button>
-              </div>
-              <div className="pt-2 border-t border-border/50">
-                <Button variant="ghost" size="sm" className="w-full justify-start gap-1.5 h-7 text-[11px] text-muted-foreground hover:text-foreground"
-                  onClick={() => setAboutOpen(true)}>
-                  <Info className="h-3.5 w-3.5" />关于 {APP_INFO.name}
-                </Button>
+
+                {/* 关于 — 底部弱化 */}
+                <p onClick={() => setAboutOpen(true)} className="text-[10px] text-muted-foreground/30 text-center cursor-pointer hover:text-muted-foreground/50 transition-colors">
+                  关于 {APP_INFO.name}
+                </p>
               </div>
             </SheetContent>
           </Sheet>
@@ -287,6 +318,19 @@ export default function MainApp() {
             <CheckSquare className="h-3.5 w-3.5" />
             待办
           </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setActiveModule("snippets")}
+            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all
+              ${activeModule === "snippets"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+              }`}
+          >
+            <span className="text-[11px] font-medium">~</span>
+            短语
+          </Button>
         </div>
       </div>
 
@@ -300,9 +344,20 @@ export default function MainApp() {
               animate={{ opacity: 1, x: 0 }}
               exit={{ opacity: 0, x: 20 }}
               transition={{ duration: 0.15 }}
-              className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm overflow-hidden"
+              className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm"
             >
               <ClipboardHistory />
+            </motion.div>
+          ) : activeModule === "snippets" ? (
+            <motion.div
+              key="snippets"
+              initial={{ opacity: 0, x: 20 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: -20 }}
+              transition={{ duration: 0.15 }}
+              className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm"
+            >
+              <SnippetsPanel />
             </motion.div>
           ) : (
             <motion.div
@@ -362,6 +417,34 @@ export default function MainApp() {
                 </select>
               </div>
             )}
+            <div className="border-t border-border/50 pt-2 mt-1">
+              <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider mb-1.5">全局快捷键</p>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <div><span className="text-[11px]">唤起/隐藏窗口</span><p className="text-[9px] text-muted-foreground/40 leading-tight">快速从后台唤出主界面</p></div>
+                  <ShortcutInput value={shortcutToggle} onChange={v => { setShortcutToggle(v); updateShortcut("toggle", v) }} />
+                </div>
+                <div className="flex items-center justify-between">
+                  <div><span className="text-[11px]">原生截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">截取屏幕并存入剪贴板</p></div>
+                  <ShortcutInput value={shortcutScreenshot} onChange={v => { setShortcutScreenshot(v); updateShortcut("screenshot", v) }} />
+                </div>
+              </div>
+            </div>
+            <div className="border-t border-border/50 pt-2 mt-1">
+              <p className="text-[10px] text-muted-foreground mb-1">剪贴板</p>
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] text-muted-foreground">最大保留条数</span>
+                <select value={clipboardMaxItems} onChange={e => setClipboardMaxItems(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                  <option value={50}>50条</option><option value={100}>100条</option><option value={200}>200条</option><option value={500}>500条</option>
+                </select>
+              </div>
+              <div className="flex items-center justify-between mt-1">
+                <span className="text-[10px] text-muted-foreground">保留天数</span>
+                <select value={clipboardRetentionDays} onChange={e => setClipboardRetentionDays(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                  <option value={7}>7天</option><option value={14}>14天</option><option value={30}>30天</option><option value={90}>90天</option>
+                </select>
+              </div>
+            </div>
           </div>
         </DialogContent>
       </Dialog>

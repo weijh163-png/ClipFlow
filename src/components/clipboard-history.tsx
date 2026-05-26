@@ -1,8 +1,9 @@
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useMemo } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { Copy, FileText, Image as ImageIcon, Trash2, Pin, Clock, Search, MoreHorizontal, X, FileIcon, Sparkles, ExternalLink } from "lucide-react"
 import { listen } from "@tauri-apps/api/event"
-import { loadClipboard, saveClipboardItem, deleteClipboardItem, deleteClipboardItemByContent, checkTaskExists } from "@/lib/db"
+import { invoke } from "@tauri-apps/api/core"
+import { loadClipboard, saveClipboardItem, deleteClipboardItem, checkTaskExists } from "@/lib/db"
 import { saveTask } from "@/lib/db"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
@@ -10,8 +11,9 @@ import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { ScrollArea } from "@/components/ui/scroll-area"
+import { toast } from "sonner"
 import { useSettings } from "@/lib/settings-context"
+import { formatFileSize, formatTimeAgo } from "@/lib/utils"
 
 // ─── 类型 ──────────────────────────────────────────
 
@@ -29,7 +31,15 @@ interface ClipboardItem {
   smartForm?: SmartFormData
 }
 
-interface ClipboardEventPayload { type: "text" | "image"; content: string }
+interface ClipboardPayload {
+  type: "text" | "image" | "files"
+  content: string
+  files?: FileInfo[]
+}
+
+interface FileInfo {
+  path: string; name: string; extension: string; size: number; is_dir: boolean
+}
 
 type FilterType = "all" | "text" | "image" | "file" | "form"
 
@@ -107,27 +117,11 @@ function processSmartForm(text: string): SmartFormData {
   return { taskType: detectTaskType(text), deadline: parseDeadline(text), relatedUrls: extractUrls(text), description: text, requirements: extractRequirements(text), completed: false, createdAt: Date.now(), rawText: text }
 }
 
-function detectFilePath(content: string): { filePath: string; fileName: string } | null {
-  const m = content.trim().match(/^([A-Za-z]:\\[^\n\r*?"<>|]+\.\w+)$/)
-  if (m) { const p = m[1]; return { filePath: p, fileName: p.split(/[/\\]/).pop() || "未知文件" } }
-  return null
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes===0) return "0 B"; const k=1024; const i=Math.floor(Math.log(bytes)/Math.log(k)); return `${(bytes/Math.pow(k,i)).toFixed(1)} ${["B","KB","MB","GB"][i]}`
-}
-
 const filterLabels: Record<FilterType, string> = { all: "全部", text: "文本", image: "图片", file: "文件", form: "智能表单" }
 
 async function copyImageToClipboard(dataUrl: string) {
   const r = await fetch(dataUrl); const blob = await r.blob()
   await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
-}
-
-function formatTimeAgo(date: Date): string {
-  const diff = Date.now() - date.getTime(); const m = Math.floor(diff/60000); const h = Math.floor(diff/3600000)
-  if (m < 1) return "刚刚"; if (m < 60) return `${m} 分钟前`; if (h < 24) return `${h} 小时前`
-  return date.toLocaleDateString("zh-CN")
 }
 
 // ─── 智能表单弹窗 ─────────────────────────────────
@@ -170,30 +164,47 @@ export function ClipboardHistory() {
   const [dbLoaded, setDbLoaded] = useState(false)
   const [previewImage, setPreviewImage] = useState<string | null>(null)
   const [formDialog, setFormDialog] = useState<{ open: boolean; smartForm: SmartFormData; itemId: string }>({ open: false, smartForm: null as unknown as SmartFormData, itemId: "" })
-  const { showCategoryCount } = useSettings()
+  const [editItem, setEditItem] = useState<ClipboardItem | null>(null)
+  const [editText, setEditText] = useState("")
+  const [imgZoom, setImgZoom] = useState(1)
+  const [imgPan, setImgPan] = useState({ x: 0, y: 0 })
+  const [imgDragging, setImgDragging] = useState(false)
+  const [dragStart, setDragStart] = useState({ x: 0, y: 0 })
+  const [useRegex, setUseRegex] = useState(false)
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; item: ClipboardItem } | null>(null)
+  const [batchMode, setBatchMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const { showCategoryCount, clipboardMaxItems } = useSettings()
+  const maxItems = clipboardMaxItems || 100
 
   useEffect(() => { loadClipboard().then(rows => { if (rows.length > 0) setItems(rows.map(r=>({ id: r.id, content: r.content, type: (r.type==="text"||r.type==="image"||r.type==="file"||r.type==="form")?r.type:"text", timestamp: new Date(r.timestamp), pinned: r.pinned, filePath: r.filePath, fileName: r.fileName, fileSize: r.fileSize, smartForm: r.smartForm?JSON.parse(r.smartForm):undefined }))); setDbLoaded(true) }).catch(e => { console.error("Clipboard load failed:", e); setDbLoaded(true) }) }, [])
 
   const persist = useCallback((item: ClipboardItem) => { saveClipboardItem({ id: item.id, content: item.content, type: item.type, timestamp: item.timestamp.getTime(), pinned: item.pinned, filePath: item.filePath, fileName: item.fileName, fileSize: item.fileSize, smartForm: item.smartForm?JSON.stringify(item.smartForm):undefined }).catch(()=>{}) }, [])
 
-  const addItem = useCallback((content: string, eventType: "text" | "image") => {
+  const addItem = useCallback((content: string, eventType: "text" | "image" | "files", files?: FileInfo[]) => {
     if (!content.trim()) return
-    // 剪贴板去重：删除历史相同内容
-    deleteClipboardItemByContent(content).catch(() => {})
     const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
+
+    if (eventType === "files" && files && files.length > 0) {
+      const fileItems = files.map(f => ({
+        id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
+        content: f.path, type: "file" as const, timestamp: new Date(), pinned: false,
+        fileName: f.name, filePath: f.path, fileSize: f.size,
+      }))
+      setItems(prev => [...fileItems, ...prev].slice(0, maxItems))
+      fileItems.forEach(item => persist(item))
+      return
+    }
+
     if (eventType === "image") {
       const item: ClipboardItem = { id, content, type: "image", timestamp: new Date(), pinned: false }
-      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 100)); persist(item); return
+      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, maxItems)); persist(item); return
     }
-    const file = detectFilePath(content)
-    if (file) {
-      const item: ClipboardItem = { id, content, type: "file", timestamp: new Date(), pinned: false, fileName: file.fileName, filePath: file.filePath }
-      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 100)); persist(item); return
-    }
+
     if (shouldTriggerSmartForm(content)) {
       const sf = processSmartForm(content)
       const item: ClipboardItem = { id, content, type: "form", timestamp: new Date(), pinned: false, smartForm: sf }
-      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 100)); persist(item)
+      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, maxItems)); persist(item)
       const now = Date.now()
       const deadlineTime = sf.deadline
       // 有明确截止日且在未来 → 静默自动创建
@@ -215,14 +226,28 @@ export function ClipboardHistory() {
       return
     }
     const item: ClipboardItem = { id, content, type: "text", timestamp: new Date(), pinned: false }
-    setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, 100)); persist(item)
+    setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, maxItems)); persist(item)
   }, [persist])
 
-  useEffect(() => { const unlisten = listen<ClipboardEventPayload>("clipboard-change", e => addItem(e.payload.content, e.payload.type)); return () => { unlisten.then(f => f()) } }, [addItem])
+  useEffect(() => { const unlisten = listen<ClipboardPayload>("clipboard-change", e => { addItem(e.payload.content, e.payload.type as "text"|"image"|"files", e.payload.files); const label = e.payload.type === "image" ? "图片" : e.payload.type === "files" ? "文件" : "文本"; toast(`新${label}已记录`, { duration: 1200, className: "text-xs" }) }); return () => { unlisten.then(f => f()) } }, [addItem])
+
+  // DB实时清理：超出maxItems的非置顶条目从数据库删除
+  useEffect(() => {
+    if (items.length <= maxItems) return
+    const excess = items.slice(maxItems).filter(i => !i.pinned)
+    for (const item of excess) { deleteClipboardItem(item.id).catch(() => {}) }
+  }, [items.length, maxItems])
 
   const handleDelete = (id: string) => { setItems(prev => prev.filter(i => i.id !== id)); deleteClipboardItem(id).catch(() => {}) }
   const handleTogglePin = (id: string) => { setItems(prev => prev.map(i => { if (i.id !== id) return i; const u = { ...i, pinned: !i.pinned }; persist(u); return u })) }
-  const handleCopy = async (item: ClipboardItem) => { if (item.type === "image") await copyImageToClipboard(item.content); else await navigator.clipboard.writeText(item.content) }
+  const handleCopy = async (item: ClipboardItem) => {
+    if (item.type === "image") {
+      await copyImageToClipboard(item.content)
+      try { await invoke("paste_snippet", { content: "" }) } catch (_) {}
+    } else {
+      try { await invoke("paste_snippet", { content: item.content }) } catch (_) {}
+    }
+  }
 
   const handleSmartFormConfirm = async (data: SmartFormData) => {
     setItems(prev => prev.map(i => { if (i.id !== formDialog.itemId) return i; const u = { ...i, smartForm: data }; persist(u); return u }))
@@ -231,35 +256,42 @@ export function ClipboardHistory() {
     saveTask({ id: Date.now().toString(), title: data.taskType, description: data.requirements.join("；") || data.description, deadline: dl, completed: false, category: "table-task", links: data.relatedUrls, createdAt: new Date() }).catch(() => {})
   }
 
-  const filteredItems = items.filter(item => {
-    if (searchQuery && !item.content.toLowerCase().includes(searchQuery.toLowerCase())) return false
+  const filteredItems = useMemo(() => items.filter(item => {
+    if (searchQuery) {
+      if (useRegex) {
+        try { if (!new RegExp(searchQuery, 'i').test(item.content)) return false } catch (_) { return false }
+      } else {
+        if (!item.content.toLowerCase().includes(searchQuery.toLowerCase())) return false
+      }
+    }
     if (filter === "all") return true; if (filter === "form") return !!item.smartForm; return item.type === filter
-  }).sort((a, b) => { if (a.pinned !== b.pinned) return a.pinned ? -1 : 1; return b.timestamp.getTime() - a.timestamp.getTime() })
+  }).sort((a, b) => { if (a.pinned !== b.pinned) return a.pinned ? -1 : 1; return b.timestamp.getTime() - a.timestamp.getTime() }), [items, searchQuery, filter, useRegex])
 
-  const counts = { all: items.length, text: items.filter(i=>i.type==="text"&&!i.smartForm).length, image: items.filter(i=>i.type==="image").length, file: items.filter(i=>i.type==="file").length, form: items.filter(i=>!!i.smartForm).length }
+  const counts = useMemo(() => items.reduce((c, i) => { c.all++; if (i.smartForm) c.form++; else if (i.type === "image") c.image++; else if (i.type === "file") c.file++; else c.text++; return c }, { all: 0, text: 0, image: 0, file: 0, form: 0 }), [items])
 
   return (
     <div className="flex h-full flex-col">
-      <div className="mb-2 relative"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input placeholder="搜索剪切板..." value={searchQuery} onChange={e => setSearchQuery(e.target.value)} className="pl-9 bg-secondary/50 border-0 focus-visible:ring-1" /></div>
-      {false && (
-        <div className="mb-2 bg-orange-500 text-white px-3 py-2 rounded-lg flex items-center gap-2 animate-in slide-in-from-top-1">
-          <Sparkles className="h-3.5 w-3.5" />
-          <span className="text-xs flex-1">检测到任务：<strong>{taskPrompt.smartForm.taskType}</strong></span>
-          <Button size="sm" variant="secondary" className="h-6 text-[10px]" onClick={async () => {
-            const sf = taskPrompt.smartForm!; const exists = await checkTaskExists(sf.taskType, sf.relatedUrls.length > 0 ? sf.relatedUrls : undefined)
-            if (!exists) { const t = new Date(); t.setDate(t.getDate() + 1); t.setHours(17, 0, 0, 0); saveTask({ id: Date.now().toString(), title: sf.taskType, description: sf.requirements.join("；") || sf.description, deadline: t, completed: false, category: "table-task", links: sf.relatedUrls, createdAt: new Date() }).catch(() => {}) }
-            else { console.log("任务已存在，跳过创建:", sf.taskType) }
-            setTaskPrompt({ show: false, smartForm: null as unknown as SmartFormData, itemId: "" })
-          }}>创建任务</Button>
-          <Button size="sm" variant="ghost" className="h-6 text-[10px] text-white hover:bg-white/20" onClick={() => setTaskPrompt({ show: false, smartForm: null as unknown as SmartFormData, itemId: "" })}>忽略</Button>
+      <div className="mb-2 flex gap-1 items-center">
+        <div className="relative flex-1"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input placeholder={useRegex ? "正则搜索..." : "搜索剪切板..."} value={searchQuery} onChange={e => setSearchQuery(e.target.value)} className="pl-9 pr-12 bg-secondary/50 border-0 focus-visible:ring-1" /></div>
+        <button onClick={() => setUseRegex(!useRegex)} className={`text-[10px] shrink-0 px-1.5 py-0.5 rounded ${useRegex ? "bg-primary/15 text-primary font-medium" : "text-muted-foreground/50 hover:text-muted-foreground"}`}>.*</button>
+      </div>
+      <div className="flex gap-1.5 mb-2 flex-wrap items-center">{(Object.keys(filterLabels) as FilterType[]).map(ft => (<Button key={ft} variant={filter===ft?"default":"ghost"} size="sm" onClick={()=>setFilter(ft)} className="h-7 text-xs px-2.5">{filterLabels[ft]}{showCategoryCount&&<Badge variant="secondary" className="h-4 text-[10px] px-1 ml-1">{counts[ft]}</Badge>}</Button>))}<div className="flex-1"/><Button variant="ghost" size="sm" onClick={() => { setBatchMode(!batchMode); setSelectedIds(new Set()) }} className="h-7 text-[10px] px-2">{batchMode ? "取消" : "批量"}</Button></div>
+      {batchMode && selectedIds.size > 0 && (
+        <div className="flex gap-1 mb-2 flex-wrap items-center">
+          <span className="text-[10px] text-muted-foreground">已选{selectedIds.size}项</span>
+          <Button variant="destructive" size="sm" className="h-6 text-[10px]" onClick={() => { selectedIds.forEach(id => handleDelete(id)); setSelectedIds(new Set()) }}>删除所选</Button>
+          <Button variant="outline" size="sm" className="h-6 text-[10px]" onClick={() => { selectedIds.forEach(id => handleTogglePin(id)); setSelectedIds(new Set()) }}>切换置顶</Button>
+          <Button variant="ghost" size="sm" className="h-6 text-[10px]" onClick={() => setSelectedIds(new Set())}>清空选择</Button>
         </div>
       )}
-      <div className="flex gap-1.5 mb-2 flex-wrap">{(Object.keys(filterLabels) as FilterType[]).map(ft => (<Button key={ft} variant={filter===ft?"default":"ghost"} size="sm" onClick={()=>setFilter(ft)} className="h-7 text-xs px-2.5">{filterLabels[ft]}{showCategoryCount&&<Badge variant="secondary" className="h-4 text-[10px] px-1 ml-1">{counts[ft]}</Badge>}</Button>))}</div>
-      <ScrollArea className="flex-1 -mx-1 px-1">
+      <div className="flex-1 w-full overflow-y-auto min-h-0 -mx-1 px-1">
         <AnimatePresence mode="popLayout">
           {filteredItems.map(item => (
             <motion.div key={item.id} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95 }} transition={{ duration: 0.15 }} className="group mb-2">
-              <div onClick={() => handleCopy(item)} className={`relative rounded-xl p-2.5 transition-all cursor-pointer ${item.pinned ? "bg-primary/5 border border-primary/20" : "bg-card hover:bg-secondary/50 border border-transparent hover:border-border"}`}>
+              <div className="flex items-start gap-1">
+                {batchMode && <div className="pt-2.5 shrink-0"><Checkbox checked={selectedIds.has(item.id)} onCheckedChange={c => { const n = new Set(selectedIds); c ? n.add(item.id) : n.delete(item.id); setSelectedIds(n) }} className="scale-75" /></div>}
+                <div className="flex-1 min-w-0" onClick={() => batchMode ? (selectedIds.has(item.id) ? (setSelectedIds(prev => { const n = new Set(prev); n.delete(item.id); return n })) : (setSelectedIds(prev => new Set(prev).add(item.id)))) : handleCopy(item)} onDoubleClick={() => { if (item.type !== "image") { setEditItem(item); setEditText(item.content) } }} onContextMenu={e => { e.preventDefault(); if (!batchMode) setContextMenu({ x: e.clientX, y: e.clientY, item }) }}>
+              <div className={`relative rounded-xl p-2.5 transition-all cursor-pointer ${item.pinned ? "bg-primary/5 border border-primary/20" : "bg-card hover:bg-secondary/50 border border-transparent hover:border-border"}`}>
                 {item.pinned && <div className="absolute -top-1 -right-1"><div className="h-2 w-2 rounded-full bg-primary" /></div>}
                 <div className="mb-1.5 flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
@@ -273,18 +305,59 @@ export function ClipboardHistory() {
                   </div>
                 </div>
                 {item.type==="image" ? <div className="rounded-lg overflow-hidden border border-border/50 cursor-pointer hover:opacity-80" onClick={e=>{e.stopPropagation();setPreviewImage(item.content)}} onContextMenu={e=>e.preventDefault()}><img src={item.content} alt="" className="w-full h-28 object-cover" loading="lazy" onContextMenu={e=>e.preventDefault()}/></div>
-                : item.type==="file" ? <div className="flex items-center gap-2.5 text-sm"><FileIcon className="h-5 w-5 text-muted-foreground shrink-0"/><div className="min-w-0"><p className="truncate text-foreground/80">{item.fileName}</p>{item.fileSize?<p className="text-[10px] text-muted-foreground">{formatFileSize(item.fileSize)}</p>:null}</div></div>
+                : item.type==="file" ? <div className="flex items-center gap-2.5 text-sm"><FileIcon className="h-5 w-5 text-muted-foreground shrink-0"/><div className="min-w-0"><p className="truncate text-foreground/80">{item.fileName}</p><div className="flex gap-1.5 mt-0.5">{item.fileSize ? <span className="text-[10px] text-muted-foreground">{formatFileSize(item.fileSize)}</span> : null}{item.filePath ? <span className="text-[10px] text-muted-foreground/50 truncate">{item.filePath}</span> : null}</div></div></div>
                 : <p className="text-sm leading-relaxed line-clamp-2 text-foreground/80">{item.content.slice(0,150)}</p>}
                 <div className="mt-1.5 flex items-center gap-1 text-[10px] text-muted-foreground"><Clock className="h-3 w-3"/> {formatTimeAgo(item.timestamp)}</div>
+              </div>
+              </div>
               </div>
             </motion.div>
           ))}
         </AnimatePresence>
         {filteredItems.length===0 && <div className="flex flex-col items-center justify-center py-12 text-muted-foreground"><Copy className="mb-3 h-10 w-10 opacity-30"/><p className="text-sm">暂无剪切板记录</p></div>}
-      </ScrollArea>
-      {previewImage && <div className="fixed inset-0 z-[9999] bg-black/90 flex items-center justify-center" onClick={()=>setPreviewImage(null)} onContextMenu={e=>e.preventDefault()}><Button variant="ghost" size="icon" className="absolute top-4 right-4 z-10 bg-white/10 hover:bg-white/20 text-white rounded-full h-10 w-10" onClick={()=>setPreviewImage(null)}><X className="h-5 w-5"/></Button><img src={previewImage} alt="" className="max-w-[95vw] max-h-[95vh] object-contain select-none" onContextMenu={e=>e.preventDefault()} onClick={e=>e.stopPropagation()}/></div>}
+      </div>
+      <div className="flex justify-between items-center pt-2 border-t border-border/30 text-[10px] text-muted-foreground/50 shrink-0">
+        <span>共 {items.length} 条 · {filteredItems.length} 条可见</span>
+        {items.length > 0 && <span>{items.filter(i => i.type === "image").length} 图 · {items.filter(i => i.pinned).length} 置顶</span>}
+      </div>
+      {previewImage && <div className="fixed inset-0 z-[9999] bg-black/90 flex items-center justify-center overflow-hidden"
+        onClick={() => { setPreviewImage(null); setImgZoom(1); setImgPan({ x: 0, y: 0 }) }}
+        onContextMenu={e => e.preventDefault()}>
+        <Button variant="ghost" size="icon" className="absolute top-4 right-4 z-10 bg-white/10 hover:bg-white/20 text-white rounded-full h-10 w-10" onClick={() => { setPreviewImage(null); setImgZoom(1); setImgPan({ x: 0, y: 0 }) }}><X className="h-5 w-5"/></Button>
+        <span className="absolute bottom-4 left-1/2 -translate-x-1/2 text-white/50 text-xs z-10">{Math.round(imgZoom * 100)}%</span>
+        <img src={previewImage} alt="" className="select-none"
+          style={{ transform: `scale(${imgZoom}) translate(${imgPan.x / imgZoom}px, ${imgPan.y / imgZoom}px)`, maxWidth: '95vw', maxHeight: '95vh', objectFit: 'contain', cursor: imgDragging ? 'grabbing' : 'grab' }}
+          onContextMenu={e => e.preventDefault()}
+          onClick={e => e.stopPropagation()}
+          onDoubleClick={() => { setImgZoom(1); setImgPan({ x: 0, y: 0 }) }}
+          onWheel={e => { e.preventDefault(); e.stopPropagation(); setImgZoom(z => Math.min(5, Math.max(0.5, z - e.deltaY * 0.001))) }}
+          onMouseDown={e => { e.preventDefault(); setImgDragging(true); setDragStart({ x: e.clientX - imgPan.x, y: e.clientY - imgPan.y }) }}
+          onMouseMove={e => { if (imgDragging) { setImgPan({ x: e.clientX - dragStart.x, y: e.clientY - dragStart.y }) } }}
+          onMouseUp={() => setImgDragging(false)}
+          onMouseLeave={() => setImgDragging(false)}
+        /></div>}
       <Dialog open={!!previewImage} onOpenChange={()=>setPreviewImage(null)}><DialogContent className="max-w-4xl max-h-[90vh] p-0 overflow-hidden bg-black/80"><Button variant="ghost" size="icon" className="absolute top-2 right-2 z-10 bg-black/50 hover:bg-black/70 text-white" onClick={()=>setPreviewImage(null)}><X className="h-4 w-4"/></Button>{previewImage&&<img src={previewImage} alt="" className="w-full h-auto max-h-[85vh] object-contain"/>}</DialogContent></Dialog>
+      {contextMenu && (
+        <div className="fixed inset-0 z-[9998]" onClick={() => setContextMenu(null)} onContextMenu={e => { e.preventDefault(); setContextMenu(null) }}>
+          <div className="absolute bg-card border border-border rounded-lg shadow-lg py-1 min-w-[100px]" style={{ left: Math.min(contextMenu.x, window.innerWidth - 110), top: Math.min(contextMenu.y, window.innerHeight - 160) }}>
+            <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { handleCopy(contextMenu.item); setContextMenu(null) }}>复制</button>
+            <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { handleTogglePin(contextMenu.item.id); setContextMenu(null) }}>{contextMenu.item.pinned ? "取消置顶" : "置顶"}</button>
+            {contextMenu.item.type !== "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { setEditItem(contextMenu.item); setEditText(contextMenu.item.content); setContextMenu(null) }}>编辑文本</button>}
+            {contextMenu.item.type === "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { setPreviewImage(contextMenu.item.content); setContextMenu(null) }}>预览大图</button>}
+            <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50 text-destructive" onClick={() => { handleDelete(contextMenu.item.id); setContextMenu(null) }}>删除</button>
+          </div>
+        </div>
+      )}
       {formDialog.open && formDialog.smartForm && <SmartFormDialog open={formDialog.open} onClose={()=>setFormDialog({open:false,smartForm:null as unknown as SmartFormData,itemId:""})} smartForm={formDialog.smartForm} onConfirm={handleSmartFormConfirm}/>}
+      <Dialog open={!!editItem} onOpenChange={() => setEditItem(null)}>
+        <DialogContent className="max-w-sm"><DialogHeader><DialogTitle className="text-sm">编辑文本</DialogTitle></DialogHeader>
+          <textarea value={editText} onChange={e => setEditText(e.target.value)} className="w-full bg-secondary/30 rounded-lg p-2 text-sm resize-none h-32 border border-border/50 focus:outline-none focus:ring-1 focus:ring-primary/50" />
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="outline" size="sm" onClick={() => setEditItem(null)}>取消</Button>
+            <Button size="sm" onClick={() => { if (editItem) { const updated = { ...editItem, content: editText }; setItems(prev => prev.map(i => i.id === editItem.id ? updated : i)); persist(updated); setEditItem(null); } }}>保存并复制</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

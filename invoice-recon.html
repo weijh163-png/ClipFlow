@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>发票对账</title>
+  <style>
+    html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #F8F9FA; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script>
+    window.onerror = function(msg, url, line) {
+      document.getElementById('root').innerHTML =
+        '<div style="padding:40px;text-align:center;color:#DC2626;font-family:sans-serif"><h2>加载失败</h2><p style="font-size:12px">'+msg+'</p><p style="font-size:10px;color:#9CA3AF">'+url+':'+line+'</p></div>';
+    };
+  </script>
+  <script type="module" src="/src/invoice-recon-main.tsx"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect, ReactNode } from "react"
 
-export type ThemeName = "light" | "metal" | "fresh" | "sunny" | "sand" | "forest" | "transparent"
+export type ThemeName = "light" | "metal" | "fresh" | "sunny" | "sand" | "bailu" | "forest" | "transparent"
 
 interface ThemeContextType {
   theme: ThemeName
@@ -15,6 +15,7 @@ export const themes: Record<ThemeName, { name: string; description: string }> = 
   fresh:     { name: "清新", description: "清爽明快，自然舒适" },
   sunny:     { name: "阳光", description: "温暖明亮，活力四射" },
   sand:      { name: "暖沙金", description: "温暖柔和，复古质感" },
+  bailu:     { name: "白露", description: "白霜磨砂，通透极简 — Copy Creator 风格" },
   forest:    { name: "森林", description: "沉稳自然，静谧暗绿色调" },
   transparent:{ name: "透明", description: "毛玻璃效果，轻盈通透" },
 }
