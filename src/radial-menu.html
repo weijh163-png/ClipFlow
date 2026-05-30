@@ -1,35 +1,73 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>径向菜单</title>
-    <style>
-      * { margin: 0; padding: 0; box-sizing: border-box; }
-      html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-      .radial-menu-overlay { position: fixed; inset: 0; background: transparent; z-index: 99999; pointer-events: auto; }
-      .radial-menu-overlay.radial-menu-hidden { display: none; }
-      .radial-menu-popup { width: 100%; height: 100%; background: rgba(15, 15, 20, 0.95); backdrop-filter: blur(20px); border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); box-shadow: 0 8px 32px rgba(0,0,0,0.6); overflow: hidden; display: flex; flex-direction: column; }
-      .radial-menu-nav { display: flex; gap: 4px; padding: 8px 8px 0; }
-      .radial-menu-nav-tab { flex: 1; padding: 6px 8px; background: rgba(255,255,255,0.05); border: none; border-radius: 6px; color: #aaa; font-size: 11px; cursor: pointer; transition: all 0.2s; }
-      .radial-menu-nav-tab.active { background: rgba(99, 102, 241, 0.2); color: #818cf8; }
-      .radial-menu-search { padding: 6px 8px; }
-      .radial-menu-search-input { width: 100%; padding: 6px 8px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: #eee; font-size: 12px; outline: none; }
-      .radial-menu-search-input::placeholder { color: #666; }
-      .radial-menu-search-input:focus { border-color: rgba(99, 102, 241, 0.5); }
-      .radial-menu-list { flex: 1; overflow-y: auto; padding: 4px; }
-      .radial-menu-list::-webkit-scrollbar { width: 4px; }
-      .radial-menu-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
-      .radial-menu-item { padding: 6px 8px; margin: 2px 4px; border-radius: 6px; cursor: pointer; transition: all 0.15s; border: 1px solid transparent; }
-      .radial-menu-item:hover { background: rgba(99, 102, 241, 0.08); }
-      .radial-menu-item.selected { background: rgba(99, 102, 241, 0.15); border-color: rgba(99, 102, 241, 0.3); }
-      .radial-menu-item-text { font-size: 12px; color: #e0e0e0; line-height: 1.4; white-space: pre-wrap; word-break: break-all; max-height: 48px; overflow: hidden; }
-      .radial-menu-item-time { font-size: 10px; color: #666; margin-top: 2px; display: block; }
-      .radial-menu-empty { padding: 24px; text-align: center; color: #555; font-size: 12px; }
-    </style>
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/radial-menu.tsx"></script>
-  </body>
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+  <title>径向菜单</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: rgba(12, 12, 15, 0.97);
+      backdrop-filter: blur(24px);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      color: #e0e0e0;
+    }
+    .radial-menu-overlay {
+      position: fixed; inset: 0;
+      background: transparent;
+      z-index: 99999;
+      pointer-events: auto;
+    }
+    .radial-menu-popup {
+      width: 100%; height: 100%;
+      background: rgba(12, 12, 15, 0.97);
+      backdrop-filter: blur(24px);
+      border-radius: 12px;
+      border: 1px solid rgba(255,255,255,0.08);
+      box-shadow: 0 8px 40px rgba(0,0,0,0.7);
+      overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .radial-menu-nav { display: flex; gap: 4px; padding: 8px 8px 0; }
+    .radial-menu-nav-tab {
+      flex: 1; padding: 7px 8px; background: rgba(255,255,255,0.04);
+      border: none; border-radius: 8px; color: #888; font-size: 11px;
+      cursor: pointer; transition: all 0.2s;
+    }
+    .radial-menu-nav-tab:hover { background: rgba(255,255,255,0.06); color: #aaa; }
+    .radial-menu-nav-tab.active { background: rgba(99, 102, 241, 0.18); color: #818cf8; }
+    .radial-menu-search { padding: 6px 8px; }
+    .radial-menu-search-input {
+      width: 100%; padding: 7px 10px;
+      background: rgba(255,255,255,0.05);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 8px; color: #eee; font-size: 12px; outline: none;
+      transition: border-color 0.2s;
+    }
+    .radial-menu-search-input::placeholder { color: #555; }
+    .radial-menu-search-input:focus { border-color: rgba(99,102,241,0.4); }
+    .radial-menu-list { flex: 1; overflow-y: auto; padding: 4px; }
+    .radial-menu-list::-webkit-scrollbar { width: 4px; }
+    .radial-menu-list::-webkit-scrollbar-track { background: transparent; }
+    .radial-menu-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.08); border-radius: 2px; }
+    .radial-menu-item {
+      padding: 7px 10px; margin: 2px 4px; border-radius: 8px;
+      cursor: pointer; transition: all 0.12s; border: 1px solid transparent;
+    }
+    .radial-menu-item:hover { background: rgba(99,102,241,0.06); }
+    .radial-menu-item.selected { background: rgba(99,102,241,0.14); border-color: rgba(99,102,241,0.25); }
+    .radial-menu-item-text {
+      font-size: 12px; color: #ddd; line-height: 1.4;
+      white-space: pre-wrap; word-break: break-all;
+      max-height: 48px; overflow: hidden;
+    }
+    .radial-menu-item-time { font-size: 10px; color: #555; margin-top: 2px; display: block; }
+    .radial-menu-empty { padding: 32px 16px; text-align: center; color: #444; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/radial-menu.tsx"></script>
+</body>
 </html>
