@@ -6,7 +6,8 @@
     "main",
     "bank-recon",
     "clipboard-popup",
-    "invoice-recon"
+    "invoice-recon",
+    "radial-menu"
   ],
   "permissions": [
     "core:default",
