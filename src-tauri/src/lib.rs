@@ -16,8 +16,9 @@ mod clipboard_win;
 mod reconciliation;
 mod invoice_db;
 mod focus_guard;
+mod mouse_hook;
 use reconciliation::run_recon;
-use focus_guard::{register_radial_hwnd, init_foreground_tracker};
+use focus_guard::register_radial_hwnd;
 
 type ShortcutMap = Arc<Mutex<HashMap<String, String>>>;
 
