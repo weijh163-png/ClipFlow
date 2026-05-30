@@ -17,6 +17,9 @@ mod reconciliation;
 mod invoice_db;
 mod focus_guard;
 mod mouse_hook;
+mod ai_db;
+mod deepseek_client;
+mod ai_match_engine;
 use reconciliation::run_recon;
 use focus_guard::register_radial_hwnd;
 
@@ -274,6 +277,56 @@ fn quit_app() {
     std::process::exit(0);
 }
 
+// ─── 剪贴板 + 短语查询（径向菜单浮窗使用） ──────────
+
+#[tauri::command]
+async fn get_clipboard_records(app: tauri::AppHandle, limit: Option<u32>) -> Result<Vec<serde_json::Value>, String> {
+    let limit = limit.unwrap_or(200);
+    // 通过 Tauri SQL 插件查询
+    let db_path = app.path().app_data_dir().map_err(|e| format!("数据目录: {}", e))?;
+    let db_file = db_path.join("efficiency.db");
+    let conn = rusqlite::Connection::open(&db_file).map_err(|e| format!("打开数据库: {}", e))?;
+    let mut stmt = conn.prepare("SELECT id, content, type, timestamp, pinned, file_path, file_name, file_size, smart_form FROM clipboard_items ORDER BY timestamp DESC LIMIT ?1")
+        .map_err(|e| format!("查询: {}", e))?;
+    let rows = stmt.query_map(rusqlite::params![limit], |row| {
+        Ok(serde_json::json!({
+            "id": row.get::<_,String>(0)?,
+            "content": row.get::<_,String>(1)?,
+            "type": row.get::<_,String>(2)?,
+            "timestamp": row.get::<_,i64>(3)?,
+            "pinned": row.get::<_,i64>(4)? == 1,
+            "file_path": row.get::<_,Option<String>>(5)?,
+            "file_name": row.get::<_,Option<String>>(6)?,
+            "file_size": row.get::<_,Option<i64>>(7)?,
+            "smart_form": row.get::<_,Option<String>>(8)?,
+        }))
+    }).map_err(|e| format!("查询行: {}", e))?;
+    let mut result = Vec::new();
+    for r in rows { if let Ok(v) = r { result.push(v); } }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn get_all_snippets(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let db_path = app.path().app_data_dir().map_err(|e| format!("数据目录: {}", e))?;
+    let db_file = db_path.join("efficiency.db");
+    let conn = rusqlite::Connection::open(&db_file).map_err(|e| format!("打开数据库: {}", e))?;
+    let mut stmt = conn.prepare("SELECT id, title, content, category, created_at FROM snippets ORDER BY created_at DESC")
+        .map_err(|e| format!("查询: {}", e))?;
+    let rows = stmt.query_map([], |row| {
+        Ok(serde_json::json!({
+            "id": row.get::<_,String>(0)?,
+            "title": row.get::<_,String>(1)?,
+            "content": row.get::<_,String>(2)?,
+            "category": row.get::<_,Option<String>>(3)?,
+            "created_at": row.get::<_,i64>(4)?,
+        }))
+    }).map_err(|e| format!("查询行: {}", e))?;
+    let mut result = Vec::new();
+    for r in rows { if let Ok(v) = r { result.push(v); } }
+    Ok(result)
+}
+
 // ─── 粘贴到前台窗口 ─────────────────────────────────
 
 #[tauri::command]
@@ -352,6 +405,7 @@ pub fn run() {
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
             update_global_shortcut, get_shortcut_config, open_clipboard_popup,
             focus_guard::paste_text,
+            get_clipboard_records, get_all_snippets,
             // Invoice Recon commands
             invoice_db::init_invoice_db,
             invoice_db::import_invoices,
@@ -368,6 +422,13 @@ pub fn run() {
             invoice_db::get_recon_summary,
             invoice_db::parse_invoice_file,
             invoice_db::parse_bank_file,
+            // AI Match Engine commands
+            ai_match_engine::ai_further_match,
+            ai_match_engine::ai_confirm_match,
+            ai_match_engine::ai_reject_match,
+            ai_match_engine::ai_load_config,
+            ai_match_engine::ai_save_config,
+            ai_match_engine::ai_get_stats,
         ])
         .setup(|app| {
             // ─── 主窗口焦点追踪 + 径向菜单窗口 ────────

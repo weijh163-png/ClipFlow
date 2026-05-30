@@ -299,7 +299,7 @@ pub struct MatchResult { pub summary: MatchSummary, pub matched: Vec<MatchRecord
 pub struct MatchSummary { pub total_book: usize, pub total_bank: usize, pub matched_count: usize, pub unmatched_book: usize, pub unmatched_bank: usize, pub match_rate: f64 }
 #[derive(Debug, Serialize, Clone)]
 pub struct MatchRecord { pub confidence: f64, pub match_type: String, pub details: String, pub book_amount: f64, pub bank_amount: f64, pub diff: f64, pub book_row: Vec<String>, pub bank_row: Vec<String>, pub evidence: String, pub score: i32 }
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UnmatchedItem { pub date: String, pub voucher_no: String, pub summary: String, pub amount: f64, pub counterparty: String, pub extracted_remark: String, pub warn_label: String, pub direction: String, pub raw: Vec<String>, pub business_tags: Vec<String>, pub normalized_summary: String }
 #[derive(Debug, Serialize, Clone)]
 pub struct SameAmountGroup { pub amount: f64, pub book_items: Vec<UnmatchedItem>, pub bank_items: Vec<UnmatchedItem>, pub diagnosis: String, pub cause: String, pub suggestion: String, pub exception_type: String, pub book_count: usize, pub bank_count: usize, pub reason_label: String, pub direction: String, pub suggested_pairs: Vec<(usize, usize)> }

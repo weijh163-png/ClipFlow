@@ -113,6 +113,9 @@ export default function App() {
   const [carryOver, setCarryOver] = useState<any>(null)
   const [dataPeriod, setDataPeriod] = useState('')
   const [isSidebarVisible, setSidebarVisible] = useState(true)
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiResult, setAiResult] = useState<any>(null)
+  const [aiError, setAiError] = useState('')
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [showFields, setShowFields] = useState(LS.get('fields', { voucher: true, summary: true, cp: true, remark: true, date: true }))
   const toggleField = (k: string) => { const n = { ...showFields, [k]: !(showFields as any)[k] }; setShowFields(n); LS.set('fields', n) }
@@ -190,6 +193,64 @@ export default function App() {
       }, 100)
     } catch (e: any) { setError(String(e)); console.error('对账失败:', e) }
     setLoading(false)
+  }
+
+  // AI进一步匹配
+  const runAiMatch = async () => {
+    if (!result) return
+    const ub = result.unmatched_book || []
+    const ubk = result.unmatched_bank || []
+    if (ub.length === 0 && ubk.length === 0) { setAiError('没有未匹配的记录'); return }
+    setAiLoading(true); setAiError(''); setAiResult(null)
+    try {
+      const r = await invoke('ai_further_match', { unmatchedBook: ub, unmatchedBank: ubk })
+      setAiResult(r)
+      if ((r as any).recommendations?.length === 0) { setAiError('AI未找到新的匹配推荐') }
+    } catch (e: any) { setAiError(String(e)); console.error('[AI匹配失败]', e) }
+    setAiLoading(false)
+  }
+
+  // 确认AI推荐
+  const acceptAiRec = async (rec: any) => {
+    try {
+      const bankItem = (aiResult?.recommendations ? result.unmatched_bank[rec.bank_index] : null) || {}
+      const bookItems = rec.book_indices?.map((i: number) => result.unmatched_book[i]).filter(Boolean) || []
+      await invoke('ai_confirm_match', { recommendation: rec, bankItem, bookItems })
+      // 更新结果
+      setResult((prev: any) => {
+        const n = structuredClone(prev)
+        n.summary.matched_count += 1
+        // 从未匹配列表中移除
+        if (rec.bank_index < n.unmatched_bank.length) n.unmatched_bank.splice(rec.bank_index, 1)
+        for (const bi of (rec.book_indices || []).sort((a: number, b: number) => b - a)) {
+          if (bi < n.unmatched_book.length) n.unmatched_book.splice(bi, 1)
+        }
+        n.summary.unmatched_book = n.unmatched_book.length
+        n.summary.unmatched_bank = n.unmatched_bank.length
+        n.summary.match_rate = n.summary.matched_count > 0 ? ((n.summary.matched_count / (n.summary.matched_count + n.unmatched_book.length) * 1000).round() / 10) : 0
+        return n
+      })
+      // 从AI结果中移除
+      setAiResult((prev: any) => {
+        if (!prev) return null
+        const n = { ...prev, recommendations: prev.recommendations.filter((r: any) => r.id !== rec.id) }
+        n.stats.total_recommendations = n.recommendations.length
+        return n
+      })
+    } catch (e: any) { console.error('[AI确认失败]', e) }
+  }
+
+  // 拒绝AI推荐
+  const rejectAiRec = async (rec: any) => {
+    try {
+      await invoke('ai_reject_match', { recommendation: rec })
+      setAiResult((prev: any) => {
+        if (!prev) return null
+        const n = { ...prev, recommendations: prev.recommendations.filter((r: any) => r.id !== rec.id) }
+        n.stats.total_recommendations = n.recommendations.length
+        return n
+      })
+    } catch (e: any) { console.error('[AI拒绝失败]', e) }
   }
 
   const saveSnap = async () => {
@@ -443,6 +504,74 @@ export default function App() {
               <button onClick={run} style={{ ...S.btn, background: T.brand, color: '#fff', fontSize: 11, flex: 1 }}>重新匹配</button>
               <button onClick={() => setSidebarVisible(false)} title="折叠面板 (Ctrl+B)" style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14, color: T.t3, padding: '2px 4px', flexShrink: 0 }}>⟩</button>
             </div>
+
+            {/* AI进一步匹配 */}
+            {result && (result.unmatched_book?.length > 0 || result.unmatched_bank?.length > 0) && (
+              <div>
+                <button onClick={runAiMatch} disabled={aiLoading}
+                  style={{ ...S.btn, background: aiLoading ? '#D1D5DB' : 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 100%)', color: '#fff', fontSize: 11, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+                  {aiLoading ? '🤖 AI分析中...' : '🤖 AI进一步匹配'}
+                  {!aiLoading && <span style={{ fontSize: 9, opacity: 0.7 }}>({result.unmatched_book?.length + result.unmatched_bank?.length}条未匹配)</span>}
+                </button>
+                {aiError && <div style={{ fontSize: 10, color: T.amber, marginTop: 4, padding: '4px 8px', background: T.amberBg, borderRadius: 6 }}>{aiError}</div>}
+              </div>
+            )}
+
+            {/* AI推荐结果面板 */}
+            {aiResult && aiResult.recommendations?.length > 0 && (
+              <div style={{ border: '1px solid #c4b5fd', borderRadius: 10, overflow: 'hidden', background: '#f5f3ff' }}>
+                <div style={{ background: '#ede9fe', padding: '8px 12px', fontWeight: 600, fontSize: 11, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>🤖 AI推荐匹配 ({aiResult.stats?.total_recommendations || aiResult.recommendations.length}条)</span>
+                  <button onClick={() => setAiResult(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 13 }}>✕</button>
+                </div>
+                <div style={{ padding: '6px 8px', fontSize: 10, color: '#6b7280', borderBottom: '1px solid #e5e7eb', display: 'flex', gap: 12 }}>
+                  {aiResult.stats?.a1_alias_count > 0 && <span>📚 知识库: {aiResult.stats.a1_alias_count}</span>}
+                  {aiResult.stats?.a2_semantic_count > 0 && <span>🧠 语义: {aiResult.stats.a2_semantic_count}</span>}
+                  {aiResult.stats?.a3_combination_count > 0 && <span>🔗 组合: {aiResult.stats.a3_combination_count}</span>}
+                </div>
+                <div style={{ maxHeight: 400, overflowY: 'auto' }}>
+                  {aiResult.recommendations.map((rec: any, i: number) => {
+                    const typeLabel = rec.rec_type === 'alias' ? '📚 知识库' : rec.rec_type === 'semantic' ? '🧠 DeepSeek' : '🔗 组合'
+                    const typeColor = rec.rec_type === 'alias' ? '#059669' : rec.rec_type === 'semantic' ? '#2563EB' : '#D97706'
+                    return (
+                      <div key={rec.id || i} style={{ padding: '8px 12px', borderBottom: '1px solid #e5e7eb', fontSize: 10 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                          <span style={{ background: typeColor, color: '#fff', borderRadius: 4, padding: '1px 6px', fontSize: 9, fontWeight: 600 }}>{typeLabel}</span>
+                          <span style={{ fontWeight: 600, color: T.t1 }}>¥{fmt(rec.amount)}</span>
+                          {rec.diff > 0 && <span style={{ color: T.amber, fontSize: 9 }}>差¥{rec.diff.toFixed(2)}</span>}
+                          <span style={{ marginLeft: 'auto', color: rec.confidence >= 0.8 ? T.green : rec.confidence >= 0.6 ? T.amber : T.t3, fontWeight: 600 }}>
+                            {Math.round(rec.confidence * 100)}%
+                          </span>
+                        </div>
+                        <div style={{ color: T.t2, marginBottom: 4, lineHeight: 1.4 }}>
+                          <div>🏦 {rec.bank_summary}</div>
+                          {rec.book_summaries?.map((bs: string, j: number) => (
+                            <div key={j}>📋 {bs}</div>
+                          ))}
+                        </div>
+                        <div style={{ color: '#7c3aed', fontSize: 9, marginBottom: 6 }}>{rec.reasoning}</div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button onClick={() => acceptAiRec(rec)}
+                            style={{ flex: 1, padding: '4px 0', border: 'none', borderRadius: 6, background: '#059669', color: '#fff', fontSize: 10, fontWeight: 600, cursor: 'pointer' }}>✓ 采纳</button>
+                          <button onClick={() => rejectAiRec(rec)}
+                            style={{ flex: 1, padding: '4px 0', border: '1px solid #e5e7eb', borderRadius: 6, background: '#fff', color: T.t2, fontSize: 10, cursor: 'pointer' }}>✗ 拒绝</button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+                {aiResult.stats?.still_unmatched_book > 0 && (
+                  <div style={{ padding: '6px 12px', fontSize: 9, color: T.t3, background: '#faf5ff' }}>
+                    仍未匹配: 企业{aiResult.stats.still_unmatched_book}条 / 银行{aiResult.stats.still_unmatched_bank}条
+                  </div>
+                )}
+              </div>
+            )}
+            {aiResult && aiResult.recommendations?.length === 0 && !aiError && (
+              <div style={{ padding: 8, textAlign: 'center', fontSize: 10, color: T.t3, background: '#f5f3ff', borderRadius: 8 }}>
+                🤖 AI未找到新的匹配推荐
+              </div>
+            )}
 
             {/* Diagnosis — dual tables with manual matching */}
             {(selectedGroup || selectedAlert) && (

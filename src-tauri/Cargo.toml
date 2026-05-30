@@ -22,7 +22,7 @@ serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.11.1", features = ["tray-icon"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "macros"] }
 windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Input_KeyboardAndMouse"] }
 tauri-plugin-log = "2"
 tauri-plugin-global-shortcut = "2"
@@ -43,3 +43,4 @@ windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32
 uuid = { version = "1", features = ["v4"] }
 tauri-plugin-clipboard-manager = "2"
 rusqlite = { version = "0.31", features = ["bundled"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }

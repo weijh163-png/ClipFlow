@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, useCallback } from "react"
 import { listen } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { invoke } from "@tauri-apps/api/core"
-import { loadClipboard, loadSnippets } from "./lib/db"
 
 // ─── 类型 ──────────────────────────────────────────────
 
@@ -16,7 +15,6 @@ interface SnippetItem {
 
 type TabKey = "clipboard" | "snippets"
 
-const HOVER_DELAY = 500
 const MAX_ITEMS = 500
 
 // ─── 工具 ──────────────────────────────────────────────
@@ -31,159 +29,159 @@ function formatTime(date: Date): string {
 
 export default function RadialMenu() {
   const [activeTab, setActiveTab] = useState<TabKey>("clipboard")
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
+  const [selectedIdx, setSelectedIdx] = useState(0)
   const [clipboardItems, setClipboardItems] = useState<ClipItem[]>([])
   const [snippets, setSnippets] = useState<SnippetItem[]>([])
   const [searchQuery, setSearchQuery] = useState("")
-
-  const isRightDownRef = useRef(false)
-  const showTimestampRef = useRef(0)
-  const selectedItemIdRef = useRef<string | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const isRightDownRef = useRef(false)
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
 
-  useEffect(() => { selectedItemIdRef.current = selectedItemId }, [selectedItemId])
-
-  // ─── 数据加载（通过 Tauri SQL 插件读 SQLite） ──────────
+  // ─── 数据加载（invoke Rust 命令，多窗口安全） ──────
 
   const refreshClipboard = useCallback(async () => {
     try {
-      const rows: ClipItem[] = await loadClipboard()
-      console.log("[RadialMenu] clipboard count:", rows.length)
-      setClipboardItems(rows)
-    } catch (e) {
-      console.error("[RadialMenu] clipboard load failed:", e)
-    }
+      const rows: any[] = await invoke("get_clipboard_records", { limit: 200 })
+      setClipboardItems((rows || []).map((r: any) => ({
+        id: String(r.id), content: String(r.content || ""), type: String(r.type || "text"),
+        timestamp: Number(r.timestamp || r.created_at || Date.now()), pinned: !!r.pinned,
+        fileName: r.file_name || r.fileName, fileSize: r.file_size || r.fileSize,
+      })))
+    } catch (e) { console.error("[RadialMenu] clipboard load failed:", e) }
   }, [])
 
   const refreshSnippets = useCallback(async () => {
     try {
-      const rows: SnippetItem[] = await loadSnippets()
-      console.log("[RadialMenu] snippets count:", rows.length)
-      setSnippets(rows)
-    } catch (e) {
-      console.error("[RadialMenu] snippets load failed:", e)
-    }
+      const rows: any[] = await invoke("get_all_snippets")
+      setSnippets((rows || []).map((r: any) => ({
+        id: String(r.id), title: String(r.title || ""), content: String(r.content || ""),
+        category: r.category, createdAt: Number(r.created_at || Date.now()),
+      })))
+    } catch (e) { console.error("[RadialMenu] snippets load failed:", e) }
   }, [])
 
-  // mount 时立即加载数据 + 设置轮询
+  // mount 时加载数据
   useEffect(() => {
-    console.log("[RadialMenu] mounted, window:", getCurrentWindow().label)
+    console.log("[RadialMenu] mounted")
     refreshClipboard()
     refreshSnippets()
-    const interval = setInterval(() => {
-      refreshClipboard()
-      refreshSnippets()
-    }, 5000)
+    const interval = setInterval(() => { refreshClipboard(); refreshSnippets() }, 5000)
     return () => clearInterval(interval)
   }, [refreshClipboard, refreshSnippets])
 
-  // ─── 事件监听（只用于坐标更新和数据刷新，不控制 visible） ──────
+  // ─── 事件监听（坐标更新 + 粘贴确认） ──────────
 
   useEffect(() => {
-    const unDown = listen<{ x: number; y: number; theme: string }>("radial-menu-down", (e) => {
-      console.log("[RadialMenu] down event:", e.payload)
+    const unDown = listen("radial-menu-down", () => {
       isRightDownRef.current = true
-      showTimestampRef.current = Date.now()
       refreshClipboard()
       refreshSnippets()
-      setTimeout(() => { searchRef.current?.focus() }, 100)
+      setTimeout(() => searchRef.current?.focus(), 50)
     })
 
     const unMove = listen<{ x: number; y: number }>("radial-menu-move", (e) => {
       if (!isRightDownRef.current) return
       const el = document.elementFromPoint(e.payload.x, e.payload.y)
-      if (!el) { selectedItemIdRef.current = null; setSelectedItemId(null); return }
-      const itemEl = (el as HTMLElement).closest("[data-radial-item-id]")
-      if (itemEl) {
-        const id = itemEl.getAttribute("data-radial-item-id")
-        selectedItemIdRef.current = id
-        setSelectedItemId(id)
-      } else {
-        selectedItemIdRef.current = null
-        setSelectedItemId(null)
-      }
+      if (!el) return
+      const itemEl = (el as HTMLElement).closest("[data-idx]")
+      if (itemEl) setSelectedIdx(Number(itemEl.getAttribute("data-idx")))
     })
 
     const unUp = listen("radial-menu-up", async () => {
-      console.log("[RadialMenu] up event, selected:", selectedItemIdRef.current)
-      if (isRightDownRef.current) {
-        if (selectedItemIdRef.current) {
-          const itemId = selectedItemIdRef.current
-          const record = clipboardItems.find((r) => r.id === itemId)
-          const snip = snippets.find((s) => s.id === itemId)
-          const text = record?.content || snip?.content || ""
-          if (text) {
-            try { await invoke("paste_text", { text }) }
-            catch (e) { console.error("[RadialMenu] paste failed:", e) }
-          }
-        }
-        // 隐藏窗口
-        getCurrentWindow().hide()
-        isRightDownRef.current = false
-        selectedItemIdRef.current = null
-        setSelectedItemId(null)
-        setSearchQuery("")
+      if (!isRightDownRef.current) return
+      isRightDownRef.current = false
+      const item = currentItems[selectedIdxRef.current]
+      if (item) {
+        const text = activeTabRef.current === "clipboard" ? (item as ClipItem).content : (item as SnippetItem).content
+        try { await invoke("paste_snippet", { content: text }) } catch {}
       }
+      getCurrentWindow().hide()
     })
 
-    const handleContextMenu = (e: Event) => e.preventDefault()
-    document.addEventListener("contextmenu", handleContextMenu, true)
+    const ctxHandler = (e: Event) => e.preventDefault()
+    document.addEventListener("contextmenu", ctxHandler, true)
 
-    const handleBlur = () => {
-      if (isRightDownRef.current) {
-        if (Date.now() - showTimestampRef.current < 1000) return
-        getCurrentWindow().hide()
-        isRightDownRef.current = false
-      }
+    const blurHandler = () => {
+      if (isRightDownRef.current) { getCurrentWindow().hide(); isRightDownRef.current = false }
     }
-    window.addEventListener("blur", handleBlur)
+    window.addEventListener("blur", blurHandler)
 
     return () => {
-      unDown.then((f) => f())
-      unMove.then((f) => f())
-      unUp.then((f) => f())
-      document.removeEventListener("contextmenu", handleContextMenu, true)
-      window.removeEventListener("blur", handleBlur)
+      unDown.then(f => f()); unMove.then(f => f()); unUp.then(f => f())
+      document.removeEventListener("contextmenu", ctxHandler, true)
+      window.removeEventListener("blur", blurHandler)
     }
-  }, [clipboardItems, snippets, refreshClipboard, refreshSnippets])
+  }, [clipboardItems, snippets, selectedIdx])
 
-  // ─── 搜索过滤 ──────────────────────────────────────
+  // ─── 搜索 + 过滤 ──────────────────────────────
 
-  const filteredItems = activeTab === "clipboard"
-    ? (searchQuery
-      ? clipboardItems.filter(i => (i.content || '').toLowerCase().includes(searchQuery.toLowerCase()))
-      : clipboardItems)
-    : (searchQuery
-      ? snippets.filter(i =>
-        (i.title || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (i.content || '').toLowerCase().includes(searchQuery.toLowerCase()))
-      : snippets)
+  const filteredClips = searchQuery
+    ? clipboardItems.filter(i => (i.content || "").toLowerCase().includes(searchQuery.toLowerCase()))
+    : clipboardItems
+  const filteredSnippets = searchQuery
+    ? snippets.filter(i => (i.title || "").toLowerCase().includes(searchQuery.toLowerCase()) || (i.content || "").toLowerCase().includes(searchQuery.toLowerCase()))
+    : snippets
 
-  // ─── 渲染（始终可见，无 radial-menu-hidden） ──────
+  const currentItems = activeTab === "clipboard" ? filteredClips : filteredSnippets
+
+  // 键盘导航
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (e.key === "ArrowDown") { e.preventDefault(); setSelectedIdx(i => Math.min(i + 1, currentItems.length - 1)) }
+      else if (e.key === "ArrowUp") { e.preventDefault(); setSelectedIdx(i => Math.max(i - 1, 0)) }
+      else if (e.key === "Enter") {
+        const item = currentItems[selectedIdx]
+        if (item) {
+          const text = activeTab === "clipboard" ? (item as ClipItem).content : (item as SnippetItem).content
+          invoke("paste_snippet", { content: text }).then(() => getCurrentWindow().hide()).catch(() => {})
+        }
+      }
+      else if (e.key === "Escape") getCurrentWindow().hide()
+    }
+    window.addEventListener("keydown", h)
+    return () => window.removeEventListener("keydown", h)
+  }, [clipboardItems, snippets, selectedIdx, activeTab, searchQuery])
+
+  // ─── 渲染（始终可见，无 hidden 类） ──────
 
   return (
     <div className="radial-menu-overlay">
       <div className="radial-menu-popup">
+        {/* 标签导航 */}
         <div className="radial-menu-nav">
-          {(["clipboard", "snippets"] as TabKey[]).map((tab) => (
-            <button key={tab}
-              className={`radial-menu-nav-tab ${activeTab === tab ? "active" : ""}`}
-              onClick={() => setActiveTab(tab)}>
-              {tab === "clipboard" ? `📋 剪贴板 (${clipboardItems.length})` : `📝 短语 (${snippets.length})`}
+          {(["clipboard", "snippets"] as TabKey[]).map(tab => (
+            <button key={tab} className={`radial-menu-nav-tab ${activeTab === tab ? "active" : ""}`}
+              onClick={() => { setActiveTab(tab); setSelectedIdx(0) }}>
+              {tab === "clipboard" ? `📋 剪贴板 (${filteredClips.length})` : `📝 短语 (${filteredSnippets.length})`}
             </button>
           ))}
         </div>
+
+        {/* 搜索框 */}
         <div className="radial-menu-search">
           <input ref={searchRef} type="text" placeholder="搜索..." value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)} className="radial-menu-search-input" />
+            onChange={e => { setSearchQuery(e.target.value); setSelectedIdx(0) }}
+            className="radial-menu-search-input" />
         </div>
-        <div className="radial-menu-list" data-radial-list>
-          {filteredItems.length === 0 ? (
-            <div className="radial-menu-empty">{searchQuery ? "无匹配结果" : activeTab === "clipboard" ? "剪贴板为空" : "暂无短语"}</div>
+
+        {/* 列表 */}
+        <div className="radial-menu-list" ref={listRef}>
+          {currentItems.length === 0 ? (
+            <div className="radial-menu-empty">
+              {searchQuery ? "无匹配结果" : activeTab === "clipboard" ? "剪贴板为空" : "暂无短语"}
+            </div>
           ) : (
-            filteredItems.slice(0, MAX_ITEMS).map((item) => (
-              <div key={item.id} className={`radial-menu-item ${selectedItemId === item.id ? "selected" : ""}`}
-                data-radial-item-id={item.id}>
+            currentItems.slice(0, MAX_ITEMS).map((item, i) => (
+              <div key={item.id} data-idx={i}
+                className={`radial-menu-item ${selectedIdx === i ? "selected" : ""}`}
+                onClick={async () => {
+                  const text = activeTab === "clipboard" ? (item as ClipItem).content : (item as SnippetItem).content
+                  try { await invoke("paste_snippet", { content: text }) } catch {}
+                  getCurrentWindow().hide()
+                }}
+                onMouseEnter={() => setSelectedIdx(i)}>
                 {activeTab === "clipboard" ? (
                   <>
                     {(item as ClipItem).type === "image" ? (
@@ -192,14 +190,14 @@ export default function RadialMenu() {
                       <div className="radial-menu-item-text">📄 {(item as ClipItem).fileName || "文件"}</div>
                     ) : (
                       <div className="radial-menu-item-text">
-                        {(item.content || '').length > 300 ? (item.content || '').slice(0, 300) + "…" : (item.content || '')}
+                        {(item.content || "").length > 300 ? (item.content || "").slice(0, 300) + "…" : (item.content || "")}
                       </div>
                     )}
                     <span className="radial-menu-item-time">{formatTime(new Date((item as ClipItem).timestamp))}</span>
                   </>
                 ) : (
                   <>
-                    <div className="radial-menu-item-text">{(item as SnippetItem).title || (item.content || '').slice(0, 50)}</div>
+                    <div className="radial-menu-item-text">{(item as SnippetItem).title || (item.content || "").slice(0, 50)}</div>
                     <span className="radial-menu-item-time">{(item as SnippetItem).category || "未分类"}</span>
                   </>
                 )}
