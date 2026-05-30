@@ -375,6 +375,8 @@ pub fn run() {
                 if let Some(main_win) = app.get_webview_window("main") {
                     focus_guard::init_foreground_tracker(&main_win);
                 }
+                // Install global mouse hook for Ctrl+Alt+RightClick radial menu
+                mouse_hook::install_mouse_hook(app.handle());
 
                 use tauri::WebviewWindowBuilder;
                 use tauri::WebviewUrl;
