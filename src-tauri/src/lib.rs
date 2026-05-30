@@ -394,15 +394,19 @@ pub fn run() {
                             if w.is_visible().unwrap_or(false) {
                                 let _ = w.hide();
                             } else {
-                                // 定位到屏幕右上角，确保完整显示
+                                // 定位到屏幕右上角，确保完整显示（留16px边距）
                                 if let Ok(monitors) = tray.app_handle().primary_monitor() {
                                     if let Some(m) = monitors {
                                         let mp = m.position();
                                         let ms = m.size();
-                                        let win_w = 380;
-                                        let win_h = 650;
-                                        let x = mp.x + ms.width as i32 - win_w - 20;
-                                        let y = mp.y + 40;
+                                        // 动态获取真实窗口尺寸（fallback 380x650）
+                                        let (win_w, win_h) = match w.outer_size() {
+                                            Ok(s) => (s.width as i32, s.height as i32),
+                                            Err(_) => (380, 650),
+                                        };
+                                        let margin = 16;
+                                        let x = (mp.x + ms.width as i32 - win_w - margin).max(mp.x);
+                                        let y = (mp.y + margin).max(mp.y);
                                         let _ = w.set_position(PhysicalPosition::new(x, y));
                                     }
                                 }
