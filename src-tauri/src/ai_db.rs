@@ -63,18 +63,37 @@ pub struct FeedbackRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LogEntry {
+    pub id: i64,
+    pub created_at: String,
+    pub level: String,
+    pub module: String,
+    pub message: String,
+}
+
 // ═══════════════════════════════════════════════════════
 //  Connection
 // ═══════════════════════════════════════════════════════
 
 static AI_DB_INIT: OnceLock<bool> = OnceLock::new();
 
-fn ai_db_path() -> PathBuf {
+pub fn app_data_dir() -> PathBuf {
+    // 优先使用 APPDATA 目录（卸载不丢失）
+    if let Some(data_dir) = dirs_next::data_dir() {
+        let dir = data_dir.join("com.xiaomishu.efficiency-tools");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    // 回退到可执行文件目录
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("ai_match.db")
+}
+
+fn ai_db_path() -> PathBuf {
+    app_data_dir().join("ai_match.db")
 }
 
 pub fn get_ai_conn() -> Result<Connection, String> {
@@ -164,7 +183,18 @@ pub fn ensure_ai_tables() -> Result<(), String> {
          );
 
          CREATE INDEX IF NOT EXISTS idx_af_match  ON ai_feedback(match_id);
-         CREATE INDEX IF NOT EXISTS idx_af_action ON ai_feedback(action);",
+         CREATE INDEX IF NOT EXISTS idx_af_action ON ai_feedback(action);
+
+         CREATE TABLE IF NOT EXISTS ai_logs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            level       TEXT NOT NULL DEFAULT 'INFO',
+            module      TEXT NOT NULL DEFAULT '',
+            message     TEXT NOT NULL DEFAULT ''
+         );
+
+         CREATE INDEX IF NOT EXISTS idx_al_created ON ai_logs(created_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_al_level   ON ai_logs(level);",
     )
     .map_err(|e| format!("创建AI表失败: {}", e))?;
 
@@ -643,4 +673,46 @@ pub fn get_ai_stats() -> Result<serde_json::Value, String> {
         "confirmed_count": confirmed,
         "ai_recommendation_count": ai_rec,
     }))
+}
+
+// ═══════════════════════════════════════════════════════
+//  ai_logs CRUD
+// ═══════════════════════════════════════════════════════
+
+pub fn log(level: &str, module: &str, message: &str) {
+    let _ = log_inner(level, module, message);
+}
+
+fn log_inner(level: &str, module: &str, message: &str) -> Result<(), String> {
+    init_ai_db_once();
+    let conn = get_ai_conn()?;
+    conn.execute(
+        "INSERT INTO ai_logs (level, module, message) VALUES (?1, ?2, ?3)",
+        params![level, module, message],
+    )
+    .map_err(|e| format!("{}", e))?;
+    Ok(())
+}
+
+pub fn get_logs(limit: i64) -> Result<Vec<LogEntry>, String> {
+    init_ai_db_once();
+    let conn = get_ai_conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, created_at, level, module, message
+             FROM ai_logs ORDER BY id DESC LIMIT ?1",
+        )
+        .map_err(|e| format!("{}", e))?;
+    let rows = stmt
+        .query_map(params![limit], |row| {
+            Ok(LogEntry {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                level: row.get(2)?,
+                module: row.get(3)?,
+                message: row.get(4)?,
+            })
+        })
+        .map_err(|e| format!("{}", e))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
 }

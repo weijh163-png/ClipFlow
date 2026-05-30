@@ -5,6 +5,8 @@ import { save, message, ask } from '@tauri-apps/plugin-dialog'
 import { writeTextFile } from '@tauri-apps/plugin-fs'
 import { Allotment } from 'allotment'
 import 'allotment/dist/style.css'
+import { AISettingsPanel } from '@/components/ai-settings-panel'
+import { AILogsPanel } from '@/components/ai-logs-panel'
 
 const LS = {
   get(k: string, def: any) { try { const v = localStorage.getItem('brs_'+k); return v ? JSON.parse(v) : def } catch { return def } },
@@ -116,6 +118,8 @@ export default function App() {
   const [aiLoading, setAiLoading] = useState(false)
   const [aiResult, setAiResult] = useState<any>(null)
   const [aiError, setAiError] = useState('')
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false)
+  const [aiLogsOpen, setAiLogsOpen] = useState(false)
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [showFields, setShowFields] = useState(LS.get('fields', { voucher: true, summary: true, cp: true, remark: true, date: true }))
   const toggleField = (k: string) => { const n = { ...showFields, [k]: !(showFields as any)[k] }; setShowFields(n); LS.set('fields', n) }
@@ -204,6 +208,9 @@ export default function App() {
     setAiLoading(true); setAiError(''); setAiResult(null)
     try {
       const r = await invoke('ai_further_match', { unmatchedBook: ub, unmatchedBank: ubk })
+      console.log('[AI] result:', r)
+      console.log('[AI] recommendations:', (r as any).recommendations?.length || 0, '条')
+      console.log('[AI] stats:', (r as any).stats)
       setAiResult(r)
       if ((r as any).recommendations?.length === 0) { setAiError('AI未找到新的匹配推荐') }
     } catch (e: any) { setAiError(String(e)); console.error('[AI匹配失败]', e) }
@@ -312,6 +319,8 @@ export default function App() {
             <DropZone file={fileB} label="来源B：银行对账单" onFile={setFileB} />
             <button onClick={run} disabled={loading || !fileA || !fileB} style={{ background: loading ? '#D1D5DB' : T.brand, color: '#fff', border: 'none', borderRadius: 6, padding: '8px 24px', fontSize: 12, fontWeight: 600, cursor: loading ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>{loading ? '匹配中...' : '开始对账'}</button>
             {error && <span style={{ color: T.red, fontSize: 11, flexShrink: 0 }}>{error}</span>}
+            <button onClick={() => setAiSettingsOpen(true)} style={{ background: '#F3F4F6', border: '1px solid #E5E7EB', borderRadius: 6, padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, color: '#6B7280' }}>⚙️ AI</button>
+            <button onClick={() => setAiLogsOpen(true)} style={{ background: '#F3F4F6', border: '1px solid #E5E7EB', borderRadius: 6, padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, color: '#6B7280' }}>📋 日志</button>
           </div>
         </div>
         {/* 数据信息栏 */}
@@ -827,6 +836,8 @@ export default function App() {
         </div>
       )}
     </div>
+    <AISettingsPanel open={aiSettingsOpen} onClose={() => setAiSettingsOpen(false)} />
+    <AILogsPanel open={aiLogsOpen} onClose={() => setAiLogsOpen(false)} />
     </ErrorBoundary>
   )
 }

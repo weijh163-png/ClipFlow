@@ -261,8 +261,9 @@ async fn stage_a2_deepseek(
     let mut new_used_bank = HashSet::new();
 
     let config = deepseek_client::load_ai_config();
+    ai_db::log("INFO", "a2_match", &format!("api_key_length={}", config.api_key.len()));
     if config.api_key.is_empty() {
-        log::info!("[AI] DeepSeek API Key 未配置，跳过A2语义匹配");
+        ai_db::log("INFO", "a2_match", "skip: API Key 未配置");
         return (recs, new_used_book, new_used_bank);
     }
 
@@ -278,11 +279,25 @@ async fn stage_a2_deepseek(
         .filter(|(i, _)| !used_bank.contains(i))
         .collect();
 
+    ai_db::log("INFO", "a2_match", &format!("remaining: book={}, bank={}", book_filtered.len(), bank_filtered.len()));
+
+    // ─── 诊断: 打印前5条 book ───
+    for (idx, &(orig_idx, ref item)) in book_filtered.iter().take(5).enumerate() {
+        ai_db::log("INFO", "a2_diag", &format!("book[{}]: orig_idx={}, summary={}, cp={}, amount={}, dir={}",
+            idx, orig_idx, item.summary, item.counterparty, item.amount, item.direction));
+    }
+    // ─── 诊断: 打印前3条 bank ───
+    for (idx, &(orig_idx, ref item)) in bank_filtered.iter().take(3).enumerate() {
+        ai_db::log("INFO", "a2_diag", &format!("bank[{}]: orig_idx={}, summary={}, cp={}, amount={}, dir={}",
+            idx, orig_idx, item.summary, item.counterparty, item.amount, item.direction));
+    }
+
     if book_filtered.is_empty() || bank_filtered.is_empty() {
+        ai_db::log("INFO", "a2_match", "skip: book或bank为空");
         return (recs, new_used_book, new_used_bank);
     }
 
-    // Build brief items for the API
+    // Build brief items for the API — 包含原始上下文
     let book_briefs: Vec<deepseek_client::BookItemBrief> = book_filtered
         .iter()
         .map(|(i, item)| deepseek_client::BookItemBrief {
@@ -293,6 +308,8 @@ async fn stage_a2_deepseek(
             summary: item.summary.clone(),
             voucher_no: item.voucher_no.clone(),
             counterparty: item.counterparty.clone(),
+            business_tags: item.business_tags.clone(),
+            normalized_summary: item.normalized_summary.clone(),
         })
         .collect();
 
@@ -305,8 +322,39 @@ async fn stage_a2_deepseek(
             direction: item.direction.clone(),
             summary: item.summary.clone(),
             counterparty: item.counterparty.clone(),
+            extracted_remark: item.extracted_remark.clone(),
         })
         .collect();
+
+    // Diagnostic: detailed pair analysis (only direction filter)
+    let mut total_pairs = 0usize;
+    let mut direction_pass = 0usize;
+    let mut direction_filtered = 0usize;
+
+    let mut diag_count = 0usize;
+    for &(_, ref bk) in &bank_filtered {
+        for &(_, ref book_item) in &book_filtered {
+            total_pairs += 1;
+            let dir_ok = bk.direction == book_item.direction;
+            if !dir_ok {
+                direction_filtered += 1;
+                if diag_count < 3 {
+                    ai_db::log("INFO", "a2_diag", &format!("pair[{}]: REJECT dir bk.dir={} book.dir={} bk.amt={} book.amt={}",
+                        diag_count, bk.direction, book_item.direction, bk.amount, book_item.amount));
+                    diag_count += 1;
+                }
+                continue;
+            }
+            direction_pass += 1;
+            if diag_count < 3 {
+                ai_db::log("INFO", "a2_diag", &format!("pair[{}]: PASS dir bk.dir={} book.dir={} bk.amt={} book.amt={}",
+                    diag_count, bk.direction, book_item.direction, bk.amount, book_item.amount));
+                diag_count += 1;
+            }
+        }
+    }
+    ai_db::log("INFO", "a2_match", &format!("pairs: total={}, direction_pass={}, direction_filtered={}", total_pairs, direction_pass, direction_filtered));
+    ai_db::log("INFO", "a2_match", &format!("send_candidates={}", direction_pass));
 
     // Limit to avoid token explosion
     let book_limited = if book_briefs.len() > 30 {
@@ -320,22 +368,28 @@ async fn stage_a2_deepseek(
         &bank_briefs
     };
 
+    ai_db::log("INFO", "a2_match", &format!("deepseek_request: book={}, bank={}", book_limited.len(), bank_limited.len()));
+    let a2_start = std::time::Instant::now();
     match deepseek_client::deepseek_match(&config, book_limited, bank_limited).await {
         Ok(results) => {
+            let latency = a2_start.elapsed().as_millis();
+            ai_db::log("INFO", "a2_match", &format!("deepseek_response: raw_count={}, latency={}ms", results.len(), latency));
+            let mut valid_count = 0usize;
+            let mut invalid_count = 0usize;
             for result in &results {
                 let bk_idx = result.bank_index;
                 let book_idx = result.book_index;
 
                 // Validate indices
                 if bk_idx >= bank.len() || book_idx >= book.len() {
-                    continue;
+                    invalid_count += 1; continue;
                 }
                 if used_bank.contains(&bk_idx)
                     || used_book.contains(&book_idx)
                     || new_used_bank.contains(&bk_idx)
                     || new_used_book.contains(&book_idx)
                 {
-                    continue;
+                    invalid_count += 1; continue;
                 }
 
                 let bk = &bank[bk_idx];
@@ -343,10 +397,10 @@ async fn stage_a2_deepseek(
 
                 // Validate: direction and amount
                 if bk.direction != book_item.direction {
-                    continue;
+                    invalid_count += 1; continue;
                 }
                 if (bk.amount - book_item.amount).abs() > 1.0 {
-                    continue;
+                    invalid_count += 1; continue;
                 }
 
                 let id = format!("a2-{}-{}", bk_idx, book_idx);
@@ -363,9 +417,11 @@ async fn stage_a2_deepseek(
                     diff: (bk.amount - book_item.amount).abs(),
                     status: "pending".into(),
                 });
+                valid_count += 1;
                 new_used_book.insert(book_idx);
                 new_used_bank.insert(bk_idx);
             }
+            ai_db::log("INFO", "a2_match", &format!("response_matches={}", valid_count));
         }
         Err(e) => {
             log::warn!("[AI] DeepSeek 语义匹配失败: {}", e);
@@ -509,6 +565,8 @@ pub async fn run_ai_match(
     let mut all_used_book: HashSet<usize> = HashSet::new();
     let mut all_used_bank: HashSet<usize> = HashSet::new();
 
+    ai_db::log("INFO", "ai_match", &format!("run_ai_match start: book={}, bank={}", unmatched_book.len(), unmatched_bank.len()));
+
     // A1: SQLite knowledge base matching
     let (a1_recs, a1_used_book, a1_used_bank) =
         stage_a1_alias(&unmatched_book, &unmatched_bank);
@@ -516,8 +574,12 @@ pub async fn run_ai_match(
     all_used_book.extend(&a1_used_book);
     all_used_bank.extend(&a1_used_bank);
     all_recs.extend(a1_recs);
+    ai_db::log("INFO", "a1_match", &format!("A1 end: hit={}, used_book={}, used_bank={}", a1_count, a1_used_book.len(), a1_used_bank.len()));
 
     // A2: DeepSeek semantic matching
+    let a2_remaining_book = unmatched_book.iter().enumerate().filter(|(i, _)| !all_used_book.contains(i)).count();
+    let a2_remaining_bank = unmatched_bank.iter().enumerate().filter(|(i, _)| !all_used_bank.contains(i)).count();
+    ai_db::log("INFO", "a2_match", &format!("A2 start: remaining_book={}, remaining_bank={}", a2_remaining_book, a2_remaining_bank));
     let (a2_recs, a2_used_book, a2_used_bank) = stage_a2_deepseek(
         &unmatched_book,
         &unmatched_bank,
@@ -529,8 +591,12 @@ pub async fn run_ai_match(
     all_used_book.extend(&a2_used_book);
     all_used_bank.extend(&a2_used_bank);
     all_recs.extend(a2_recs);
+    ai_db::log("INFO", "a2_match", &format!("A2 end: hit={}", a2_count));
 
     // A3: Amount combination matching
+    let a3_remaining_book = unmatched_book.iter().enumerate().filter(|(i, _)| !all_used_book.contains(i)).count();
+    let a3_remaining_bank = unmatched_bank.iter().enumerate().filter(|(i, _)| !all_used_bank.contains(i)).count();
+    ai_db::log("INFO", "a3_match", &format!("A3 start: remaining_book={}, remaining_bank={}", a3_remaining_book, a3_remaining_bank));
     let a3_recs = stage_a3_combination(
         &unmatched_book,
         &unmatched_bank,
@@ -541,6 +607,12 @@ pub async fn run_ai_match(
     // Note: we don't mark combo items as used since they may overlap with A1/A2
 
     all_recs.extend(a3_recs);
+    ai_db::log("INFO", "a3_match", &format!("A3 end: hit={}", a3_count));
+    ai_db::log("INFO", "ai_match", &format!("run_ai_match end: total={}, still_unmatched_book={}, still_unmatched_bank={}",
+        all_recs.len(),
+        unmatched_book.len() - all_used_book.len(),
+        unmatched_bank.len() - all_used_bank.len()
+    ));
 
     // Record all recommendations to match_history
     for rec in &all_recs {
@@ -772,8 +844,22 @@ pub async fn ai_further_match(
     unmatched_book: Vec<UnmatchedItem>,
     unmatched_bank: Vec<UnmatchedItem>,
 ) -> Result<AIResult, String> {
+    ai_db::log("INFO", "ai_match", &format!("ai_further_match entered: book={}, bank={}", unmatched_book.len(), unmatched_bank.len()));
     let session_id = uuid::Uuid::new_v4().to_string();
-    run_ai_match(unmatched_book, unmatched_bank, session_id).await
+    let result = run_ai_match(unmatched_book, unmatched_bank, session_id).await;
+    match &result {
+        Ok(r) => {
+            if r.recommendations.is_empty() {
+                ai_db::log("WARN", "ai_match", &format!("no_recommendations_generated: still_unmatched_book={}, still_unmatched_bank={}", r.stats.still_unmatched_book, r.stats.still_unmatched_bank));
+            } else {
+                ai_db::log("INFO", "ai_match", &format!("ai_further_match done: total_recommendations={}", r.recommendations.len()));
+            }
+        }
+        Err(e) => {
+            ai_db::log("ERROR", "ai_match", &format!("ai_further_match failed: {}", e));
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -803,4 +889,28 @@ pub async fn ai_save_config(config: deepseek_client::AIConfig) -> Result<(), Str
 #[tauri::command]
 pub async fn ai_get_stats() -> Result<serde_json::Value, String> {
     ai_db::get_ai_stats()
+}
+
+#[tauri::command]
+pub async fn ai_test_connection() -> Result<deepseek_client::TestConnectionResult, String> {
+    let config = deepseek_client::load_ai_config();
+    let result = deepseek_client::test_connection(&config).await;
+    if result.success {
+        ai_db::log("INFO", "connection", &format!("连接成功: model={}, latency={}ms",
+            result.model.as_deref().unwrap_or("?"), result.latency_ms.unwrap_or(0)));
+    } else {
+        ai_db::log("ERROR", "connection", &format!("连接失败: {}", result.error.as_deref().unwrap_or("unknown")));
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn ai_get_logs(limit: Option<i64>) -> Result<Vec<ai_db::LogEntry>, String> {
+    ai_db::get_logs(limit.unwrap_or(200))
+}
+
+#[tauri::command]
+pub async fn ai_write_log(level: String, module: String, message: String) -> Result<(), String> {
+    ai_db::log(&level, &module, &message);
+    Ok(())
 }

@@ -53,12 +53,7 @@ struct ChatMessage {
 // ═══════════════════════════════════════════════════════
 
 fn config_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("config")
-        .join("ai_config.json")
+    crate::ai_db::app_data_dir().join("config").join("ai_config.json")
 }
 
 pub fn load_ai_config() -> AIConfig {
@@ -113,6 +108,10 @@ pub struct BookItemBrief {
     pub summary: String,
     pub voucher_no: String,
     pub counterparty: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub business_tags: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub normalized_summary: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -123,6 +122,8 @@ pub struct BankItemBrief {
     pub direction: String,
     pub summary: String,
     pub counterparty: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub extracted_remark: String,
 }
 
 fn build_prompt(book_items: &[BookItemBrief], bank_items: &[BankItemBrief]) -> String {
@@ -130,30 +131,54 @@ fn build_prompt(book_items: &[BookItemBrief], bank_items: &[BankItemBrief]) -> S
     let bank_json = serde_json::to_string(bank_items).unwrap_or_default();
 
     format!(
-        r#"你是一个专业的财务对账助手。请分析以下企业账目和银行流水，找出可能属于同一业务的匹配对。
+        r#"你是一个专业的财务对账助手。以下数据是规则匹配后仍未匹配的企业账目和银行流水。请分析原始数据，找出可能属于同一业务的匹配对。
 
-## 企业账目 (book_items)
+## 企业账目 (book_items) — 规则匹配后剩余
+字段说明：
+- index: 在原始数据中的索引
+- date: 记账日期
+- amount: 金额
+- direction: 方向(in=收入, out=支出)
+- summary: 摘要（企业记账描述）
+- voucher_no: 凭证号
+- counterparty: 对方单位
+- business_tags: 业务标签（如"原材料采购""押金业务"等）
+- normalized_summary: 归一化摘要
+
 ```json
 {book_json}
 ```
 
-## 银行流水 (bank_items)
+## 银行流水 (bank_items) — 规则匹配后剩余
+字段说明：
+- index: 在原始数据中的索引
+- date: 交易日期
+- amount: 交易金额
+- direction: 方向(in=收入, out=支出)
+- summary: 银行附言/摘要
+- counterparty: 银行记录的收付款人名称
+- extracted_remark: 提取的备注关键词
+
 ```json
 {bank_json}
 ```
 
 ## 匹配规则
-1. 金额必须相同或非常接近（容差±1元）
-2. 方向必须一致（收入对收入，支出对支出）
-3. 摘要/客户名称应有语义关联（如同一学校的不同称呼、代付关系、简称等）
-4. 考虑"代付"场景：银行摘要中的付款人可能是代付方，真实客户在企业账目中
+1. 方向必须一致（in对in, out对out）
+2. 综合判断以下因素（按优先级）：
+   a) 客户名称相似度：简称、全称、别名、代付关系（如"南大食堂"属于"南京大学"）
+   b) 摘要语义关联：业务描述是否指向同一笔交易
+   c) 金额接近程度：作为参考因素，不要求完全相等
+3. 代付场景：银行收付款人可能是代付方，真实客户在企业账目中
+4. 同一客户的多笔小额可能对应一笔大额（拆分付款）
+5. 一笔大额可能对应同一客户的多笔小额（合并付款）
 
 ## 输出要求
 返回一个JSON数组，每个元素包含：
-- book_index: 企业账目索引
-- bank_index: 银行流水索引
-- confidence: 置信度 (0.0-1.0)
-- reason: 匹配原因（简短说明）
+- book_index: 企业账目索引（对应book_items的index字段）
+- bank_index: 银行流水索引（对应bank_items的index字段）
+- confidence: 置信度 (0.0-1.0)，根据匹配证据强度打分
+- reason: 匹配原因（中文说明，如"南大食堂属于南京大学后勤体系，摘要均指向蔬菜采购"）
 
 如果没有找到匹配，返回空数组 []
 只返回JSON数组，不要返回其他内容。"#
@@ -161,6 +186,8 @@ fn build_prompt(book_items: &[BookItemBrief], bank_items: &[BankItemBrief]) -> S
 }
 
 async fn call_api(config: &AIConfig, prompt: &str) -> Result<String, String> {
+    crate::ai_db::log("INFO", "deepseek", &format!("prompt_chars={}, prompt_tokens_est={}", prompt.len(), prompt.len() / 2));
+
     let client = reqwest::Client::new();
     let url = format!("{}/v1/chat/completions", config.base_url);
 
@@ -191,58 +218,200 @@ async fn call_api(config: &AIConfig, prompt: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("DeepSeek API 请求失败: {}", e))?;
 
-    if !response.status().is_success() {
-        let status = response.status();
+    let status = response.status();
+    crate::ai_db::log("INFO", "deepseek", &format!("status={}", status));
+
+    if !status.is_success() {
         let body_text = response.text().await.unwrap_or_default();
+        crate::ai_db::log("ERROR", "deepseek", &format!("http_error: status={}, body={}", status, &body_text[..body_text.len().min(500)]));
         return Err(format!("DeepSeek API 返回错误 {}: {}", status, body_text));
     }
 
-    let resp: ChatResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("解析 DeepSeek 响应失败: {}", e))?;
+    let resp_text = response.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+    crate::ai_db::log("INFO", "deepseek", &format!("response_size={}", resp_text.len()));
 
-    resp.choices
+    let resp: ChatResponse = serde_json::from_str(&resp_text)
+        .map_err(|e| {
+            crate::ai_db::log("ERROR", "deepseek", &format!("serde_error: {}", e));
+            format!("解析 DeepSeek 响应失败: {}", e)
+        })?;
+
+    let content = resp.choices
         .first()
         .map(|c| c.message.content.clone())
-        .ok_or_else(|| "DeepSeek 返回空响应".into())
+        .ok_or_else(|| "DeepSeek 返回空响应".to_string())?;
+
+    crate::ai_db::log("INFO", "deepseek_raw", &content);
+
+    Ok(content)
 }
 
 fn parse_response(response: &str) -> Result<Vec<SemanticMatchResult>, String> {
-    // Try to extract JSON array from response
     let trimmed = response.trim();
 
-    // Try direct parse first
-    if let Ok(results) = serde_json::from_str::<Vec<SemanticMatchResult>>(trimmed) {
-        return Ok(results);
+    // Step 1: 如果是 markdown ```json ... ``` 包裹，先提取
+    let json_str = if let Some(start) = trimmed.find("```json") {
+        let inner = &trimmed[start + 7..];
+        if let Some(end) = inner.find("```") {
+            inner[..end].trim()
+        } else {
+            trimmed
+        }
+    } else if let Some(start) = trimmed.find("```") {
+        let inner = &trimmed[start + 3..];
+        // 跳过语言标识行
+        let content_start = inner.find('\n').map(|p| p + 1).unwrap_or(0);
+        let content = &inner[content_start..];
+        if let Some(end) = content.find("```") {
+            content[..end].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    // Step 2: 尝试直接解析为 JSON 数组
+    if let Ok(results) = serde_json::from_str::<Vec<SemanticMatchResult>>(json_str) {
+        if !results.is_empty() {
+            return Ok(results);
+        }
     }
 
-    // Try to find JSON array in the response
-    if let Some(start) = trimmed.find('[') {
-        if let Some(end) = trimmed.rfind(']') {
-            let json_str = &trimmed[start..=end];
-            if let Ok(results) = serde_json::from_str::<Vec<SemanticMatchResult>>(json_str) {
-                return Ok(results);
+    // Step 3: 尝试解析为 JSON 对象，提取各种可能的 key
+    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(json_str) {
+        // 优先级: matches > recommendations > results > data > items
+        let keys = ["matches", "recommendations", "results", "data", "items"];
+        for key in &keys {
+            if let Some(arr) = obj.get(*key) {
+                if let Some(arr_obj) = arr.as_array() {
+                    if !arr_obj.is_empty() {
+                        if let Ok(results) = serde_json::from_value::<Vec<SemanticMatchResult>>(arr.clone()) {
+                            return Ok(results);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 尝试从嵌套对象中提取 (如 {"data": {"matches": [...]}})
+        if let Some(data) = obj.get("data").and_then(|d| d.as_object()) {
+            for key in &keys {
+                if let Some(arr) = data.get(*key) {
+                    if let Ok(results) = serde_json::from_value::<Vec<SemanticMatchResult>>(arr.clone()) {
+                        if !results.is_empty() {
+                            return Ok(results);
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Try to find JSON object with "matches" or "results" key
-    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Some(arr) = obj
-            .get("matches")
-            .or_else(|| obj.get("results"))
-            .or_else(|| obj.get("recommendations"))
-        {
-            if let Ok(results) = serde_json::from_value::<Vec<SemanticMatchResult>>(arr.clone()) {
-                return Ok(results);
+    // Step 4: 尝试从响应中提取 JSON 数组片段
+    if let Some(start) = json_str.find('[') {
+        if let Some(end) = json_str.rfind(']') {
+            let fragment = &json_str[start..=end];
+            if let Ok(results) = serde_json::from_str::<Vec<SemanticMatchResult>>(fragment) {
+                if !results.is_empty() {
+                    return Ok(results);
+                }
             }
         }
     }
 
-    log::warn!("[DeepSeek] 无法解析响应: {}", &trimmed[..trimmed.len().min(200)]);
+    // Step 5: 记录完整解析失败信息
+    crate::ai_db::log("ERROR", "deepseek_parse", &format!("parse_failed: json_str_len={}, content={}", json_str.len(), &json_str[..json_str.len().min(3000)]));
     Err(format!(
-        "无法解析 DeepSeek 返回的JSON: {}",
-        &trimmed[..trimmed.len().min(200)]
+        "无法解析: {}",
+        &json_str[..json_str.len().min(200)]
     ))
+}
+
+// ═══════════════════════════════════════════════════════
+//  Test Connection
+// ═══════════════════════════════════════════════════════
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TestConnectionResult {
+    pub success: bool,
+    pub model: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+pub async fn test_connection(config: &AIConfig) -> TestConnectionResult {
+    if config.api_key.is_empty() {
+        return TestConnectionResult {
+            success: false,
+            model: None,
+            latency_ms: None,
+            error: Some("API Key 未配置".into()),
+        };
+    }
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", config.base_url);
+
+    let body = serde_json::json!({
+        "model": config.model,
+        "messages": [
+            { "role": "user", "content": "你好" }
+        ],
+        "temperature": 0.1,
+        "max_tokens": 10
+    });
+
+    let start = std::time::Instant::now();
+    let response = match client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", config.api_key))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return TestConnectionResult {
+                success: false,
+                model: None,
+                latency_ms: None,
+                error: Some(format!("请求失败: {}", e)),
+            };
+        }
+    };
+
+    let latency = start.elapsed().as_millis() as u64;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body_text = response.text().await.unwrap_or_default();
+        return TestConnectionResult {
+            success: false,
+            model: None,
+            latency_ms: Some(latency),
+            error: Some(format!("HTTP {}: {}", status, body_text)),
+        };
+    }
+
+    let resp: Result<ChatResponse, _> = response.json().await;
+    match resp {
+        Ok(r) => {
+            let model = config.model.clone();
+            TestConnectionResult {
+                success: true,
+                model: Some(model),
+                latency_ms: Some(latency),
+                error: None,
+            }
+        }
+        Err(e) => TestConnectionResult {
+            success: false,
+            model: None,
+            latency_ms: Some(latency),
+            error: Some(format!("解析响应失败: {}", e)),
+        },
+    }
 }

@@ -20,7 +20,6 @@ mod mouse_hook;
 mod ai_db;
 mod deepseek_client;
 mod ai_match_engine;
-mod ai_test;
 use reconciliation::run_recon;
 use focus_guard::register_radial_hwnd;
 
@@ -430,6 +429,9 @@ pub fn run() {
             ai_match_engine::ai_load_config,
             ai_match_engine::ai_save_config,
             ai_match_engine::ai_get_stats,
+            ai_match_engine::ai_test_connection,
+            ai_match_engine::ai_get_logs,
+            ai_match_engine::ai_write_log,
         ])
         .setup(|app| {
             // ─── 主窗口焦点追踪 + 径向菜单窗口 ────────
