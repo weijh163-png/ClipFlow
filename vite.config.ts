@@ -17,6 +17,7 @@ export default defineConfig({
         'bank-recon': resolve(__dirname, 'bank-recon.html'),
         'clipboard-popup': resolve(__dirname, 'clipboard-popup.html'),
         'invoice-recon': resolve(__dirname, 'invoice-recon.html'),
+        'radial-menu': resolve(__dirname, 'radial-menu.html'),
       }
     }
   }

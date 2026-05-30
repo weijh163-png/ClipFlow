@@ -15,7 +15,9 @@ use base64::Engine;
 mod clipboard_win;
 mod reconciliation;
 mod invoice_db;
+mod focus_guard;
 use reconciliation::run_recon;
+use focus_guard::{register_radial_hwnd, init_foreground_tracker};
 
 type ShortcutMap = Arc<Mutex<HashMap<String, String>>>;
 
@@ -348,6 +350,7 @@ pub fn run() {
             paste_snippet, trigger_screenshot, quit_app,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
             update_global_shortcut, get_shortcut_config, open_clipboard_popup,
+            focus_guard::paste_text,
             // Invoice Recon commands
             invoice_db::init_invoice_db,
             invoice_db::import_invoices,
@@ -366,6 +369,36 @@ pub fn run() {
             invoice_db::parse_bank_file,
         ])
         .setup(|app| {
+            // ─── 主窗口焦点追踪 + 径向菜单窗口 ────────
+            {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    focus_guard::init_foreground_tracker(&main_win);
+                }
+
+                use tauri::WebviewWindowBuilder;
+                use tauri::WebviewUrl;
+                let radial = WebviewWindowBuilder::new(
+                    app,
+                    "radial-menu",
+                    WebviewUrl::App("radial-menu.html".into()),
+                )
+                .title("径向菜单")
+                .inner_size(300.0, 420.0)
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .visible(false)
+                .shadow(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .build()?;
+                #[cfg(target_os = "windows")]
+                {
+                    register_radial_hwnd(&radial);
+                    let _ = radial.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                }
+            }
+
             // ─── 系统托盘 ────────────────────────────
             let h_tray = app.handle().clone();
             let tray_slide_state: Arc<Mutex<SlideState>> = app.state::<Arc<Mutex<SlideState>>>().inner().clone();
