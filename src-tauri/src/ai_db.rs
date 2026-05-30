@@ -295,8 +295,8 @@ pub fn upsert_customer_alias(
     init_ai_db_once();
     let conn = get_ai_conn()?;
     conn.execute(
-        "INSERT INTO customer_aliases (customer, alias, alias_type)
-         VALUES (?1, ?2, ?3)
+        "INSERT INTO customer_aliases (customer, alias, alias_type, hit_count, last_hit_at)
+         VALUES (?1, ?2, ?3, 1, datetime('now','localtime'))
          ON CONFLICT(customer, alias) DO UPDATE SET
            hit_count = hit_count + 1,
            last_hit_at = datetime('now','localtime')",
@@ -423,8 +423,8 @@ pub fn upsert_summary_alias(
     init_ai_db_once();
     let conn = get_ai_conn()?;
     conn.execute(
-        "INSERT INTO summary_aliases (keyword, customer, source, confidence)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO summary_aliases (keyword, customer, source, confidence, hit_count, last_hit_at)
+         VALUES (?1, ?2, ?3, ?4, 1, datetime('now','localtime'))
          ON CONFLICT(keyword, customer) DO UPDATE SET
            hit_count = hit_count + 1,
            confidence = MAX(confidence, ?4),

@@ -20,6 +20,7 @@ mod mouse_hook;
 mod ai_db;
 mod deepseek_client;
 mod ai_match_engine;
+mod ai_test;
 use reconciliation::run_recon;
 use focus_guard::register_radial_hwnd;
 
