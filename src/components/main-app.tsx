@@ -280,6 +280,11 @@ export default function MainApp() {
                 <p onClick={() => setAboutOpen(true)} className="text-[10px] text-muted-foreground/30 text-center cursor-pointer hover:text-muted-foreground/50 transition-colors">
                   关于 {APP_INFO.name}
                 </p>
+                {/* 退出程序 */}
+                <button onClick={() => invoke("quit_app")}
+                  className="w-full text-[11px] text-muted-foreground/40 hover:text-destructive transition-colors py-1">
+                  退出程序
+                </button>
               </div>
             </SheetContent>
           </Sheet>

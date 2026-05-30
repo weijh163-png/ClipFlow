@@ -1,12 +1,36 @@
-import MainApp from './components/main-app'
+import { lazy, Suspense, useEffect } from 'react'
 import { ThemeProvider } from './lib/theme-context'
 import { SettingsProvider } from './lib/settings-context'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+
+const MainApp = lazy(() => import('./components/main-app'))
+
+function LoadingFallback() {
+  return (
+    <div className="h-screen flex flex-col bg-background animate-pulse">
+      <div className="h-9 bg-secondary/50" />
+      <div className="flex-1 p-3 space-y-2">
+        <div className="h-8 bg-secondary/30 rounded-lg" />
+        <div className="h-6 bg-secondary/30 rounded-lg w-2/3" />
+        <div className="h-20 bg-secondary/20 rounded-xl" />
+        <div className="h-20 bg-secondary/20 rounded-xl" />
+      </div>
+      <div className="h-10 bg-secondary/30" />
+    </div>
+  )
+}
 
 export default function App() {
+  useEffect(() => {
+    getCurrentWindow().show().catch(() => {})
+  }, [])
+
   return (
     <ThemeProvider>
       <SettingsProvider>
-        <MainApp />
+        <Suspense fallback={<LoadingFallback />}>
+          <MainApp />
+        </Suspense>
       </SettingsProvider>
     </ThemeProvider>
   )

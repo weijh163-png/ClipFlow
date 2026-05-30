@@ -20,7 +20,8 @@
         "decorations": false,
         "center": true,
         "transparent": true,
-        "skipTaskbar": true
+        "skipTaskbar": true,
+        "visible": false
       }
     ],
     "security": {

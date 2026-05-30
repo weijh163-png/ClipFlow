@@ -264,6 +264,13 @@ async fn delete_snapshot(period: String) -> Result<(), String> {
     }).await.map_err(|e| format!("删除快照异常: {}", e))?
 }
 
+// ─── 退出程序 ──────────────────────────────────────
+
+#[tauri::command]
+fn quit_app() {
+    std::process::exit(0);
+}
+
 // ─── 粘贴到前台窗口 ─────────────────────────────────
 
 #[tauri::command]
@@ -338,7 +345,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             schedule_shutdown, cancel_shutdown,
             set_window_opacity, open_bank_recon, open_invoice_recon,
-            paste_snippet, trigger_screenshot,
+            paste_snippet, trigger_screenshot, quit_app,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
             update_global_shortcut, get_shortcut_config, open_clipboard_popup,
             // Invoice Recon commands
@@ -384,8 +391,25 @@ pub fn run() {
                 .on_tray_icon_event(move |tray, event| {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                         if let Some(w) = tray.app_handle().get_webview_window("main") {
-                            let state = tray_slide_state.clone();
-                            tauri::async_runtime::spawn(async move { slide_window_toggle(&w, &state).await });
+                            if w.is_visible().unwrap_or(false) {
+                                let _ = w.hide();
+                            } else {
+                                // 定位到屏幕右上角，确保完整显示
+                                if let Ok(monitors) = tray.app_handle().primary_monitor() {
+                                    if let Some(m) = monitors {
+                                        let mp = m.position();
+                                        let ms = m.size();
+                                        let win_w = 380;
+                                        let win_h = 650;
+                                        let x = mp.x + ms.width as i32 - win_w - 20;
+                                        let y = mp.y + 40;
+                                        let _ = w.set_position(PhysicalPosition::new(x, y));
+                                    }
+                                }
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
                         }
                     }
                 })
@@ -579,11 +603,7 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    if let Some(w) = window.app_handle().get_webview_window("main") {
-                        let state: tauri::State<'_, Arc<Mutex<SlideState>>> = window.state();
-                        let s = state.inner().clone();
-                        tauri::async_runtime::spawn(async move { slide_window_out(&w, &s).await });
-                    }
+                    let _ = window.hide();
                 }
             }
         })
