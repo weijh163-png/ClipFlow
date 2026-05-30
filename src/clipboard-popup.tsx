@@ -1,13 +1,22 @@
-import { useState, useEffect, useCallback, useMemo } from "react"
+import { useState, useEffect, useCallback, useMemo, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { listen } from "@tauri-apps/api/event"
-import { loadClipboard, saveClipboardItem } from "@/lib/db"
+import { loadClipboard, saveClipboardItem, loadSnippets } from "@/lib/db"
 
-interface ClipItem {
-  id: string; content: string; type: string; timestamp: number; pinned: boolean
-  fileName?: string; fileSize?: number; smartForm?: string
+// ─── 样式常量 ──────────────────────────────────────────
+
+const COLORS = {
+  bg: 'rgba(12,12,15,0.97)', card: 'rgba(255,255,255,0.04)', hover: 'rgba(255,255,255,0.08)',
+  active: 'rgba(100,100,255,0.15)', border: 'rgba(255,255,255,0.06)',
+  text: '#e0e0e0', dim: '#777', dimmer: '#555', accent: '#818cf8',
 }
+const FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif'
+
+// ─── 类型 ──────────────────────────────────────────────
+
+interface ClipItem { id: string; content: string; type: string; timestamp: number; pinned: boolean; fileName?: string; fileSize?: number }
+interface SnippetItem { id: string; title: string; content: string; category?: string; createdAt: number }
 
 function formatTime(date: Date): string {
   const m = Math.floor((Date.now() - date.getTime()) / 60000)
@@ -15,91 +24,163 @@ function formatTime(date: Date): string {
   if (h < 24) return `${h}时`; return date.toLocaleDateString("zh-CN")
 }
 
+// ─── 行组件 ─────────────────────────────────────────────
+
+function ItemRow({ kind, text, time, isActive, onMouseEnter, onClick, onDoubleClick }: {
+  kind: string; text: string; time: string; isActive: boolean
+  onMouseEnter: () => void; onClick: () => void; onDoubleClick: () => void
+}) {
+  return (
+    <div
+      onMouseEnter={onMouseEnter}
+      onClick={onClick}
+      onDoubleClick={onDoubleClick}
+      style={{
+        padding: '7px 12px', margin: '2px 4px', borderRadius: 8,
+        cursor: 'pointer', transition: 'all 0.1s',
+        background: isActive ? COLORS.active : 'transparent',
+        border: isActive ? `1px solid rgba(100,100,255,0.3)` : '1px solid transparent',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span style={{ fontSize: 12, flexShrink: 0 }}>{kind}</span>
+        <span style={{ fontSize: 12, color: COLORS.text, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', lineHeight: 1.5 }}>{text}</span>
+        <span style={{ fontSize: 10, color: COLORS.dimmer, flexShrink: 0, marginLeft: 8 }}>{time}</span>
+      </div>
+    </div>
+  )
+}
+
+// ─── 主组件 ─────────────────────────────────────────────
+
 export default function ClipboardPopup() {
-  const [items, setItems] = useState<ClipItem[]>([])
-  const [hoverIdx, setHoverIdx] = useState(0)
+  const [clips, setClips] = useState<ClipItem[]>([])
+  const [snippets, setSnippets] = useState<SnippetItem[]>([])
+  const [query, setQuery] = useState("")
+  const [activeIdx, setActiveIdx] = useState(0)
+  const searchRef = useRef<HTMLInputElement>(null)
 
-  const persist = useCallback((item: ClipItem) => {
-    saveClipboardItem({ id: item.id, content: item.content, type: item.type, timestamp: item.timestamp, pinned: item.pinned, filePath: (item as any).filePath, fileName: (item as any).fileName, fileSize: (item as any).fileSize, smartForm: (item as any).smartForm }).catch(() => {})
+  // 数据加载
+  useEffect(() => {
+    loadClipboard().then(r => setClips((r || []).slice(0, 20))).catch(() => {})
+    loadSnippets().then(r => setSnippets(r || [])).catch(() => {})
   }, [])
 
-  useEffect(() => { loadClipboard().then(rows => { if (rows.length > 0) setItems(rows.slice(0, 20)) }) }, [])
-
-  const addItem = useCallback((content: string, type: string) => {
-    if (!content.trim()) return
-    const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
-    const item: ClipItem = { id, content, type, timestamp: Date.now(), pinned: false }
-    setItems(prev => [item, ...prev].slice(0, 50))
-    persist(item)
-  }, [persist])
-
+  // 监听实时剪贴板变化
   useEffect(() => {
-    const unlisten = listen<{ type: string; content: string }>("clipboard-change", e => addItem(e.payload.content, e.payload.type))
-    return () => { unlisten.then(f => f()) }
-  }, [addItem])
-
-  const handleClick = async (item: ClipItem) => {
-    if (item.type === "image") {
-      const r = await fetch(item.content); const blob = await r.blob()
-      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
-      try { await invoke("paste_snippet", { content: "" }) } catch (_) {}
-    } else {
-      try { await invoke("paste_snippet", { content: item.content }) } catch (_) {}
-    }
-    getCurrentWindow().hide()
-  }
-
-  // 鼠标离开浮窗 → 自动隐藏
-  const hidePopup = useCallback(() => { getCurrentWindow().hide() }, [])
-
-  // 失焦即隐（点击其他应用）
-  useEffect(() => {
-    const unlisten = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-      if (!focused) setTimeout(() => getCurrentWindow().hide(), 100)
+    const u = listen<{ type: string; content: string }>("clipboard-change", e => {
+      const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
+      setClips(prev => [{ id, content: e.payload.content, type: e.payload.type, timestamp: Date.now(), pinned: false }, ...prev].slice(0, 20))
     })
-    return () => { unlisten.then((f: () => void) => f()) }
+    return () => { u.then(f => f()) }
   }, [])
+
+  // 搜索过滤：clipboard + snippets 统一
+  const items = useMemo(() => {
+    const q = query.toLowerCase()
+    const c = (clips || [])
+      .filter(i => !q || (i.content || '').toLowerCase().includes(q))
+      .slice(0, 20)
+      .map(i => ({ kind: 'clip' as const, id: i.id, text: i.content || '', time: i.timestamp, fileName: i.fileName, type: i.type }))
+    const s = (snippets || [])
+      .filter(i => !q || (i.title || '').toLowerCase().includes(q) || (i.content || '').toLowerCase().includes(q))
+      .slice(0, 10)
+      .map(i => ({ kind: 'snippet' as const, id: i.id, text: `${i.title || ''}: ${(i.content || '').slice(0, 80)}`, time: i.createdAt, category: i.category }))
+    return [...c, ...s].sort((a, b) => (b.time || 0) - (a.time || 0))
+  }, [clips, snippets, query])
+
+  // 选择 → 复制 + 关闭
+  const handleSelect = useCallback(async (item: { kind: string; text: string; id: string }) => {
+    try {
+      const text = item.kind === 'snippet'
+        ? (snippets.find(s => s.id === item.id)?.content || item.text)
+        : item.text
+      await invoke("paste_snippet", { content: text })
+      getCurrentWindow().hide()
+    } catch (e) {
+      console.error('[Popup] paste failed:', e)
+    }
+  }, [snippets])
 
   // 键盘导航
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if (e.key === "ArrowDown") { e.preventDefault(); setHoverIdx(i => Math.min(i + 1, items.length - 1)) }
-      else if (e.key === "ArrowUp") { e.preventDefault(); setHoverIdx(i => Math.max(i - 1, 0)) }
-      else if (e.key === "Enter" && items[hoverIdx]) { handleClick(items[hoverIdx]) }
-      else if (e.key === "Escape") { getCurrentWindow().hide() }
+      if (e.key === 'ArrowDown') { e.preventDefault(); setActiveIdx(i => Math.min(i + 1, items.length - 1)) }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); setActiveIdx(i => Math.max(i - 1, 0)) }
+      else if (e.key === 'Enter' && items[activeIdx]) { handleSelect(items[activeIdx]) }
+      else if (e.key === 'Escape') { getCurrentWindow().hide() }
+      else if (e.ctrlKey && e.key === 'f') { e.preventDefault(); searchRef.current?.focus() }
     }
-    window.addEventListener("keydown", h)
-    return () => window.removeEventListener("keydown", h)
-  }, [items, hoverIdx])
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [items, activeIdx, handleSelect])
 
-  const visibleItems = useMemo(() => items.filter(i => i.type === "text" || i.type === "image" || i.type === "file").slice(0, 20), [items])
+  // 搜索重置激活项
+  useEffect(() => { setActiveIdx(0) }, [query])
+
+  // 自动聚焦搜索框
+  useEffect(() => { searchRef.current?.focus() }, [])
+
+  // 失焦自动隐藏
+  useEffect(() => {
+    const u = getCurrentWindow().onFocusChanged(({ payload: f }) => {
+      if (!f) setTimeout(() => getCurrentWindow().hide(), 120)
+    })
+    return () => { u.then((f: () => void) => f()) }
+  }, [])
 
   return (
-    <div className="h-full flex flex-col bg-card/95 backdrop-blur-md border border-border/30 rounded-xl shadow-2xl overflow-hidden"
-      onMouseLeave={hidePopup}>
-      <div data-tauri-drag-region className="flex items-center justify-between px-3 py-1.5 border-b border-border/20 shrink-0 cursor-move">
-        <span className="text-[10px] text-muted-foreground/60 tracking-wider">剪切板 · {items.length}条</span>
-        <button onClick={() => getCurrentWindow().hide()} className="text-muted-foreground/30 hover:text-muted-foreground text-xs px-1">✕</button>
+    <div style={{
+      width: '100%', height: '100%', display: 'flex', flexDirection: 'column',
+      background: COLORS.bg, backdropFilter: 'blur(24px)', WebkitBackdropFilter: 'blur(24px)',
+      borderRadius: 14, border: `1px solid ${COLORS.border}`,
+      fontFamily: FONT, color: COLORS.text, overflow: 'hidden',
+      boxShadow: '0 12px 40px rgba(0,0,0,0.5)',
+    }}>
+      {/* 搜索栏 */}
+      <div style={{ padding: '10px 12px 8px', borderBottom: `1px solid ${COLORS.border}` }}>
+        <input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)}
+          placeholder="搜索剪贴板 + 短语..."
+          style={{
+            width: '100%', padding: '8px 10px', background: 'rgba(255,255,255,0.05)',
+            border: `1px solid ${COLORS.border}`, borderRadius: 8,
+            color: COLORS.text, fontSize: 13, outline: 'none', fontFamily: FONT,
+          }}
+        />
       </div>
-      <div className="flex-1 overflow-y-auto min-h-0">
-        {visibleItems.map((item, i) => (
-          <div key={item.id}
-            onClick={() => handleClick(item)}
-            onMouseEnter={() => setHoverIdx(i)}
-            className={`px-3 py-2 cursor-pointer border-b border-border/10 transition-colors text-xs leading-relaxed
-              ${i === hoverIdx ? "bg-primary/10" : "hover:bg-secondary/30"}`}>
-            <div className="flex items-center gap-1.5 mb-0.5">
-              <span className="text-[9px] text-muted-foreground/40 shrink-0">
-                {item.type === "image" ? "🖼" : item.type === "file" ? "📄" : "📝"}
-              </span>
-              <span className="text-[10px] text-muted-foreground/50 truncate flex-1">
-                {item.type === "image" ? "图片" : item.type === "file" ? item.fileName : item.content.slice(0, 80).replace(/\n/g, " ")}
-              </span>
-              <span className="text-[9px] text-muted-foreground/30 shrink-0">{formatTime(new Date(item.timestamp))}</span>
-            </div>
+
+      {/* 列表 */}
+      <div style={{ flex: 1, overflowY: 'auto', padding: '4px 0' }}>
+        {items.length === 0 ? (
+          <div style={{ padding: '32px 12px', textAlign: 'center', color: COLORS.dimmer, fontSize: 12 }}>
+            {query ? '无匹配结果' : '暂无记录'}
           </div>
-        ))}
-        {visibleItems.length === 0 && <div className="p-8 text-center text-[10px] text-muted-foreground/30">暂无记录</div>}
+        ) : (
+          items.map((item, i) => (
+            <ItemRow
+              key={`${item.kind}-${item.id}`}
+              kind={item.kind === 'snippet' ? '📎' : '📋'}
+              text={item.text}
+              time={formatTime(new Date(item.time))}
+              isActive={i === activeIdx}
+              onMouseEnter={() => setActiveIdx(i)}
+              onClick={() => handleSelect(item)}
+              onDoubleClick={() => handleSelect(item)}
+            />
+          ))
+        )}
+      </div>
+
+      {/* 底部提示 */}
+      <div style={{
+        padding: '6px 12px', borderTop: `1px solid ${COLORS.border}`,
+        display: 'flex', justifyContent: 'center', gap: 16,
+        fontSize: 10, color: COLORS.dimmer,
+      }}>
+        <span>↑↓ 导航</span>
+        <span>Enter 粘贴</span>
+        <span>Esc 关闭</span>
+        <span>Ctrl+F 搜索</span>
       </div>
     </div>
   )
