@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from "react"
 import { listen } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { invoke } from "@tauri-apps/api/core"
+import { loadClipboard, loadSnippets } from "./lib/db"
 
 // ─── 类型 ──────────────────────────────────────────────
 
@@ -42,18 +43,13 @@ export default function RadialMenu() {
 
   useEffect(() => { selectedItemIdRef.current = selectedItemId }, [selectedItemId])
 
-  // ─── 数据加载（通过 invoke 读 Rust 后端） ──────────
+  // ─── 数据加载（通过 Tauri SQL 插件读 SQLite） ──────────
 
   const refreshClipboard = useCallback(async () => {
     try {
-      const rows: any[] = await invoke("get_clipboard_records", { limit: 200 })
-      const items: ClipItem[] = (rows || []).map((r: any) => ({
-        id: r.id, content: r.content || "", type: r.type || "text",
-        timestamp: r.created_at || Date.now(), pinned: !!r.pinned,
-        fileName: r.file_name, fileSize: r.file_size, smartForm: r.smart_form,
-      }))
-      console.log("[RadialMenu] clipboard count:", items.length)
-      setClipboardItems(items)
+      const rows: ClipItem[] = await loadClipboard()
+      console.log("[RadialMenu] clipboard count:", rows.length)
+      setClipboardItems(rows)
     } catch (e) {
       console.error("[RadialMenu] clipboard load failed:", e)
     }
@@ -61,13 +57,9 @@ export default function RadialMenu() {
 
   const refreshSnippets = useCallback(async () => {
     try {
-      const rows: any[] = await invoke("get_phrases", { groupId: null })
-      const items: SnippetItem[] = (rows || []).map((r: any) => ({
-        id: r.id, title: r.title || "", content: r.content || "",
-        category: r.category, createdAt: r.created_at || Date.now(),
-      }))
-      console.log("[RadialMenu] snippets count:", items.length)
-      setSnippets(items)
+      const rows: SnippetItem[] = await loadSnippets()
+      console.log("[RadialMenu] snippets count:", rows.length)
+      setSnippets(rows)
     } catch (e) {
       console.error("[RadialMenu] snippets load failed:", e)
     }
