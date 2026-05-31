@@ -99,9 +99,69 @@ fn is_summary_pattern(s: &str) -> bool {
     kw.iter().any(|k| s.contains(k))
 }
 
+// ─── 三层流水线式预处理 ────────────────────────────
+
+/// RowNormalize: 消灭脏数据差异
+fn normalize_row(row: &[String]) -> String {
+    row.join("").replace(" ", "").replace("\t", "")
+}
+
+/// RowType: 结构识别
+enum RowType {
+    Data,
+    Header,
+    Footer,
+}
+
+/// RowClassifier: 替代 is_noise 的核心判断逻辑
+fn classify_row(line: &str) -> RowType {
+    let l = line;
+
+    // Footer（必须优先判断）
+    if l == "合计"
+        || l == "小计"
+        || l == "期初数"
+        || l.contains("本页小计")
+        || l.contains("承前页")
+        || l.contains("过次页")
+        || l.contains("期初余额")
+        || l.contains("期末余额")
+        || l.contains("本年累计")
+        || l.contains("本月合计")
+        || l.contains("本月小计")
+        || l.contains("累计")
+    {
+        return RowType::Footer;
+    }
+
+    // Header
+    if l.contains("查询条件")
+        || l.contains("制表人")
+        || l.contains("打印日期")
+        || l.contains("科目代码")
+    {
+        return RowType::Header;
+    }
+
+    RowType::Data
+}
+
+/// RowFilterPolicy: 策略决策
+fn should_filter(row_type: &RowType) -> bool {
+    match row_type {
+        RowType::Header => true,
+        RowType::Footer => true,
+        RowType::Data => false,
+    }
+}
+
+/// is_noise: 纯调度函数（唯一入口）
 fn is_noise(row: &[String]) -> bool {
-    let line = row.join("");
-    line.is_empty() || ["期初数","期初余额","期末余额","本年累计","本月合计","本月小计","累计","合计","小计","本页小计","承前页","过次页","查询条件","制表人","打印日期","科目代码"].iter().any(|k| line.contains(k))
+    if row.iter().all(|c| c.trim().is_empty()) { return true; }
+    let line = normalize_row(row);
+    if line.is_empty() { return true; }
+    let row_type = classify_row(&line);
+    should_filter(&row_type)
 }
 
 // ═══════════════════════════════════════════════════════
