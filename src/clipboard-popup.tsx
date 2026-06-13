@@ -35,6 +35,7 @@ interface PopupItem {
 const FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif'
 const THEME_NAMES = ["light", "metal", "fresh", "sunny", "sand", "bailu", "forest", "transparent"] as const
 type ThemeName = (typeof THEME_NAMES)[number]
+const DEFAULT_POPUP_THEME: ThemeName = "light"
 
 interface PopupPalette {
   panel: string
@@ -167,11 +168,7 @@ const PALETTES: Record<ThemeName, PopupPalette> = {
 }
 
 function readTheme(): ThemeName {
-  try {
-    const saved = localStorage.getItem("app-theme")
-    if (THEME_NAMES.includes(saved as ThemeName)) return saved as ThemeName
-  } catch (_) {}
-  return "light"
+  return DEFAULT_POPUP_THEME
 }
 
 function formatTime(ts: number) {

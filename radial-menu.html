@@ -80,12 +80,12 @@
     }
     .radial-menu-popup {
       width: 100%; height: 100%; display: flex; flex-direction: column;
-      background: rgba(15, 15, 18, 0.94);
+      background: rgba(248, 249, 251, 0.96);
       backdrop-filter: blur(28px) saturate(160%);
       -webkit-backdrop-filter: blur(28px) saturate(160%);
-      border-radius: 14px; border: 0.5px solid rgba(255,255,255,0.08);
-      box-shadow: 0 20px 60px rgba(0,0,0,0.5), inset 0 0.5px 0 rgba(255,255,255,0.06);
-      overflow: hidden; color: #e7e7ea;
+      border-radius: 14px; border: 0.5px solid rgba(26, 31, 42, 0.10);
+      box-shadow: 0 20px 52px rgba(22, 27, 38, 0.18), inset 0 0.5px 0 rgba(255,255,255,0.74);
+      overflow: hidden; color: rgba(31, 35, 45, 0.86);
       animation: radialIn 0.16s cubic-bezier(0.22, 1, 0.36, 1);
     }
     @keyframes radialIn {
@@ -98,29 +98,29 @@
     .radial-menu-nav-tab {
       flex: 1; position: relative; overflow: hidden;
       padding: 7px 8px; border: none; border-radius: 8px;
-      background: rgba(255,255,255,0.035); color: rgba(255,255,255,0.52);
+      background: rgba(31, 35, 45, 0.07); color: rgba(31, 35, 45, 0.56);
       font-size: 12px; font-weight: 600; cursor: pointer;
       transition: background 0.15s, color 0.15s;
     }
     .radial-menu-nav-tab.active {
-      background: rgba(81, 104, 255, 0.18); color: #a7b4ff;
+      background: rgba(31, 35, 45, 0.12); color: rgba(20, 24, 32, 0.96);
     }
     .radial-menu-categories {
       display: flex; gap: 6px; padding: 8px 9px;
       overflow-x: auto; overflow-y: hidden; flex-shrink: 0;
-      border-bottom: 0.5px solid rgba(255,255,255,0.06);
+      border-bottom: 0.5px solid rgba(26, 31, 42, 0.10);
     }
     .radial-menu-categories::-webkit-scrollbar { height: 0; }
     .radial-menu-category-chip {
       flex-shrink: 0; position: relative; overflow: hidden;
       padding: 4px 10px; border-radius: 6px;
-      border: 0.5px solid rgba(255,255,255,0.08);
-      background: rgba(255,255,255,0.045); color: rgba(255,255,255,0.56);
+      border: 0.5px solid rgba(26, 31, 42, 0.10);
+      background: rgba(255,255,255,0.72); color: rgba(31, 35, 45, 0.64);
       font-size: 11px; cursor: pointer; white-space: nowrap;
     }
     .radial-menu-category-chip.active {
-      background: rgba(255,255,255,0.14); color: #fff;
-      border-color: rgba(255,255,255,0.18);
+      background: rgba(31, 35, 45, 0.10); color: rgba(20, 24, 32, 0.96);
+      border-color: rgba(31, 35, 45, 0.18);
     }
     .radial-menu-list {
       flex: 1; overflow-y: auto; overflow-x: hidden;
@@ -128,37 +128,37 @@
     }
     .radial-menu-list::-webkit-scrollbar { width: 4px; }
     .radial-menu-list::-webkit-scrollbar-track { background: transparent; }
-    .radial-menu-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 2px; }
+    .radial-menu-list::-webkit-scrollbar-thumb { background: rgba(31, 35, 45, 0.16); border-radius: 2px; }
     .radial-menu-item {
       display: flex; flex-direction: column; gap: 4px;
       padding: 8px 10px; margin-bottom: 3px; border-radius: 8px;
       cursor: pointer; transition: background 0.12s, transform 0.12s;
     }
     .radial-menu-item.selected {
-      background: rgba(81, 104, 255, 0.20);
+      background: rgba(31, 35, 45, 0.08);
       transform: scale(1.01);
     }
     .radial-menu-item-text {
-      font-size: 12px; color: rgba(255,255,255,0.86);
+      font-size: 12px; color: rgba(31, 35, 45, 0.84);
       line-height: 1.42; word-break: break-all;
       display: -webkit-box; -webkit-line-clamp: 3;
       -webkit-box-orient: vertical; overflow: hidden;
     }
-    .radial-menu-item.selected .radial-menu-item-text { color: #fff; }
+    .radial-menu-item.selected .radial-menu-item-text { color: rgba(20, 24, 32, 0.96); }
     .radial-menu-item-time {
-      font-size: 10px; color: rgba(255,255,255,0.34);
+      font-size: 10px; color: rgba(72, 78, 92, 0.54);
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
     .radial-menu-empty {
       display: flex; align-items: center; justify-content: center;
-      height: 100%; color: rgba(255,255,255,0.28); font-size: 13px;
+      height: 100%; color: rgba(72, 78, 92, 0.52); font-size: 13px;
     }
     .hover-progress-track {
       position: absolute; left: 0; right: 0; bottom: 0;
-      height: 2px; background: rgba(255,255,255,0.08); overflow: hidden;
+      height: 2px; background: rgba(31, 35, 45, 0.10); overflow: hidden;
     }
     .hover-progress-bar {
-      display: block; height: 100%; background: rgba(255,255,255,0.68);
+      display: block; height: 100%; background: rgba(31, 35, 45, 0.58);
       transition: width 40ms linear;
     }
   </style>
