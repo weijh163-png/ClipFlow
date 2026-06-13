@@ -21,11 +21,58 @@ mod ai_db;
 mod deepseek_client;
 mod ai_match_engine;
 use reconciliation::run_recon;
-use focus_guard::register_radial_hwnd;
+use focus_guard::{register_clipboard_popup_hwnd, register_radial_hwnd, show_clipboard_popup_window};
 
 type ShortcutMap = Arc<Mutex<HashMap<String, String>>>;
 
 const SINGLE_INSTANCE_PORT: u16 = 19876;
+const CLIPBOARD_POPUP_WIDTH: i32 = 320;
+const CLIPBOARD_POPUP_HEIGHT: i32 = 420;
+const POPUP_CURSOR_MARGIN: i32 = 8;
+
+fn popup_position_near_cursor(
+    app: &tauri::AppHandle,
+    cursor_x: i32,
+    cursor_y: i32,
+    popup_w: i32,
+    popup_h: i32,
+) -> PhysicalPosition<i32> {
+    let monitor = app.available_monitors().ok().and_then(|monitors| {
+        monitors
+            .into_iter()
+            .find(|m| {
+                let p = m.position();
+                let s = m.size();
+                cursor_x >= p.x
+                    && cursor_x < p.x + s.width as i32
+                    && cursor_y >= p.y
+                    && cursor_y < p.y + s.height as i32
+            })
+    }).or_else(|| app.primary_monitor().ok().flatten());
+
+    let (left, top, right, bottom) = if let Some(m) = monitor {
+        let p = m.position();
+        let s = m.size();
+        (p.x, p.y, p.x + s.width as i32, p.y + s.height as i32)
+    } else {
+        (0, 0, 1920, 1080)
+    };
+
+    let mut x = if cursor_x + POPUP_CURSOR_MARGIN + popup_w > right {
+        cursor_x - POPUP_CURSOR_MARGIN - popup_w
+    } else {
+        cursor_x + POPUP_CURSOR_MARGIN
+    };
+    let mut y = if cursor_y + POPUP_CURSOR_MARGIN + popup_h > bottom {
+        cursor_y - POPUP_CURSOR_MARGIN - popup_h
+    } else {
+        cursor_y + POPUP_CURSOR_MARGIN
+    };
+
+    x = x.clamp(left, (right - popup_w).max(left));
+    y = y.clamp(top, (bottom - popup_h).max(top));
+    PhysicalPosition::new(x, y)
+}
 
 // QQ 风格侧滑状态
 #[derive(Clone, Default)]
@@ -155,14 +202,10 @@ fn cancel_shutdown() -> Result<(), String> {
 
 // ─── 剪贴板浮窗（Copy Creator 灵魂：快捷键调出+鼠标离开自动隐藏） ──
 
-#[tauri::command]
-async fn open_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
+pub(crate) async fn show_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
     let label = "clipboard-popup";
-    if let Some(w) = app.get_webview_window(label) {
-        let _ = w.show();
-        let _ = w.set_focus();
-        return Ok(());
-    }
+    focus_guard::save_foreground_window();
+
     // 获取光标位置
     #[cfg(windows)]
     let (cx, cy) = {
@@ -176,12 +219,52 @@ async fn open_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(not(windows))]
     let (cx, cy) = (100, 100);
 
-    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("clipboard-popup.html".into()))
-        .title("剪切板").inner_size(320.0, 420.0)
-        .position(cx as f64 - 160.0, cy as f64 - 30.0)
+    let pos = popup_position_near_cursor(
+        &app,
+        cx,
+        cy,
+        CLIPBOARD_POPUP_WIDTH,
+        CLIPBOARD_POPUP_HEIGHT,
+    );
+
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = w.set_position(pos);
+        show_clipboard_popup_window(&w);
+        let _ = w.emit("clipboard-popup-open", ());
+        return Ok(());
+    }
+
+    let popup = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("clipboard-popup.html".into()))
+        .title("剪切板").inner_size(CLIPBOARD_POPUP_WIDTH as f64, CLIPBOARD_POPUP_HEIGHT as f64)
+        .position(pos.x as f64, pos.y as f64)
         .decorations(false).always_on_top(true).skip_taskbar(true).resizable(false)
-        .visible(true).transparent(true)
+        .shadow(false)
+        .visible(false).transparent(true)
         .build().map_err(|e| format!("{}", e))?;
+    #[cfg(target_os = "windows")]
+    {
+        register_clipboard_popup_hwnd(&popup);
+        let _ = popup.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+    }
+    show_clipboard_popup_window(&popup);
+    let _ = popup.emit("clipboard-popup-open", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
+    show_clipboard_popup(app).await
+}
+
+#[tauri::command]
+fn hide_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
+    focus_guard::hide_clipboard_popup_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_radial_menu(app: tauri::AppHandle) -> Result<(), String> {
+    focus_guard::hide_radial_menu_window(&app);
     Ok(())
 }
 
@@ -279,13 +362,42 @@ fn quit_app() {
 
 // ─── 剪贴板 + 短语查询（径向菜单浮窗使用） ──────────
 
+fn open_efficiency_db(app: &tauri::AppHandle) -> Result<rusqlite::Connection, String> {
+    let db_path = app.path().app_data_dir().map_err(|e| format!("数据目录: {}", e))?;
+    std::fs::create_dir_all(&db_path).map_err(|e| format!("创建数据目录: {}", e))?;
+    let db_file = db_path.join("efficiency.db");
+    let conn = rusqlite::Connection::open(&db_file).map_err(|e| format!("打开数据库: {}", e))?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS clipboard_items (
+            id TEXT PRIMARY KEY, content TEXT NOT NULL, type TEXT NOT NULL,
+            timestamp INTEGER NOT NULL, pinned INTEGER DEFAULT 0,
+            file_path TEXT, file_name TEXT, file_size INTEGER, smart_form TEXT
+        )",
+        [],
+    ).map_err(|e| format!("初始化剪贴板表: {}", e))?;
+    for (col, ty) in [
+        ("file_path", "TEXT"),
+        ("file_name", "TEXT"),
+        ("file_size", "INTEGER"),
+        ("smart_form", "TEXT"),
+    ] {
+        let _ = conn.execute(&format!("ALTER TABLE clipboard_items ADD COLUMN {} {}", col, ty), []);
+    }
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS snippets (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL,
+            category TEXT, created_at INTEGER NOT NULL
+        )",
+        [],
+    ).map_err(|e| format!("初始化短语表: {}", e))?;
+    let _ = conn.execute("ALTER TABLE snippets ADD COLUMN category TEXT", []);
+    Ok(conn)
+}
+
 #[tauri::command]
 async fn get_clipboard_records(app: tauri::AppHandle, limit: Option<u32>) -> Result<Vec<serde_json::Value>, String> {
     let limit = limit.unwrap_or(200);
-    // 通过 Tauri SQL 插件查询
-    let db_path = app.path().app_data_dir().map_err(|e| format!("数据目录: {}", e))?;
-    let db_file = db_path.join("efficiency.db");
-    let conn = rusqlite::Connection::open(&db_file).map_err(|e| format!("打开数据库: {}", e))?;
+    let conn = open_efficiency_db(&app)?;
     let mut stmt = conn.prepare("SELECT id, content, type, timestamp, pinned, file_path, file_name, file_size, smart_form FROM clipboard_items ORDER BY timestamp DESC LIMIT ?1")
         .map_err(|e| format!("查询: {}", e))?;
     let rows = stmt.query_map(rusqlite::params![limit], |row| {
@@ -308,9 +420,7 @@ async fn get_clipboard_records(app: tauri::AppHandle, limit: Option<u32>) -> Res
 
 #[tauri::command]
 async fn get_all_snippets(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
-    let db_path = app.path().app_data_dir().map_err(|e| format!("数据目录: {}", e))?;
-    let db_file = db_path.join("efficiency.db");
-    let conn = rusqlite::Connection::open(&db_file).map_err(|e| format!("打开数据库: {}", e))?;
+    let conn = open_efficiency_db(&app)?;
     let mut stmt = conn.prepare("SELECT id, title, content, category, created_at FROM snippets ORDER BY created_at DESC")
         .map_err(|e| format!("查询: {}", e))?;
     let rows = stmt.query_map([], |row| {
@@ -330,15 +440,12 @@ async fn get_all_snippets(app: tauri::AppHandle) -> Result<Vec<serde_json::Value
 // ─── 粘贴到前台窗口 ─────────────────────────────────
 
 #[tauri::command]
-fn paste_snippet(content: String) -> Result<(), String> {
-    if !content.is_empty() {
-        let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard: {}", e))?;
-        clipboard.set_text(content).map_err(|e| format!("set_text: {}", e))?;
-        drop(clipboard);
+fn paste_snippet(app: tauri::AppHandle, content: String) -> Result<(), String> {
+    if content.is_empty() {
+        focus_guard::paste_existing_clipboard(app)
+    } else {
+        focus_guard::paste_text(app, content)
     }
-    #[cfg(windows)]
-    clipboard_win::simulate_paste();
-    Ok(())
 }
 
 // ─── 动态快捷键更新 ─────────────────────────────────
@@ -394,6 +501,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_sql::Builder::default().build())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
@@ -403,8 +511,8 @@ pub fn run() {
             set_window_opacity, open_bank_recon, open_invoice_recon,
             paste_snippet, trigger_screenshot, quit_app,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
-            update_global_shortcut, get_shortcut_config, open_clipboard_popup,
-            focus_guard::paste_text,
+            update_global_shortcut, get_shortcut_config, open_clipboard_popup, hide_clipboard_popup, hide_radial_menu,
+            focus_guard::paste_text, focus_guard::paste_existing_clipboard,
             get_clipboard_records, get_all_snippets,
             // Invoice Recon commands
             invoice_db::init_invoice_db,
@@ -464,6 +572,35 @@ pub fn run() {
                     register_radial_hwnd(&radial);
                     let _ = radial.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
                 }
+                focus_guard::hide_radial_menu_window(app.handle());
+
+                let clipboard_popup = WebviewWindowBuilder::new(
+                    app,
+                    "clipboard-popup",
+                    WebviewUrl::App("clipboard-popup.html".into()),
+                )
+                .title("剪切板")
+                .inner_size(CLIPBOARD_POPUP_WIDTH as f64, CLIPBOARD_POPUP_HEIGHT as f64)
+                .position(-32000.0, -32000.0)
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .visible(false)
+                .shadow(false)
+                .skip_taskbar(true)
+                .resizable(false)
+                .build()?;
+                #[cfg(target_os = "windows")]
+                {
+                    register_clipboard_popup_hwnd(&clipboard_popup);
+                    let _ = clipboard_popup.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                }
+                focus_guard::hide_clipboard_popup_window(app.handle());
+                let hide_clipboard_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    focus_guard::hide_clipboard_popup_window(&hide_clipboard_handle);
+                });
             }
 
             // ─── 系统托盘 ────────────────────────────
@@ -563,16 +700,25 @@ pub fn run() {
                             if event.state != ShortcutState::Pressed { return; }
                             let pressed = shortcut.to_string();
                             let cfg = config.lock().unwrap();
+                            let normalize_shortcut = |s: &str| {
+                                s.replace("Control", "Ctrl")
+                                    .replace(' ', "")
+                                    .to_ascii_lowercase()
+                            };
+                            let pressed = normalize_shortcut(&pressed);
+                            let toggle_shortcut = normalize_shortcut(&cfg["toggle"]);
+                            let screenshot_shortcut = normalize_shortcut(&cfg["screenshot"]);
+                            let clipboard_shortcut = normalize_shortcut(&cfg["clipboard"]);
 
-                            if pressed == cfg["toggle"] {
+                            if pressed == toggle_shortcut {
                                 if let Some(w) = hk_app2.get_webview_window("main") {
                                     let state = hk_slide.clone();
                                     tauri::async_runtime::spawn(async move { slide_window_toggle(&w, &state).await });
                                 }
-                            } else if pressed == cfg["screenshot"] {
+                            } else if pressed == screenshot_shortcut {
                                 #[cfg(windows)]
                                 clipboard_win::trigger_native_screenshot();
-                            } else if pressed == cfg["clipboard"] {
+                            } else if pressed == clipboard_shortcut {
                                 let app_clone = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let _ = open_clipboard_popup(app_clone).await;
@@ -607,6 +753,10 @@ pub fn run() {
                     };
                     if !woke {
                         thread::sleep(Duration::from_millis(if idle_count > 30 { 5000 } else { 2000 }));
+                    }
+
+                    if focus_guard::PASTING.load(Ordering::SeqCst) {
+                        continue;
                     }
 
                     // ── Phase 1: Windows 原生文件复制（CF_HDROP） ──

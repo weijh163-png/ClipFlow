@@ -1,201 +1,497 @@
-import { useEffect, useRef, useState, useCallback } from "react"
-import { listen } from "@tauri-apps/api/event"
-import { getCurrentWindow } from "@tauri-apps/api/window"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import ReactDOM from "react-dom/client"
 import { invoke } from "@tauri-apps/api/core"
-
-// ─── 类型 ──────────────────────────────────────────────
-
-interface ClipItem {
-  id: string; content: string; type: string; timestamp: number; pinned: boolean
-  fileName?: string; fileSize?: number
-}
-interface SnippetItem {
-  id: string; title: string; content: string; category?: string; createdAt: number
-}
+import { listen, type UnlistenFn } from "@tauri-apps/api/event"
 
 type TabKey = "clipboard" | "snippets"
-const MAX = 200
+type ClipCategory = "all" | "text" | "image" | "file" | "form"
 
-// ─── 工具 ──────────────────────────────────────────────
-
-function fmtTime(ts: number): string {
-  const m = Math.floor((Date.now() - ts) / 60000)
-  if (m < 1) return "刚刚"; if (m < 60) return `${m}分`; const h = Math.floor(m / 60)
-  if (h < 24) return `${h}时`; return new Date(ts).toLocaleDateString("zh-CN")
+interface RawClip {
+  id: string
+  content: string
+  type: string
+  timestamp: number
+  pinned?: boolean
+  file_path?: string | null
+  file_name?: string | null
+  file_size?: number | null
+  smart_form?: string | null
 }
 
-// ─── 组件 ──────────────────────────────────────────────
+interface RawSnippet {
+  id: string
+  title: string
+  content: string
+  category?: string | null
+  created_at: number
+}
 
-export default function RadialMenu() {
-  const [tab, setTab] = useState<TabKey>("clipboard")
-  const [idx, setIdx] = useState(0)
-  const [clips, setClips] = useState<ClipItem[]>([])
-  const [snips, setSnips] = useState<SnippetItem[]>([])
-  const [q, setQ] = useState("")
-  const searchRef = useRef<HTMLInputElement>(null)
-  const isDown = useRef(false)
-  const idxRef = useRef(0)
-  const tabRef = useRef<TabKey>("clipboard")
-  idxRef.current = idx
-  tabRef.current = tab
+interface MenuItem {
+  id: string
+  source: TabKey
+  type: string
+  title?: string
+  content: string
+  display: string
+  timestamp: number
+  category?: string
+}
 
-  // ─── 数据加载（invoke Rust 命令，绕过独立窗口 SQL 插件） ───
+async function hideRadialMenu() {
+  await invoke("hide_radial_menu").catch(() => {})
+}
 
-  const reload = useCallback(async () => {
+interface HoverSwitchState {
+  progressKey: string | null
+  progress: number
+  handleEnter: (key: string) => void
+  handleLeave: () => void
+}
+
+const HOVER_DELAY_MS = 450
+const MAX_ITEMS = 80
+
+function formatTime(ts: number) {
+  const date = new Date(ts)
+  const diff = Date.now() - date.getTime()
+  const minutes = Math.floor(diff / 60000)
+  if (minutes < 1) return "刚刚"
+  if (minutes < 60) return `${minutes} 分钟前`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours} 小时前`
+  return `${date.getMonth() + 1}/${date.getDate()} ${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}`
+}
+
+function normalizeClipType(type: string): ClipCategory {
+  if (type === "image") return "image"
+  if (type === "file" || type === "files") return "file"
+  if (type === "form") return "form"
+  return "text"
+}
+
+function makeClipDisplay(item: RawClip) {
+  const type = normalizeClipType(item.type)
+  if (type === "image") return "[图片]"
+  if (type === "file") return item.file_name || item.content.split(/[\\/]/).pop() || item.content
+  if (type === "form") return item.content.slice(0, 240)
+  return item.content
+}
+
+function useHoverSwitch(onSwitch: (key: string) => void, delayMs = HOVER_DELAY_MS): HoverSwitchState {
+  const onSwitchRef = useRef(onSwitch)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [progressKey, setProgressKey] = useState<string | null>(null)
+  const [progress, setProgress] = useState(0)
+
+  onSwitchRef.current = onSwitch
+
+  const clearTimers = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    if (intervalRef.current) {
+      clearInterval(intervalRef.current)
+      intervalRef.current = null
+    }
+  }, [])
+
+  const handleEnter = useCallback((key: string) => {
+    clearTimers()
+    setProgressKey(key)
+    setProgress(0)
+
+    const start = Date.now()
+    intervalRef.current = setInterval(() => {
+      setProgress(Math.min((Date.now() - start) / delayMs, 1))
+    }, 40)
+
+    timerRef.current = setTimeout(() => {
+      clearTimers()
+      setProgressKey(null)
+      setProgress(0)
+      onSwitchRef.current(key)
+    }, delayMs)
+  }, [clearTimers, delayMs])
+
+  const handleLeave = useCallback(() => {
+    clearTimers()
+    setProgressKey(null)
+    setProgress(0)
+  }, [clearTimers])
+
+  useEffect(() => clearTimers, [clearTimers])
+
+  return { progressKey, progress, handleEnter, handleLeave }
+}
+
+function HoverProgress({ progress }: { progress: number }) {
+  return (
+    <span className="hover-progress-track">
+      <span className="hover-progress-bar" style={{ width: `${Math.round(progress * 100)}%` }} />
+    </span>
+  )
+}
+
+async function writeImageDataUrlToClipboard(dataUrl: string) {
+  if (!dataUrl.startsWith("data:image/") || !("ClipboardItem" in window) || !navigator.clipboard?.write) return false
+  const blob = await (await fetch(dataUrl)).blob()
+  await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
+  return true
+}
+
+async function pasteMenuItem(item: MenuItem) {
+  if (item.type === "image") {
     try {
-      const rows: any[] = await invoke("get_clipboard_records", { limit: MAX })
-      const items: ClipItem[] = (rows || []).map((r: any) => ({
-        id: String(r.id), content: String(r.content || ""), type: String(r.type || "text"),
-        timestamp: Number(r.timestamp || r.created_at || Date.now()), pinned: !!r.pinned,
-        fileName: r.file_name || r.fileName, fileSize: r.file_size || r.fileSize,
-      }))
-      setClips(items)
-    } catch (e) { console.error("[RadialMenu] clips failed:", e) }
-    try {
-      const rows: any[] = await invoke("get_all_snippets")
-      setSnips((rows || []).map((r: any) => ({
-        id: String(r.id), title: String(r.title || ""), content: String(r.content || ""),
-        category: r.category, createdAt: Number(r.created_at || Date.now()),
-      })))
-    } catch (e) { console.error("[RadialMenu] snips failed:", e) }
+      if (await writeImageDataUrlToClipboard(item.content)) {
+        await invoke("paste_snippet", { content: "" })
+        return
+      }
+    } catch (error) {
+      console.warn("[RadialMenu] image clipboard write failed:", error)
+    }
+  }
+  await invoke("paste_snippet", { content: item.content })
+}
+
+function RadialMenu() {
+  const [visible, setVisible] = useState(false)
+  const [clips, setClips] = useState<RawClip[]>([])
+  const [snippets, setSnippets] = useState<RawSnippet[]>([])
+  const [activeTab, setActiveTab] = useState<TabKey>("clipboard")
+  const [clipCategory, setClipCategory] = useState<ClipCategory>("all")
+  const [snippetCategory, setSnippetCategory] = useState("all")
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
+
+  const visibleRef = useRef(false)
+  const rightDownRef = useRef(false)
+  const selectedItemIdRef = useRef<string | null>(null)
+  const activeTabRef = useRef<TabKey>("clipboard")
+  const clipCategoryRef = useRef<ClipCategory>("all")
+  const snippetCategoryRef = useRef("all")
+  const showTimestampRef = useRef(0)
+  const itemsRef = useRef<MenuItem[]>([])
+
+  useEffect(() => { visibleRef.current = visible }, [visible])
+  useEffect(() => { selectedItemIdRef.current = selectedItemId }, [selectedItemId])
+  useEffect(() => { activeTabRef.current = activeTab }, [activeTab])
+  useEffect(() => { clipCategoryRef.current = clipCategory }, [clipCategory])
+  useEffect(() => { snippetCategoryRef.current = snippetCategory }, [snippetCategory])
+
+  const loadData = useCallback(async () => {
+    const [clipRows, snippetRows] = await Promise.all([
+      invoke<RawClip[]>("get_clipboard_records", { limit: 200 }).catch(() => []),
+      invoke<RawSnippet[]>("get_all_snippets").catch(() => []),
+    ])
+    setClips(clipRows)
+    setSnippets(snippetRows)
   }, [])
 
   useEffect(() => {
-    reload()
-    const iv = setInterval(reload, 3000)
-    return () => clearInterval(iv)
-  }, [reload])
+    loadData()
+    const unlisten = listen<{ type: string; content: string }>("clipboard-change", (event) => {
+      const payload = event.payload
+      if (!payload?.content) return
+      const item: RawClip = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        content: payload.content,
+        type: payload.type === "files" ? "file" : payload.type,
+        timestamp: Date.now(),
+      }
+      setClips((prev) => [item, ...prev.filter((p) => p.content !== item.content)].slice(0, 200))
+    })
+    return () => { unlisten.then((fn) => fn()) }
+  }, [loadData])
 
-  // ─── 事件监听（只用于交互，不控制 visible） ──────
+  const handleTabSwitch = useCallback((key: string) => {
+    const tab = key as TabKey
+    setActiveTab(tab)
+    activeTabRef.current = tab
+    setSelectedItemId(null)
+    selectedItemIdRef.current = null
+  }, [])
+
+  const handleCategorySwitch = useCallback((key: string) => {
+    if (activeTabRef.current === "clipboard") {
+      const category = key as ClipCategory
+      setClipCategory(category)
+      clipCategoryRef.current = category
+    } else {
+      setSnippetCategory(key)
+      snippetCategoryRef.current = key
+    }
+    setSelectedItemId(null)
+    selectedItemIdRef.current = null
+  }, [])
+
+  const navSwitch = useHoverSwitch(handleTabSwitch)
+  const categorySwitch = useHoverSwitch(handleCategorySwitch)
+  const navEnterRef = useRef(navSwitch.handleEnter)
+  const navLeaveRef = useRef(navSwitch.handleLeave)
+  const categoryEnterRef = useRef(categorySwitch.handleEnter)
+  const categoryLeaveRef = useRef(categorySwitch.handleLeave)
+
+  navEnterRef.current = navSwitch.handleEnter
+  navLeaveRef.current = navSwitch.handleLeave
+  categoryEnterRef.current = categorySwitch.handleEnter
+  categoryLeaveRef.current = categorySwitch.handleLeave
+
+  const resetState = useCallback(() => {
+    rightDownRef.current = false
+    visibleRef.current = false
+    setVisible(false)
+    setSelectedItemId(null)
+    selectedItemIdRef.current = null
+    navLeaveRef.current()
+    categoryLeaveRef.current()
+  }, [])
+
+  const updateHoverFromPoint = useCallback((x: number, y: number) => {
+    const element = document.elementFromPoint(x, y)
+    if (!element) {
+      setSelectedItemId(null)
+      selectedItemIdRef.current = null
+      navLeaveRef.current()
+      categoryLeaveRef.current()
+      return
+    }
+
+    const itemEl = (element as HTMLElement).closest<HTMLElement>("[data-radial-item-id]")
+    const navEl = (element as HTMLElement).closest<HTMLElement>("[data-radial-nav]")
+    const categoryEl = (element as HTMLElement).closest<HTMLElement>("[data-radial-category]")
+
+    if (itemEl) {
+      const id = itemEl.dataset.radialItemId || null
+      setSelectedItemId(id)
+      selectedItemIdRef.current = id
+      navLeaveRef.current()
+      categoryLeaveRef.current()
+      return
+    }
+
+    if (navEl) {
+      const key = navEl.dataset.radialNav
+      if (key && key !== activeTabRef.current) navEnterRef.current(key)
+      else navLeaveRef.current()
+      categoryLeaveRef.current()
+      setSelectedItemId(null)
+      selectedItemIdRef.current = null
+      return
+    }
+
+    if (categoryEl) {
+      const key = categoryEl.dataset.radialCategory
+      const activeCategory = activeTabRef.current === "clipboard"
+        ? clipCategoryRef.current
+        : snippetCategoryRef.current
+      if (key && key !== activeCategory) categoryEnterRef.current(key)
+      else categoryLeaveRef.current()
+      navLeaveRef.current()
+      setSelectedItemId(null)
+      selectedItemIdRef.current = null
+      return
+    }
+
+    setSelectedItemId(null)
+    selectedItemIdRef.current = null
+    navLeaveRef.current()
+    categoryLeaveRef.current()
+  }, [])
 
   useEffect(() => {
-    const u1 = listen("radial-menu-down", () => {
-      isDown.current = true; reload()
-      setTimeout(() => searchRef.current?.focus(), 50)
-    })
-    const u2 = listen<{ x: number; y: number }>("radial-menu-move", e => {
-      if (!isDown.current) return
-      const el = document.elementFromPoint(e.payload.x, e.payload.y)
-      if (!el) return
-      const cell = (el as HTMLElement).closest("[data-i]")
-      if (cell) setIdx(Number(cell.getAttribute("data-i")))
-    })
-    const u3 = listen("radial-menu-up", async () => {
-      if (!isDown.current) return
-      isDown.current = false
-      const items = tabRef.current === "clipboard" ? filteredClips : filteredSnips
-      const item = items[idxRef.current]
-      if (item) {
-        const text = tabRef.current === "clipboard" ? (item as ClipItem).content : (item as SnippetItem).content
-        try { await invoke("paste_snippet", { content: text }) } catch {}
+    let unlisteners: UnlistenFn[] = []
+    let cancelled = false
+
+    const setup = async () => {
+      const unDown = await listen<{ x: number; y: number; theme?: string }>("radial-menu-down", async (event) => {
+        document.documentElement.dataset.theme = event.payload.theme || "light"
+        rightDownRef.current = true
+        visibleRef.current = true
+        showTimestampRef.current = Date.now()
+        setSelectedItemId(null)
+        selectedItemIdRef.current = null
+        setVisible(true)
+        await loadData()
+        requestAnimationFrame(() => updateHoverFromPoint(event.payload.x, event.payload.y))
+      })
+
+      const unMove = await listen<{ x: number; y: number }>("radial-menu-move", (event) => {
+        if (!rightDownRef.current) return
+        if (!visibleRef.current) {
+          visibleRef.current = true
+          setVisible(true)
+        }
+        updateHoverFromPoint(event.payload.x, event.payload.y)
+      })
+
+      const unUp = await listen("radial-menu-up", async () => {
+        if (!rightDownRef.current) return
+        const id = selectedItemIdRef.current
+        const item = id ? itemsRef.current.find((entry) => entry.id === id) : undefined
+        resetState()
+        if (item) {
+          try {
+            await pasteMenuItem(item)
+          } catch (error) {
+            console.error("[RadialMenu] paste failed:", error)
+            hideRadialMenu()
+          }
+        } else {
+          hideRadialMenu()
+        }
+      })
+
+      if (!cancelled) unlisteners = [unDown, unMove, unUp]
+      else [unDown, unMove, unUp].forEach((fn) => fn())
+    }
+
+    setup()
+
+    const preventContext = (event: Event) => event.preventDefault()
+    const handleWheel = (event: WheelEvent) => {
+      if (!rightDownRef.current || !visibleRef.current) return
+      const list = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-radial-list]")
+      if (list) {
+        event.preventDefault()
+        list.scrollTop += event.deltaY
       }
-      getCurrentWindow().hide()
-    })
-    const ctx = (e: Event) => e.preventDefault()
-    document.addEventListener("contextmenu", ctx, true)
-    const blur = () => { if (isDown.current) { getCurrentWindow().hide(); isDown.current = false } }
-    window.addEventListener("blur", blur)
+    }
+    const handleBlur = () => {
+      if (!rightDownRef.current) return
+      if (Date.now() - showTimestampRef.current < 800) return
+      resetState()
+      hideRadialMenu()
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      resetState()
+      hideRadialMenu()
+    }
+
+    document.addEventListener("contextmenu", preventContext, true)
+    document.addEventListener("wheel", handleWheel, { passive: false })
+    window.addEventListener("blur", handleBlur)
+    window.addEventListener("keydown", handleKeyDown)
+
     return () => {
-      u1.then(f => f()); u2.then(f => f()); u3.then(f => f())
-      document.removeEventListener("contextmenu", ctx, true)
-      window.removeEventListener("blur", blur)
+      cancelled = true
+      unlisteners.forEach((fn) => fn())
+      document.removeEventListener("contextmenu", preventContext, true)
+      document.removeEventListener("wheel", handleWheel)
+      window.removeEventListener("blur", handleBlur)
+      window.removeEventListener("keydown", handleKeyDown)
     }
-  }, [clips, snips, idx, tab, q])
+  }, [loadData, resetState, updateHoverFromPoint])
 
-  // ─── 键盘导航 ──────────────────────────────────────
+  const snippetCategories = useMemo(() => {
+    const values = new Set(snippets.map((item) => item.category?.trim()).filter(Boolean) as string[])
+    return ["all", ...Array.from(values).slice(0, 8)]
+  }, [snippets])
+
+  const categories = activeTab === "clipboard"
+    ? [
+        { key: "all", label: "全部" },
+        { key: "text", label: "文本" },
+        { key: "image", label: "图片" },
+        { key: "file", label: "文件" },
+        { key: "form", label: "表单" },
+      ]
+    : snippetCategories.map((key) => ({ key, label: key === "all" ? "全部" : key }))
+
+  const items = useMemo<MenuItem[]>(() => {
+    const clipItems = clips.map<MenuItem>((item) => {
+      const type = normalizeClipType(item.type)
+      return {
+        id: `clip-${item.id}`,
+        source: "clipboard",
+        type,
+        content: item.content,
+        display: makeClipDisplay(item),
+        timestamp: item.timestamp,
+        category: type,
+      }
+    })
+
+    const snippetItems = snippets.map<MenuItem>((item) => ({
+      id: `snippet-${item.id}`,
+      source: "snippets",
+      type: "snippet",
+      title: item.title,
+      content: item.content,
+      display: item.title ? `${item.title}: ${item.content}` : item.content,
+      timestamp: item.created_at,
+      category: item.category || "未分类",
+    }))
+
+    const filtered = activeTab === "clipboard"
+      ? clipItems.filter((item) => clipCategory === "all" || item.type === clipCategory)
+      : snippetItems.filter((item) => snippetCategory === "all" || item.category === snippetCategory)
+
+    return filtered
+      .sort((a, b) => b.timestamp - a.timestamp)
+      .slice(0, MAX_ITEMS)
+  }, [activeTab, clipCategory, clips, snippetCategory, snippets])
 
   useEffect(() => {
-    const h = (e: KeyboardEvent) => {
-      const items = tab === "clipboard" ? filteredClips : filteredSnips
-      if (e.key === "ArrowDown") { e.preventDefault(); setIdx(i => Math.min(i + 1, items.length - 1)) }
-      else if (e.key === "ArrowUp") { e.preventDefault(); setIdx(i => Math.max(i - 1, 0)) }
-      else if (e.key === "Enter" && items[idx]) {
-        const text = tab === "clipboard" ? (items[idx] as ClipItem).content : (items[idx] as SnippetItem).content
-        invoke("paste_snippet", { content: text }).then(() => getCurrentWindow().hide()).catch(() => {})
-      }
-      else if (e.key === "Escape") getCurrentWindow().hide()
+    itemsRef.current = items
+    if (selectedItemId && !items.some((item) => item.id === selectedItemId)) {
+      setSelectedItemId(null)
+      selectedItemIdRef.current = null
     }
-    window.addEventListener("keydown", h)
-    return () => window.removeEventListener("keydown", h)
-  }, [clips, snips, idx, tab, q])
-
-  // ─── 搜索 ──────────────────────────────────────
-
-  const filteredClips = q ? clips.filter(c => (c.content || "").toLowerCase().includes(q.toLowerCase())) : clips
-  const filteredSnips = q ? snips.filter(s =>
-    (s.title || "").toLowerCase().includes(q.toLowerCase()) ||
-    (s.content || "").toLowerCase().includes(q.toLowerCase())
-  ) : snips
-  const items = tab === "clipboard" ? filteredClips : filteredSnips
-
-  // ─── 渲染（始终可见，无 hidden） ──────
+  }, [items, selectedItemId])
 
   return (
-    <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column",
-      background: "rgba(12,12,15,0.97)", backdropFilter: "blur(24px)",
-      borderRadius: 12, border: "1px solid rgba(255,255,255,0.08)", overflow: "hidden",
-      fontFamily: "-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif", color: "#e0e0e0" }}>
-      {/* 标签 */}
-      <div style={{ display: "flex", gap: 4, padding: "8px 8px 0" }}>
-        {(["clipboard", "snippets"] as TabKey[]).map(t => (
-          <button key={t} onClick={() => { setTab(t); setIdx(0) }}
-            style={{ flex: 1, padding: "7px 8px", background: tab === t ? "rgba(99,102,241,0.18)" : "rgba(255,255,255,0.04)",
-              border: "none", borderRadius: 8, color: tab === t ? "#818cf8" : "#888", fontSize: 11, cursor: "pointer" }}>
-            {t === "clipboard" ? `📋 剪贴板 (${filteredClips.length})` : `📝 短语 (${filteredSnips.length})`}
+    <div className={`radial-menu-overlay${visible ? "" : " radial-menu-hidden"}`}>
+      <div className="radial-menu-popup">
+        <div className="radial-menu-nav">
+          <button className={`radial-menu-nav-tab ${activeTab === "clipboard" ? "active" : ""}`} data-radial-nav="clipboard">
+            剪贴板
+            {navSwitch.progressKey === "clipboard" && <HoverProgress progress={navSwitch.progress} />}
           </button>
-        ))}
-      </div>
-      {/* 搜索 */}
-      <div style={{ padding: "6px 8px" }}>
-        <input ref={searchRef} type="text" placeholder="搜索..." value={q}
-          onChange={e => { setQ(e.target.value); setIdx(0) }}
-          style={{ width: "100%", padding: "7px 10px", background: "rgba(255,255,255,0.05)",
-            border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, color: "#eee", fontSize: 12, outline: "none" }} />
-      </div>
-      {/* 列表 */}
-      <div style={{ flex: 1, overflowY: "auto", padding: "4px" }}>
-        {items.length === 0 ? (
-          <div style={{ padding: "32px 16px", textAlign: "center", color: "#555", fontSize: 12 }}>
-            {q ? "无匹配结果" : tab === "clipboard" ? "剪贴板为空" : "暂无短语"}
-          </div>
-        ) : items.slice(0, MAX).map((item, i) => (
-          <div key={item.id} data-i={i}
-            style={{ padding: "7px 10px", margin: "2px 4px", borderRadius: 8, cursor: "pointer",
-              transition: "all 0.12s", border: "1px solid transparent",
-              background: idx === i ? "rgba(99,102,241,0.14)" : "transparent",
-              borderColor: idx === i ? "rgba(99,102,241,0.25)" : "transparent" }}
-            onClick={async () => {
-              const text = tab === "clipboard" ? (item as ClipItem).content : (item as SnippetItem).content
-              try { await invoke("paste_snippet", { content: text }) } catch {}
-              getCurrentWindow().hide()
-            }}
-            onMouseEnter={() => setIdx(i)}>
-            {tab === "clipboard" ? (
-              <>
-                {(item as ClipItem).type === "image" ? (
-                  <div style={{ fontSize: 12, color: "#ddd", lineHeight: 1.4 }}>[图片]</div>
-                ) : (item as ClipItem).type === "file" ? (
-                  <div style={{ fontSize: 12, color: "#ddd", lineHeight: 1.4 }}>📄 {(item as ClipItem).fileName || "文件"}</div>
-                ) : (
-                  <div style={{ fontSize: 12, color: "#ddd", lineHeight: 1.4, whiteSpace: "pre-wrap", wordBreak: "break-all", maxHeight: 48, overflow: "hidden" }}>
-                    {(item.content || "").length > 300 ? (item.content || "").slice(0, 300) + "…" : (item.content || "")}
-                  </div>
-                )}
-                <span style={{ fontSize: 10, color: "#555", marginTop: 2, display: "block" }}>{fmtTime((item as ClipItem).timestamp)}</span>
-              </>
-            ) : (
-              <>
-                <div style={{ fontSize: 12, color: "#ddd", lineHeight: 1.4 }}>{(item as SnippetItem).title || (item.content || "").slice(0, 50)}</div>
-                <span style={{ fontSize: 10, color: "#555", marginTop: 2, display: "block" }}>{(item as SnippetItem).category || "未分类"}</span>
-              </>
-            )}
-          </div>
-        ))}
-      </div>
-      {/* 底部 */}
-      <div style={{ padding: "6px 12px", borderTop: "1px solid rgba(255,255,255,0.06)", display: "flex", justifyContent: "center", gap: 16, fontSize: 10, color: "#444" }}>
-        <span>↑↓ 导航</span><span>Enter 粘贴</span><span>Esc 关闭</span>
+          <button className={`radial-menu-nav-tab ${activeTab === "snippets" ? "active" : ""}`} data-radial-nav="snippets">
+            短语
+            {navSwitch.progressKey === "snippets" && <HoverProgress progress={navSwitch.progress} />}
+          </button>
+        </div>
+
+        <div className="radial-menu-categories" data-radial-categories>
+          {categories.map((category) => {
+            const activeCategory = activeTab === "clipboard" ? clipCategory : snippetCategory
+            return (
+              <button
+                key={category.key}
+                className={`radial-menu-category-chip ${activeCategory === category.key ? "active" : ""}`}
+                data-radial-category={category.key}
+              >
+                {category.label}
+                {categorySwitch.progressKey === category.key && <HoverProgress progress={categorySwitch.progress} />}
+              </button>
+            )
+          })}
+        </div>
+
+        <div className="radial-menu-list" data-radial-list>
+          {items.length === 0 ? (
+            <div className="radial-menu-empty">暂无可选内容</div>
+          ) : items.map((item) => (
+            <div
+              key={item.id}
+              className={`radial-menu-item ${selectedItemId === item.id ? "selected" : ""}`}
+              data-radial-item-id={item.id}
+            >
+              <span className="radial-menu-item-text">
+                {item.display.length > 260 ? `${item.display.slice(0, 260)}...` : item.display}
+              </span>
+              <span className="radial-menu-item-time">
+                {item.source === "snippets" ? item.category : formatTime(item.timestamp)}
+              </span>
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   )
 }
+
+ReactDOM.createRoot(document.getElementById("root")!).render(<RadialMenu />)

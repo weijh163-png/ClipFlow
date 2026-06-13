@@ -20,12 +20,61 @@ struct RadialMenuDownPayload {
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static HOOK_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+static KEYBOARD_HOOK_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
 static RADIAL_RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
+static CLIPBOARD_SHORTCUT_DOWN: AtomicBool = AtomicBool::new(false);
 static RADIAL_START_X: AtomicI32 = AtomicI32::new(0);
 static RADIAL_START_Y: AtomicI32 = AtomicI32::new(0);
 static LAST_MOVE_EMIT_MS: AtomicU64 = AtomicU64::new(0);
 
 const MOVE_THROTTLE_MS: u64 = 16;
+const RADIAL_MENU_WIDTH: i32 = 300;
+const RADIAL_MENU_HEIGHT: i32 = 420;
+const POPUP_CURSOR_MARGIN: i32 = 8;
+
+fn popup_position_near_cursor(
+    app: &AppHandle,
+    cursor_x: i32,
+    cursor_y: i32,
+    popup_w: i32,
+    popup_h: i32,
+) -> tauri::PhysicalPosition<i32> {
+    let monitor = app.available_monitors().ok().and_then(|monitors| {
+        monitors
+            .into_iter()
+            .find(|m| {
+                let p = m.position();
+                let s = m.size();
+                cursor_x >= p.x
+                    && cursor_x < p.x + s.width as i32
+                    && cursor_y >= p.y
+                    && cursor_y < p.y + s.height as i32
+            })
+    }).or_else(|| app.primary_monitor().ok().flatten());
+
+    let (left, top, right, bottom) = if let Some(m) = monitor {
+        let p = m.position();
+        let s = m.size();
+        (p.x, p.y, p.x + s.width as i32, p.y + s.height as i32)
+    } else {
+        (0, 0, 1920, 1080)
+    };
+
+    let mut x = if cursor_x + POPUP_CURSOR_MARGIN + popup_w > right {
+        cursor_x - POPUP_CURSOR_MARGIN - popup_w
+    } else {
+        cursor_x + POPUP_CURSOR_MARGIN
+    };
+    let mut y = if cursor_y + POPUP_CURSOR_MARGIN + popup_h > bottom {
+        cursor_y - POPUP_CURSOR_MARGIN - popup_h
+    } else {
+        cursor_y + POPUP_CURSOR_MARGIN
+    };
+
+    x = x.clamp(left, (right - popup_w).max(left));
+    y = y.clamp(top, (bottom - popup_h).max(top));
+    tauri::PhysicalPosition::new(x, y)
+}
 
 fn screen_to_css(window: &tauri::WebviewWindow, screen_x: i32, screen_y: i32) -> Option<(i32, i32)> {
     let win_pos = window.outer_position().ok()?;
@@ -74,15 +123,13 @@ unsafe extern "system" fn mouse_hook_callback(
                         let sy = hook_struct.pt.y;
 
                         let scale = window.scale_factor().unwrap_or(1.0);
-                        let half_w = (150.0 * scale) as i32;
-                        let top_off = (30.0 * scale) as i32;
+                        let popup_w = (RADIAL_MENU_WIDTH as f64 * scale).round() as i32;
+                        let popup_h = (RADIAL_MENU_HEIGHT as f64 * scale).round() as i32;
+                        let pos = popup_position_near_cursor(app, sx, sy, popup_w, popup_h);
+                        let css_x = ((sx - pos.x) as f64 / scale).round() as i32;
+                        let css_y = ((sy - pos.y) as f64 / scale).round() as i32;
 
-                        let css_x = ((half_w as f64) / scale).round() as i32;
-                        let css_y = ((top_off as f64) / scale).round() as i32;
-
-                        let _ = window.set_position(tauri::Position::Physical(
-                            tauri::PhysicalPosition::new(sx - half_w, sy - top_off),
-                        ));
+                        let _ = window.set_position(tauri::Position::Physical(pos));
 
                         RADIAL_RIGHT_DOWN.store(true, Ordering::SeqCst);
                         RADIAL_START_X.store(sx, Ordering::SeqCst);
@@ -91,8 +138,7 @@ unsafe extern "system" fn mouse_hook_callback(
                         let theme = "light".to_string();
 
                         let _ = app.emit("radial-menu-down", RadialMenuDownPayload { x: css_x, y: css_y, theme });
-                        let _ = window.show();
-                        let _ = window.set_focus();
+                        crate::focus_guard::show_radial_menu_window(&window);
                     }
                 }
                 return LRESULT(1);
@@ -135,6 +181,45 @@ unsafe extern "system" fn mouse_hook_callback(
     CallNextHookEx(Some(h), n_code, w_param, l_param)
 }
 
+unsafe extern "system" fn keyboard_hook_callback(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 {
+        let msg = w_param.0 as u32;
+        let kb = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
+        let is_v = kb.vkCode == 0x56;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+        if is_v && is_up {
+            CLIPBOARD_SHORTCUT_DOWN.store(false, Ordering::SeqCst);
+        }
+
+        if is_v && is_down {
+            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0;
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
+            let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16) & 0x8000 != 0;
+
+            if ctrl && shift && !alt {
+                if !CLIPBOARD_SHORTCUT_DOWN.swap(true, Ordering::SeqCst) {
+                    if let Some(app) = APP_HANDLE.get() {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = crate::show_clipboard_popup(app_clone).await;
+                        });
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
+    }
+
+    let h = HHOOK(KEYBOARD_HOOK_HANDLE.load(Ordering::SeqCst));
+    CallNextHookEx(Some(h), n_code, w_param, l_param)
+}
+
 pub fn install_mouse_hook(app: &AppHandle) {
     APP_HANDLE.set(app.clone()).ok();
     let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_callback), None, 0) };
@@ -145,6 +230,17 @@ pub fn install_mouse_hook(app: &AppHandle) {
         }
         Err(e) => {
             log::warn!("Failed to install mouse hook: {}", e);
+        }
+    }
+
+    let keyboard_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_callback), None, 0) };
+    match keyboard_hook {
+        Ok(h) => {
+            KEYBOARD_HOOK_HANDLE.store(h.0, Ordering::SeqCst);
+            log::info!("Global keyboard hook installed (Ctrl+Shift+V)");
+        }
+        Err(e) => {
+            log::warn!("Failed to install keyboard hook: {}", e);
         }
     }
 }
