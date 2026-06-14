@@ -30,6 +30,46 @@ const CLIPBOARD_POPUP_WIDTH: i32 = 320;
 const CLIPBOARD_POPUP_HEIGHT: i32 = 420;
 const POPUP_CURSOR_MARGIN: i32 = 8;
 
+fn default_shortcut_config() -> HashMap<String, String> {
+    HashMap::from([
+        ("toggle".into(), "Alt+C".into()),
+        ("screenshot".into(), "Ctrl+Shift+X".into()),
+        ("clipboard".into(), "Ctrl+Shift+V".into()),
+    ])
+}
+
+fn shortcut_config_path() -> Option<std::path::PathBuf> {
+    dirs_next::config_dir().map(|dir| dir.join("xiaomishu").join("shortcuts.json"))
+}
+
+fn load_shortcut_config() -> HashMap<String, String> {
+    let mut config = default_shortcut_config();
+    if let Some(path) = shortcut_config_path() {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(saved) = serde_json::from_str::<HashMap<String, String>>(&text) {
+                for (key, value) in saved {
+                    if config.contains_key(&key) && !value.trim().is_empty() {
+                        config.insert(key, value);
+                    }
+                }
+            }
+        }
+    }
+    config.insert("toggle".into(), "Alt+C".into());
+    config
+}
+
+fn save_shortcut_config(config: &HashMap<String, String>) -> Result<(), String> {
+    let Some(path) = shortcut_config_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("保存快捷键配置目录失败: {}", e))?;
+    }
+    let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("保存快捷键配置失败: {}", e))
+}
+
 fn popup_position_near_cursor(
     app: &tauri::AppHandle,
     cursor_x: i32,
@@ -76,68 +116,92 @@ fn popup_position_near_cursor(
 
 // QQ 风格侧滑状态
 #[derive(Clone, Default)]
-struct SlideState {
+pub(crate) struct SlideState {
     visible: bool,
-    saved_x: i32,
-    saved_y: i32,
 }
 
-// QQ 风格窗口侧滑动效（easeOutCubic 逐帧动画）
-async fn animate_slide_x(w: &tauri::WebviewWindow, target_x: i32, target_y: i32, duration_ms: u64) {
-    let Ok(pos) = w.outer_position() else { return };
-    let start_x = pos.x;
-    let start_y = pos.y;
-    let start = std::time::Instant::now();
-    loop {
-        let elapsed = start.elapsed().as_millis() as u64;
-        if elapsed >= duration_ms { break }
-        let t = elapsed as f64 / duration_ms as f64;
-        let eased = 1.0 - (1.0 - t).powi(3);
-        let cx = start_x + ((target_x - start_x) as f64 * eased) as i32;
-        let cy = if target_y != start_y { start_y + ((target_y - start_y) as f64 * eased) as i32 } else { target_y };
-        let _ = w.set_position(PhysicalPosition::new(cx, cy));
-        tokio::time::sleep(Duration::from_millis(8)).await;
+static MAIN_WINDOW_TOGGLING: AtomicBool = AtomicBool::new(false);
+
+struct MainWindowToggleGuard;
+
+impl Drop for MainWindowToggleGuard {
+    fn drop(&mut self) {
+        MAIN_WINDOW_TOGGLING.store(false, Ordering::SeqCst);
     }
-    let _ = w.set_position(PhysicalPosition::new(target_x, target_y));
 }
 
-fn get_screen_width(w: &tauri::WebviewWindow) -> i32 {
-    w.available_monitors().ok()
-        .and_then(|m| m.into_iter().next())
-        .map(|m| m.size().width as i32)
-        .unwrap_or(1920)
+fn set_main_window_visible(
+    w: &tauri::WebviewWindow,
+    state: &Arc<Mutex<SlideState>>,
+    visible: bool,
+) {
+    if MAIN_WINDOW_TOGGLING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _guard = MainWindowToggleGuard;
+
+    if visible {
+        #[cfg(windows)]
+        {
+            focus_guard::save_foreground_window();
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+                let _ = AllowSetForegroundWindow(0xFFFFFFFF);
+            }
+        }
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    } else {
+        let _ = w.hide();
+    }
+    state.lock().unwrap().visible = visible;
 }
 
 async fn slide_window_in(w: &tauri::WebviewWindow, state: &Arc<Mutex<SlideState>>) {
-    let target = {
-        let mut s = state.lock().unwrap();
-        if s.visible { return }
-        let tx = s.saved_x.max(100);
-        let ty = s.saved_y.max(0);
-        if tx >= get_screen_width(w) - 50 { s.saved_x = get_screen_width(w) - 420; }
-        w.show().ok(); w.unminimize().ok(); w.set_focus().ok();
-        (s.saved_x, ty)
-    };
-    animate_slide_x(w, target.0, target.1, 220).await;
-    state.lock().unwrap().visible = true;
+    set_main_window_visible(w, state, true);
 }
 
 async fn slide_window_out(w: &tauri::WebviewWindow, state: &Arc<Mutex<SlideState>>) {
-    let edge_x = {
-        let mut s = state.lock().unwrap();
-        if !s.visible { return }
-        let Ok(pos) = w.outer_position() else { return };
-        s.saved_x = pos.x; s.saved_y = pos.y;
-        let screen_w = get_screen_width(w);
-        screen_w - 4
-    };
-    animate_slide_x(w, edge_x, w.outer_position().unwrap_or_default().y, 180).await;
-    state.lock().unwrap().visible = false;
+    set_main_window_visible(w, state, false);
 }
 
 async fn slide_window_toggle(w: &tauri::WebviewWindow, state: &Arc<Mutex<SlideState>>) {
-    if state.lock().unwrap().visible { slide_window_out(w, state).await }
-    else { slide_window_in(w, state).await }
+    let visible = w.is_visible().unwrap_or(false);
+    set_main_window_visible(w, state, !visible);
+}
+
+async fn show_main_window_impl(app: tauri::AppHandle, state: Arc<Mutex<SlideState>>) -> Result<(), String> {
+    let Some(w) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".into());
+    };
+    slide_window_in(&w, &state).await;
+    Ok(())
+}
+
+async fn hide_main_window_impl(app: tauri::AppHandle, state: Arc<Mutex<SlideState>>) -> Result<(), String> {
+    let Some(w) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".into());
+    };
+    slide_window_out(&w, &state).await;
+    Ok(())
+}
+
+pub(crate) async fn toggle_main_window_impl(app: tauri::AppHandle, state: Arc<Mutex<SlideState>>) -> Result<(), String> {
+    let Some(w) = app.get_webview_window("main") else {
+        return Err("主窗口不存在".into());
+    };
+    slide_window_toggle(&w, &state).await;
+    Ok(())
+}
+
+pub(crate) fn toggle_main_window_now(app: &tauri::AppHandle) {
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    let state = app.state::<Arc<Mutex<SlideState>>>().inner().clone();
+    let visible = w.is_visible().unwrap_or(false);
+    set_main_window_visible(&w, &state, !visible);
 }
 
 #[derive(Serialize, Clone)]
@@ -161,6 +225,30 @@ fn wake_existing_instance() -> bool {
     } else {
         false
     }
+}
+
+#[tauri::command]
+async fn show_main_window(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<Mutex<SlideState>>>,
+) -> Result<(), String> {
+    show_main_window_impl(app, state.inner().clone()).await
+}
+
+#[tauri::command]
+async fn hide_main_window(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<Mutex<SlideState>>>,
+) -> Result<(), String> {
+    hide_main_window_impl(app, state.inner().clone()).await
+}
+
+#[tauri::command]
+async fn toggle_main_window(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<Mutex<SlideState>>>,
+) -> Result<(), String> {
+    toggle_main_window_impl(app, state.inner().clone()).await
 }
 
 #[tauri::command]
@@ -461,11 +549,31 @@ fn update_global_shortcut(
     {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
         let mut config = state.lock().unwrap();
-        if let Some(old) = config.get(&action) {
-            let _ = app.global_shortcut().unregister(old.as_str());
+        if !config.contains_key(&action) {
+            return Err(format!("未知快捷键动作: {}", action));
+        }
+        let new_shortcut = new_shortcut.trim().to_string();
+        if new_shortcut.is_empty() {
+            return Err("快捷键不能为空".into());
+        }
+        let old_shortcut = config.get(&action).cloned().unwrap_or_default();
+        if old_shortcut == new_shortcut {
+            return Ok(());
+        }
+        if action == "toggle" {
+            if new_shortcut != "Alt+C" {
+                return Err("当前 Windows 原生唤醒快捷键固定为 Alt+C".into());
+            }
+            config.insert(action, new_shortcut);
+            save_shortcut_config(&config)?;
+            return Ok(());
         }
         app.global_shortcut().register(new_shortcut.as_str()).map_err(|e| format!("快捷键注册失败: {} (可能被其他应用占用)", e))?;
+        if !old_shortcut.is_empty() {
+            let _ = app.global_shortcut().unregister(old_shortcut.as_str());
+        }
         config.insert(action, new_shortcut);
+        save_shortcut_config(&config)?;
     }
     #[cfg(not(desktop))]
     { let _ = (app, state, action, new_shortcut); }
@@ -508,6 +616,7 @@ pub fn run() {
         .manage(Arc::new(Mutex::new(SlideState::default())))
         .invoke_handler(tauri::generate_handler![
             schedule_shutdown, cancel_shutdown,
+            show_main_window, hide_main_window, toggle_main_window,
             set_window_opacity, open_bank_recon, open_invoice_recon,
             paste_snippet, trigger_screenshot, quit_app,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
@@ -530,6 +639,14 @@ pub fn run() {
             invoice_db::get_recon_summary,
             invoice_db::parse_invoice_file,
             invoice_db::parse_bank_file,
+            // Tax Recon commands
+            invoice_db::parse_tax_file,
+            invoice_db::import_tax_entries,
+            invoice_db::get_all_tax_entries,
+            invoice_db::clear_tax_data,
+            invoice_db::run_tax_recon,
+            invoice_db::get_tax_match_results,
+            invoice_db::get_tax_recon_summary,
             // AI Match Engine commands
             ai_match_engine::ai_further_match,
             ai_match_engine::ai_confirm_match,
@@ -540,6 +657,9 @@ pub fn run() {
             ai_match_engine::ai_test_connection,
             ai_match_engine::ai_get_logs,
             ai_match_engine::ai_write_log,
+            // Invoice Recon AI adapters
+            ai_match_engine::ai_match_invoice,
+            ai_match_engine::ai_match_tax,
         ])
         .setup(|app| {
             // ─── 主窗口焦点追踪 + 径向菜单窗口 ────────
@@ -606,6 +726,8 @@ pub fn run() {
             // ─── 系统托盘 ────────────────────────────
             let h_tray = app.handle().clone();
             let tray_slide_state: Arc<Mutex<SlideState>> = app.state::<Arc<Mutex<SlideState>>>().inner().clone();
+            let tray_menu_slide_state = tray_slide_state.clone();
+            let tray_icon_slide_state = tray_slide_state.clone();
             let show_item = MenuItemBuilder::with_id("show", "显示主界面").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "彻底退出程序").build(app)?;
             let tray_menu = MenuBuilder::new(app).items(&[&show_item, &quit_item]).build()?;
@@ -617,9 +739,11 @@ pub fn run() {
                 .on_menu_event(move |_app, event| {
                     match event.id.as_ref() {
                         "show" => {
-                            if let Some(w) = h_tray.get_webview_window("main") {
-                                let _ = w.show(); let _ = w.unminimize(); let _ = w.set_focus();
-                            }
+                            let app_handle = h_tray.clone();
+                            let state = tray_menu_slide_state.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = show_main_window_impl(app_handle, state).await;
+                            });
                         }
                         "quit" => { std::process::exit(0); }
                         _ => {}
@@ -627,31 +751,11 @@ pub fn run() {
                 })
                 .on_tray_icon_event(move |tray, event| {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                        if let Some(w) = tray.app_handle().get_webview_window("main") {
-                            if w.is_visible().unwrap_or(false) {
-                                let _ = w.hide();
-                            } else {
-                                // 定位到屏幕右上角，确保完整显示（留16px边距）
-                                if let Ok(monitors) = tray.app_handle().primary_monitor() {
-                                    if let Some(m) = monitors {
-                                        let mp = m.position();
-                                        let ms = m.size();
-                                        // 动态获取真实窗口尺寸（fallback 380x650）
-                                        let (win_w, win_h) = match w.outer_size() {
-                                            Ok(s) => (s.width as i32, s.height as i32),
-                                            Err(_) => (380, 650),
-                                        };
-                                        let margin = 16;
-                                        let x = (mp.x + ms.width as i32 - win_w - margin).max(mp.x);
-                                        let y = (mp.y + margin).max(mp.y);
-                                        let _ = w.set_position(PhysicalPosition::new(x, y));
-                                    }
-                                }
-                                let _ = w.show();
-                                let _ = w.unminimize();
-                                let _ = w.set_focus();
-                            }
-                        }
+                        let app_handle = tray.app_handle().clone();
+                        let state = tray_icon_slide_state.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = toggle_main_window_impl(app_handle, state).await;
+                        });
                     }
                 })
                 .build(app)?;
@@ -661,41 +765,30 @@ pub fn run() {
             let tcp_slide: Arc<Mutex<SlideState>> = app.state::<Arc<Mutex<SlideState>>>().inner().clone();
             thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    if let Some(w) = h_tcp.get_webview_window("main") {
-                        let state = tcp_slide.clone();
-                        tauri::async_runtime::spawn(async move { slide_window_in(&w, &state).await });
-                    }
+                    let app_handle = h_tcp.clone();
+                    let state = tcp_slide.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = show_main_window_impl(app_handle, state).await;
+                    });
                     drop(stream);
                 }
             });
 
             // ─── 全局快捷键：QQ 风格侧滑 toggle ──
             let hk_app = app.handle().clone();
-            let hk_slide_state: Arc<Mutex<SlideState>> = app.state::<Arc<Mutex<SlideState>>>().inner().clone();
 
-            let shortcut_config: ShortcutMap = Arc::new(Mutex::new(HashMap::from([
-                ("toggle".into(), "Alt+C".into()),
-                ("screenshot".into(), "Ctrl+Shift+X".into()),
-                ("clipboard".into(), "Ctrl+Shift+V".into()),
-            ])));
+            let shortcut_config: ShortcutMap = Arc::new(Mutex::new(load_shortcut_config()));
             app.manage(shortcut_config.clone());
 
             #[cfg(desktop)]
             {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
                 use tauri_plugin_global_shortcut::ShortcutState;
 
                 let config = shortcut_config.clone();
-                let cfg = config.lock().unwrap();
-                let toggle_key = cfg["toggle"].clone();
-                let screenshot_key = cfg["screenshot"].clone();
-                let clipboard_key = cfg["clipboard"].clone();
-                drop(cfg);
-
                 let hk_app2 = hk_app.clone();
-                let hk_slide = hk_slide_state.clone();
                 app.handle().plugin(
                     tauri_plugin_global_shortcut::Builder::new()
-                        .with_shortcuts([toggle_key.as_str(), screenshot_key.as_str(), clipboard_key.as_str()])?
                         .with_handler(move |_app, shortcut, event| {
                             if event.state != ShortcutState::Pressed { return; }
                             let pressed = shortcut.to_string();
@@ -711,10 +804,10 @@ pub fn run() {
                             let clipboard_shortcut = normalize_shortcut(&cfg["clipboard"]);
 
                             if pressed == toggle_shortcut {
-                                if let Some(w) = hk_app2.get_webview_window("main") {
-                                    let state = hk_slide.clone();
-                                    tauri::async_runtime::spawn(async move { slide_window_toggle(&w, &state).await });
-                                }
+                                let app_handle = hk_app2.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    toggle_main_window_now(&app_handle);
+                                });
                             } else if pressed == screenshot_shortcut {
                                 #[cfg(windows)]
                                 clipboard_win::trigger_native_screenshot();
@@ -727,6 +820,24 @@ pub fn run() {
                         })
                         .build(),
                 )?;
+
+                let cfg = shortcut_config.lock().unwrap().clone();
+                for (action, shortcut) in cfg {
+                    if action == "toggle" {
+                        if !mouse_hook::install_toggle_hotkey(app.handle()) {
+                            log::warn!(
+                                "Failed to register native Alt+C hotkey; using keyboard hook fallback"
+                            );
+                        }
+                        continue;
+                    }
+                    match app.global_shortcut().register(shortcut.as_str()) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            log::warn!("Failed to register shortcut {} ({}): {}", action, shortcut, e);
+                        }
+                    }
+                }
             }
 
             // ─── 事件驱动剪贴板监听（快速唤醒） ──

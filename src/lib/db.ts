@@ -4,6 +4,46 @@ import type { Task } from "@/components/task-card"
 let db: Database | null = null
 let initialized = false
 let dbPromise: Promise<Database> | null = null
+let maintenanceScheduled = false
+
+function scheduleIdleTask(task: () => void, delay = 1500) {
+  if (typeof window === "undefined") {
+    setTimeout(task, delay)
+    return
+  }
+
+  const requestIdleCallback = (window as any).requestIdleCallback as ((cb: () => void, options?: { timeout: number }) => number) | undefined
+  if (requestIdleCallback) {
+    requestIdleCallback(task, { timeout: delay + 2000 })
+    return
+  }
+
+  window.setTimeout(task, delay)
+}
+
+async function runClipboardMaintenance(d: Database) {
+  try {
+    const retentionDays = parseInt(localStorage.getItem("app-clipboard-retention-days") || "30")
+    const cutoff = Date.now() - retentionDays * 86400000
+    await d.execute("DELETE FROM clipboard_items WHERE timestamp < $1 AND pinned = 0", [cutoff])
+  } catch (_) {}
+
+  try {
+    const maxItems = Math.max(10, Math.min(1000, parseInt(localStorage.getItem("app-clipboard-max-items") || "100")))
+    const rows: any[] = await d.select("SELECT id FROM clipboard_items WHERE pinned = 0 ORDER BY timestamp DESC LIMIT -1 OFFSET $1", [maxItems])
+    for (const row of rows) {
+      await d.execute("DELETE FROM clipboard_items WHERE id = $1", [row.id])
+    }
+  } catch (_) {}
+}
+
+function scheduleClipboardMaintenance(d: Database) {
+  if (maintenanceScheduled) return
+  maintenanceScheduled = true
+  scheduleIdleTask(() => {
+    runClipboardMaintenance(d).catch(() => {})
+  })
+}
 
 function initDb(): Promise<Database> {
   if (dbPromise) return dbPromise
@@ -56,29 +96,12 @@ function initDb(): Promise<Database> {
     if (currentVersion < 1) await db.execute("INSERT OR REPLACE INTO _migrations (version) VALUES (1)")
     if (currentVersion < 2) await db.execute("INSERT OR REPLACE INTO _migrations (version) VALUES (2)")
 
-    // 保留期清理：删除过期条目 + 限制最大条数
-    try {
-      const retentionDays = parseInt(localStorage.getItem("app-clipboard-retention-days") || "30")
-      const cutoff = Date.now() - retentionDays * 86400000
-      await db.execute("DELETE FROM clipboard_items WHERE timestamp < $1 AND pinned = 0", [cutoff])
-    } catch (_) {}
-    try {
-      const maxItems = parseInt(localStorage.getItem("app-clipboard-max-items") || "100")
-      const rows: any[] = await db.select("SELECT id FROM clipboard_items WHERE pinned = 0 ORDER BY timestamp DESC")
-      if (rows.length > maxItems) {
-        const toDelete = rows.slice(maxItems).map((r: any) => `'${r.id}'`).join(',')
-        if (toDelete) await db.execute(`DELETE FROM clipboard_items WHERE id IN (${toDelete})`)
-      }
-    } catch (_) {}
-
     initialized = true
+    scheduleClipboardMaintenance(db)
     return db
   })()
   return dbPromise
 }
-
-// 模块级立即启动数据库初始化（不阻塞渲染）
-initDb()
 
 async function getDb(): Promise<Database> {
   return initDb()

@@ -386,7 +386,7 @@ export default function App() {
                   {col.cards.map(card => {
                 const src = card.isBank ? (result.unmatched_bank || []) : (result.unmatched_book || [])
                 const opp = card.isBank ? (result.unmatched_book || []) : (result.unmatched_bank || [])
-                const items = src.filter((x: any) => x.direction === card.dir && !fixedItems.has(itemKey(x)))
+                const items = src.filter((x: any) => x.direction === card.dir)
                 const oppItems = opp.filter((x: any) => x.direction === card.dir)
                 if (!items || !Array.isArray(items)) return null
                 const totalAmt = items.reduce((s: number, x: any) => s + Math.abs(x?.amount ?? 0), 0)
@@ -395,7 +395,20 @@ export default function App() {
                 const oppCountMap = new Map<number, number>()
                 for (const it of oppItems) { const k = Math.round(it.amount * 100); oppCountMap.set(k, (oppCountMap.get(k) || 0) + 1) }
                 const nk = (a: number) => Math.round(a * 100)
+                // Helper: 判断某金额键下所有明细是否全部匹配
+                const isKeyAllFixed = (amtK: number) => {
+                  const g = sameGroups.find((sg: any) => sg.direction === card.dir && nk(sg.amount) === amtK)
+                  if (g) {
+                    const bis = g.book_items || []; const bks = g.bank_items || []
+                    const abf = bis.length > 0 && bis.every((it: any) => fixedItems.has(itemKey(it)))
+                    const akf = bks.length > 0 && bks.every((it: any) => fixedItems.has(itemKey(it)))
+                    return (bis.length === 0 || abf) && (bks.length === 0 || akf) && (bis.length > 0 || bks.length > 0)
+                  }
+                  const grp = amtMap.get(amtK)!; return grp.every((it: any) => fixedItems.has(itemKey(it)))
+                }
                 const sortedKeys = [...amtMap.keys()].sort((a, b) => {
+                  const aFixed = isKeyAllFixed(a); const bFixed = isKeyAllFixed(b)
+                  if (aFixed !== bFixed) return aFixed ? 1 : -1  // 已匹配排后面
                   const ga = amtMap.get(a)!; const gb = amtMap.get(b)!
                   const gA = sameGroups.find((sg: any) => sg.direction === card.dir && nk(sg.amount) === a)
                   const gB = sameGroups.find((sg: any) => sg.direction === card.dir && nk(sg.amount) === b)
@@ -441,8 +454,17 @@ export default function App() {
                           const isMulti = totalN + totalM > 1
                           if (isMulti) {
                             const diff = unmatchedN - unmatchedM
+                            // 计算是否全部匹配
+                            const bis = g ? g.book_items || [] : []
+                            const bks = g ? g.bank_items || [] : []
+                            const allBookFixed = bis.length > 0 && bis.every((it: any) => fixedItems.has(itemKey(it)))
+                            const allBankFixed = bks.length > 0 && bks.every((it: any) => fixedItems.has(itemKey(it)))
+                            const hasItems = bis.length > 0 || bks.length > 0
+                            const allFixed = hasItems && (bis.length === 0 || allBookFixed) && (bks.length === 0 || allBankFixed)
                             return (
-                              <div key={'g'+amtK} style={{ padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid #F3F4F6', background: selectedGroup === g ? '#F9FAFB' : 'transparent', transition: 'background .1s' }}
+                              <div key={'g'+amtK} style={{ padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid #F3F4F6',
+                                background: selectedGroup === g ? '#F9FAFB' : 'transparent',
+                                opacity: allFixed ? 0.35 : 1, textDecoration: allFixed ? 'line-through' : 'none', transition: 'all .2s' }}
                                 onMouseEnter={e => { if (!selectedGroup || selectedGroup !== g) (e.currentTarget as HTMLElement).style.background = '#F9FAFB' }}
                                 onMouseLeave={e => { if (!selectedGroup || selectedGroup !== g) (e.currentTarget as HTMLElement).style.background = 'transparent' }}>
                                 <span style={{ fontWeight: 700, fontSize: 13, color: T.t1, flexShrink: 0, minWidth: 90, ...mono }}>¥{fmt(amtK / 100)}</span>
@@ -451,13 +473,13 @@ export default function App() {
                                 {diff !== 0 && <span style={{ fontSize: 9, fontWeight: 600, color: '#fff', background: diff > 0 ? T.blue : T.red, borderRadius: 4, padding: '2px 8px', flexShrink: 0 }}>差:{diff > 0 ? '+' : ''}{diff}笔</span>}
                                 <span style={{ flex: 1 }} />
                                 {g && <span onClick={(e) => { e.stopPropagation(); setSelectedGroup(g); setSelectedAlert(null); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()) }}
-                                  style={{ fontSize: 10, color: T.blue, cursor: 'pointer', flexShrink: 0, whiteSpace: 'nowrap', fontWeight: 600, background: T.blueBg, borderRadius: 6, padding: '3px 10px' }}>查看详情</span>}
+                                  style={{ fontSize: 10, color: allFixed ? T.t3 : T.blue, cursor: 'pointer', flexShrink: 0, whiteSpace: 'nowrap', fontWeight: 600, background: allFixed ? '#F3F4F6' : T.blueBg, borderRadius: 6, padding: '3px 10px', opacity: allFixed ? 0.6 : 1, textDecoration: allFixed ? 'line-through' : 'none' }}>{allFixed ? '⭕️ 已匹配' : '查看详情'}</span>}
                               </div>
                             )
                           } else {
                             const it = group[0]; const isMarked = fixedItems.has(itemKey(it)); const diff = unmatchedN - unmatchedM
                             return (
-                              <div key={'d'+amtK} style={{ ...S.stmtRow, opacity: isMarked ? 0.35 : 1, borderBottom: '1px solid #F3F4F6', justifyContent: 'space-between' }}
+                              <div key={'d'+amtK} style={{ ...S.stmtRow, opacity: isMarked ? 0.35 : 1, textDecoration: isMarked ? 'line-through' : 'none', borderBottom: '1px solid #F3F4F6', justifyContent: 'space-between' }}
                                 onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#F9FAFB'}
                                 onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
@@ -509,7 +531,20 @@ export default function App() {
           <div style={{ height: '100%', display: 'flex', flexDirection: 'column', gap: 6, overflowY: 'auto', padding: '4px 0 4px 4px', transition: 'all .3s ease-in-out', opacity: isSidebarVisible ? 1 : 0, pointerEvents: isSidebarVisible ? 'auto' : 'none' }}>
             {/* Actions + Collapse */}
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <button onClick={() => setFixedItems(new Set())} style={{ ...S.btn, background: T.card, color: T.t2, border: `1px solid ${T.border}`, fontSize: 11, flex: 1 }}>🔄 刷新</button>
+              <button onClick={() => {
+                if (fixedItems.size > 0 && result) {
+                  setResult((prev: any) => {
+                    if (!prev) return prev
+                    const n = structuredClone(prev)
+                    n.unmatched_book = (n.unmatched_book || []).filter((x: any) => !fixedItems.has(`${x.date}|${x.amount}|${x.summary}`))
+                    n.unmatched_bank = (n.unmatched_bank || []).filter((x: any) => !fixedItems.has(`${x.date}|${x.amount}|${x.summary}`))
+                    n.summary.unmatched_book = n.unmatched_book.length
+                    n.summary.unmatched_bank = n.unmatched_bank.length
+                    return n
+                  })
+                }
+                setFixedItems(new Set())
+              }} style={{ ...S.btn, background: T.card, color: T.t2, border: `1px solid ${T.border}`, fontSize: 11, flex: 1 }}>🔄 刷新</button>
               <button onClick={run} style={{ ...S.btn, background: T.brand, color: '#fff', fontSize: 11, flex: 1 }}>重新匹配</button>
               <button onClick={() => setSidebarVisible(false)} title="折叠面板 (Ctrl+B)" style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14, color: T.t3, padding: '2px 4px', flexShrink: 0 }}>⟩</button>
             </div>
@@ -584,157 +619,168 @@ export default function App() {
 
             {/* Diagnosis — dual tables with manual matching */}
             {(selectedGroup || selectedAlert) && (
-              <div style={{ border: '1px solid #fcd34d', borderRadius: 8, overflow: 'hidden', background: '#fffbeb' }}>
-                <div style={{ background: '#fef3c7', padding: '6px 10px', fontWeight: 600, fontSize: 11, display: 'flex', justifyContent: 'space-between' }}>
+              <div style={{ border: '1px solid #fcd34d', borderRadius: 8, background: '#fffbeb', display: 'flex', flexDirection: 'column', position: 'relative', zIndex: 20, pointerEvents: 'auto', maxHeight: 500 }}>
+                {/* 标题栏 — 固定 */}
+                <div style={{ background: '#fef3c7', padding: '6px 10px', fontWeight: 600, fontSize: 11, display: 'flex', justifyContent: 'space-between', flexShrink: 0 }}>
                   <span>🔍 {selectedGroup ? `同金额比对 — ¥${fmt(selectedGroup.amount)}` : '退款重付详情'}</span>
                   <button onClick={() => { setSelectedGroup(null); setSelectedAlert(null); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()) }} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14 }}>✕</button>
                 </div>
-                <div style={{ padding: '6px 8px' }}>
+                {/* 可滚动内容区 — flex:1 + overflow */}
+                <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '6px 8px' }}>
                   <div style={{ background: '#fff', border: '1px solid #fcd34d', borderRadius: 6, padding: '6px 10px', marginBottom: 8 }}>
                     <div style={{ fontWeight: 600, color: '#92400e', fontSize: 11, marginBottom: 4 }}>📋 异常诊断</div>
                     <div style={{ fontSize: 10, lineHeight: 1.5 }}><b>问题：</b>{selectedGroup ? selectedGroup.diagnosis : selectedAlert?.diagnosis}</div>
                     <div style={{ fontSize: 10, lineHeight: 1.5, marginTop: 2 }}><b>原因：</b>{selectedGroup?.cause || '银行流水一进一出多笔,企业只记了一笔'}</div>
                     <div style={{ fontSize: 10, lineHeight: 1.5, marginTop: 2 }}><b>处理：</b>{selectedGroup?.suggestion || '补录退款入账+二次付款2张凭证'}</div>
                   </div>
-                  {/* 双栏明细表 — 智能配对颜色区分 */}
+                  {/* 双栏明细表 */}
                   <div style={{ display: 'flex', gap: 6 }}>
                     {/* 左栏：企业明细 */}
-                    <div style={{ flex: 1 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontSize: 9, fontWeight: 600, marginBottom: 2 }}>📋 企业明细 ({(selectedGroup?.book_items || selectedAlert?.book_items || []).length})</div>
-                      <div style={{ maxHeight: Math.max(120, Math.min((selectedGroup?.book_items?.length || 0) * 32 + 28, 500)), overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: 4 }}>
+                      <div style={{ border: '1px solid #e5e7eb', borderRadius: 4, overflow: 'hidden' }}>
                         <table style={{ width: '100%', fontSize: 9, borderCollapse: 'collapse' }}>
-                          <thead><tr style={{ background: '#f8fafc', position: 'sticky', top: 0 }}>{['', '凭证号', '摘要', '金额'].map(c => <th key={c} style={{ textAlign: 'left', padding: '3px 6px', fontSize: 9, fontWeight: 600 }}>{c}</th>)}</tr></thead>
+                          <thead><tr style={{ background: '#f8fafc' }}>{['', '凭证号', '摘要', '金额'].map(c => <th key={c} style={{ textAlign: 'left', padding: '3px 6px', fontSize: 9, fontWeight: 600 }}>{c}</th>)}</tr></thead>
                           <tbody>{(() => {
                             const items = (selectedGroup?.book_items || selectedAlert?.book_items || []) as any[]
-                            const bks = (selectedGroup?.bank_items || selectedAlert?.bank_items || []) as any[]
-                            // 解析配对列表，保持一一对应顺序
                             const pairList: {bi: number, bki: number}[] = []
                             for (const p of smartPairs) { const [bi, bki] = p.split('-').map(Number); pairList.push({bi, bki}) }
-                            const safePairs = pairList.filter(p => items[p.bi])
-                            const pairedBi = new Set(safePairs.map(p => p.bi))
-                            const sorted = [
-                              ...safePairs.map(p => ({ it: items[p.bi], i: p.bi })),
-                              ...items.map((it: any, i: number) => ({it, i})).filter(({i}) => !pairedBi.has(i))
-                            ]
+                            const pairedBi = new Set(pairList.filter(p => items[p.bi]).map(p => p.bi))
+                            const allItems = items.map((it: any, i: number) => ({it, i}))
+                            const unmatched = allItems.filter(({i}) => !fixedItems.has(itemKey(items[i])))
+                            const matched = allItems.filter(({i}) => fixedItems.has(itemKey(items[i])))
+                            const sorted = [...unmatched, ...matched]
                             return sorted.map(({ it, i }) => {
                               if (!it) return null
+                              const isFixed = fixedItems.has(itemKey(it))
+                              const isSelected = bookChecked.has(i)
                               const isPaired = pairedBi.has(i)
+                              const toggle = () => { if (isFixed) return; const n = new Set(bookChecked); if (n.has(i)) n.delete(i); else n.add(i); setBookChecked(n) }
                               return (
-                            <tr key={i} style={{ borderTop: '1px solid #f1f5f9', height: 30,
-                              background: isPaired ? '#f0fdf4' : '#fff5f5',
-                              borderLeft: isPaired ? '3px solid #22c55e' : '3px solid #ef4444'
-                            }}>
-                              <td style={{ padding: '3px 6px' }}>
-                                <input type="checkbox" checked={bookChecked.has(i)} onChange={() => { const n = new Set(bookChecked); if (n.has(i)) n.delete(i); else n.add(i); setBookChecked(n) }} style={{ cursor: 'pointer' }} />
-                              </td>
-                              <td style={{ padding: '3px 6px', color: '#6366f1' }}>{it.voucher_no}</td>
-                              <td style={{ padding: '3px 6px', fontSize: 9 }}>{it.summary}</td>
-                              <td style={{ padding: '3px 6px', textAlign: 'right' }}>{fmt(it.amount)}</td>
-                            </tr>
-                          )})})()}</tbody>
+                                <tr key={i} onClick={toggle} style={{ borderTop: '1px solid #f1f5f9', height: 28, cursor: isFixed ? 'not-allowed' : 'pointer',
+                                  background: isFixed ? '#f9fafb' : isSelected ? '#e0e7ff' : isPaired ? '#f0fdf4' : '#fff5f5',
+                                  borderLeft: isFixed ? '3px solid #9CA3AF' : isSelected ? '3px solid #6366f1' : isPaired ? '3px solid #22c55e' : '3px solid #ef4444',
+                                  opacity: isFixed ? 0.45 : 1, textDecoration: isFixed ? 'line-through' : 'none' }}>
+                                  <td style={{ padding: '2px 4px' }}>
+                                    <input type="checkbox" checked={isSelected} disabled={isFixed} readOnly
+                                      style={{ cursor: isFixed ? 'not-allowed' : 'pointer', pointerEvents: 'none' }} />
+                                  </td>
+                                  <td style={{ padding: '2px 4px', color: '#6366f1' }}>{it.voucher_no}</td>
+                                  <td style={{ padding: '2px 4px', fontSize: 9, maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{it.summary}</td>
+                                  <td style={{ padding: '2px 4px', textAlign: 'right' }}>{fmt(it.amount)}</td>
+                                </tr>
+                              )
+                            })
+                          })()}</tbody>
                         </table>
                       </div>
                     </div>
-                    {/* 右栏：银行明细 — 增加用途/摘要列 */}
-                    <div style={{ flex: 1 }}>
+                    {/* 右栏：银行明细 */}
+                    <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontSize: 9, fontWeight: 600, marginBottom: 2 }}>🏦 银行明细 ({(selectedGroup?.bank_items || selectedAlert?.bank_items || []).length})</div>
-                      <div style={{ maxHeight: Math.max(120, Math.min((selectedGroup?.bank_items?.length || 0) * 32 + 28, 500)), overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: 4 }}>
+                      <div style={{ border: '1px solid #e5e7eb', borderRadius: 4, overflow: 'hidden' }}>
                         <table style={{ width: '100%', fontSize: 9, borderCollapse: 'collapse' }}>
-                          <thead><tr style={{ background: '#f8fafc', position: 'sticky', top: 0 }}>{['', '日期', '收付款人', '用途/摘要', '金额'].map(c => <th key={c} style={{ textAlign: 'left', padding: '3px 6px', fontSize: 9, fontWeight: 600 }}>{c}</th>)}</tr></thead>
+                          <thead><tr style={{ background: '#f8fafc' }}>{['', '日期', '收付款人', '用途/摘要', '金额'].map(c => <th key={c} style={{ textAlign: 'left', padding: '3px 6px', fontSize: 9, fontWeight: 600 }}>{c}</th>)}</tr></thead>
                           <tbody>{(() => {
                             const items = (selectedGroup?.bank_items || selectedAlert?.bank_items || []) as any[]
                             const pairList: {bi: number, bki: number}[] = []
                             for (const p of smartPairs) { const [bi, bki] = p.split('-').map(Number); pairList.push({bi, bki}) }
-                            const safePairs = pairList.filter(p => items[p.bki])
-                            const pairedBki = new Set(safePairs.map(p => p.bki))
-                            const sorted = [
-                              ...safePairs.map(p => ({ it: items[p.bki], i: p.bki })),
-                              ...items.map((it: any, i: number) => ({it, i})).filter(({i}) => !pairedBki.has(i))
-                            ].filter(({it}) => it)
+                            const pairedBki = new Set(pairList.filter(p => items[p.bki]).map(p => p.bki))
+                            const allItems = items.map((it: any, i: number) => ({it, i})).filter(({it}) => it)
+                            const unmatched = allItems.filter(({i}) => !fixedItems.has(itemKey(items[i])))
+                            const matched = allItems.filter(({i}) => fixedItems.has(itemKey(items[i])))
+                            const sorted = [...unmatched, ...matched]
                             return sorted.map(({ it, i }) => {
                               if (!it) return null
+                              const isFixed = fixedItems.has(itemKey(it))
+                              const isSelected = bankChecked.has(i)
                               const isPaired = pairedBki.has(i)
+                              const toggle = () => { if (isFixed) return; const n = new Set(bankChecked); if (n.has(i)) n.delete(i); else n.add(i); setBankChecked(n) }
                               return (
-                            <tr key={i} style={{ borderTop: '1px solid #f1f5f9', height: 30,
-                              background: isPaired ? '#f0fdf4' : '#fff5f5',
-                              borderLeft: isPaired ? '3px solid #22c55e' : '3px solid #ef4444'
-                            }}>
-                              <td style={{ padding: '3px 6px' }}>
-                                <input type="checkbox" checked={bankChecked.has(i)} onChange={() => { const n = new Set(bankChecked); if (n.has(i)) n.delete(i); else n.add(i); setBankChecked(n) }} style={{ cursor: 'pointer' }} />
-                              </td>
-                              <td style={{ padding: '3px 6px' }}>{it.date}</td>
-                              <td style={{ padding: '3px 6px' }}>{it.counterparty}</td>
-                              <td style={{ padding: '3px 6px', fontSize: 9, color: '#6366f1', maxWidth: 160, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={smartRemark(it)}>{smartRemark(it)}</td>
-                              <td style={{ padding: '3px 6px', textAlign: 'right' }}>{fmt(it.amount)}</td>
-                            </tr>
-                          )})})()}</tbody>
+                                <tr key={i} onClick={toggle} style={{ borderTop: '1px solid #f1f5f9', height: 28, cursor: isFixed ? 'not-allowed' : 'pointer',
+                                  background: isFixed ? '#f9fafb' : isSelected ? '#e0e7ff' : isPaired ? '#f0fdf4' : '#fff5f5',
+                                  borderLeft: isFixed ? '3px solid #9CA3AF' : isSelected ? '3px solid #6366f1' : isPaired ? '3px solid #22c55e' : '3px solid #ef4444',
+                                  opacity: isFixed ? 0.45 : 1, textDecoration: isFixed ? 'line-through' : 'none' }}>
+                                  <td style={{ padding: '2px 4px' }}>
+                                    <input type="checkbox" checked={isSelected} disabled={isFixed} readOnly
+                                      style={{ cursor: isFixed ? 'not-allowed' : 'pointer', pointerEvents: 'none' }} />
+                                  </td>
+                                  <td style={{ padding: '2px 4px' }}>{it.date}</td>
+                                  <td style={{ padding: '2px 4px', maxWidth: 80, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{it.counterparty}</td>
+                                  <td style={{ padding: '2px 4px', fontSize: 9, color: '#6366f1', maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={smartRemark(it)}>{smartRemark(it)}</td>
+                                  <td style={{ padding: '2px 4px', textAlign: 'right' }}>{fmt(it.amount)}</td>
+                                </tr>
+                              )
+                            })
+                          })()}</tbody>
                         </table>
                       </div>
                     </div>
                   </div>
-                  {/* 确认匹配按钮 — 多选批量 + 即时刷新诊断区 + 灰显左侧 */}
+                </div>
+                {/* 固定底部操作栏 — 永远可见 */}
+                <div style={{ flexShrink: 0, borderTop: '1px solid #fcd34d', padding: '8px', background: '#fffbeb', position: 'sticky', bottom: 0, zIndex: 20, pointerEvents: 'auto' }}>
                   <button onClick={() => {
-                    if (bookChecked.size === 0 || bankChecked.size === 0) return
-                    const bIdxs = [...bookChecked].sort((a,b)=>a-b)
-                    const bkIdxs = [...bankChecked].sort((a,b)=>a-b)
+                    const bIdxs = [...bookChecked]
+                    const bkIdxs = [...bankChecked]
                     const bookItems = (selectedGroup?.book_items || selectedAlert?.book_items || []) as any[]
                     const bankItems = (selectedGroup?.bank_items || selectedAlert?.bank_items || []) as any[]
-                    const matchCount = Math.min(bIdxs.length, bkIdxs.length)
                     let matched = 0
                     const newFixed = new Set(fixedItems)
-                    for (let p = 0; p < matchCount; p++) {
-                      const bIt = bookItems[bIdxs[p]]; const bkIt = bankItems[bkIdxs[p]]
-                      if (!bIt || !bkIt) continue
-                      if (Math.abs(bIt.amount - bkIt.amount) > 0.01) continue
+                    // Mark selected book items (if any)
+                    for (const bidx of bIdxs) {
+                      const bIt = bookItems[bidx]
+                      if (!bIt) continue
                       newFixed.add(`${bIt.date}|${bIt.amount}|${bIt.summary}`)
-                      newFixed.add(`${bkIt.date}|${bkIt.amount}|${bkIt.summary}`)
                       matched++
+                    }
+                    // Mark selected bank items (if any)
+                    for (const bkx of bkIdxs) {
+                      const bkIt = bankItems[bkx]
+                      if (!bkIt) continue
+                      newFixed.add(`${bkIt.date}|${bkIt.amount}|${bkIt.summary}`)
                     }
                     setFixedItems(newFixed)
                     setBookChecked(new Set()); setBankChecked(new Set())
-                    // 同步更新 result
-                    setResult((prev: any) => {
-                      const n = structuredClone(prev)
-                      n.summary.matched_count += matched
-                      const gs = n.same_amount_groups || []
-                      const target = selectedGroup ? gs.find((g: any) => g.amount === selectedGroup.amount && g.direction === selectedGroup.direction) : null
-                      if (target) {
-                        const rmBook = bIdxs.slice(0, matchCount).sort((a,b)=>b-a)
-                        const rmBank = bkIdxs.slice(0, matchCount).sort((a,b)=>b-a)
-                        for (const idx of rmBook) target.book_items.splice(idx, 1)
-                        for (const idx of rmBank) target.bank_items.splice(idx, 1)
-                        target.book_count = target.book_items.length
-                        target.bank_count = target.bank_items.length
-                        if (target.book_count === 0 && target.bank_count === 0) {
-                          n.same_amount_groups = gs.filter((g: any) => g !== target)
-                        }
-                      }
-                      return n
-                    })
-                    // 即时刷新 selectedGroup 让诊断区立即变化
-                    setSelectedGroup((prev: any) => {
-                      if (!prev) return null
-                      const rmBook = new Set(bIdxs.slice(0, matchCount))
-                      const rmBank = new Set(bkIdxs.slice(0, matchCount))
-                      const newBis = prev.book_items.filter((_: any, i: number) => !rmBook.has(i))
-                      const newBkis = prev.bank_items.filter((_: any, i: number) => !rmBank.has(i))
-                      if (newBis.length === 0 && newBkis.length === 0) return null
-                      return { ...prev, book_items: newBis, bank_items: newBkis, book_count: newBis.length, bank_count: newBkis.length }
-                    })
-                    // 同步清除已匹配的 smartPairs
-                    setSmartPairs(prev => {
-                      const n = new Set(prev)
-                      const rmBook = new Set(bIdxs.slice(0, matchCount))
-                      const rmBank = new Set(bkIdxs.slice(0, matchCount))
-                      for (const p of n) {
-                        const [bi, bki] = p.split('-').map(Number)
-                        if (rmBook.has(bi) || rmBank.has(bki)) n.delete(p)
-                      }
-                      return n
-                    })
-                  }} disabled={bookChecked.size === 0 || bankChecked.size === 0}
-                    style={{ ...S.btn, background: (bookChecked.size > 0 && bankChecked.size > 0) ? '#6366f1' : '#d4d4d8', color: '#fff', fontSize: 11, marginTop: 6 }}>
-                    ✅ 确认匹配 ({Math.min(bookChecked.size, bankChecked.size)}对){smartPairs.size > 0 ? ` — 智能匹配${smartPairs.size}对` : ''}
+                    setAiError('')
+                    setResult((prev: any) => { const n = structuredClone(prev); n.summary.matched_count += matched; return n })
+                    // Mark ALL selected book items
+                    for (const bidx of bIdxs) {
+                      const bIt = bookItems[bidx]
+                      if (!bIt) continue
+                      newFixed.add(`${bIt.date}|${bIt.amount}|${bIt.summary}`)
+                      matched++
+                    }
+                    // Mark ALL selected bank items
+                    for (const bkx of bkIdxs) {
+                      const bkIt = bankItems[bkx]
+                      if (!bkIt) continue
+                      newFixed.add(`${bkIt.date}|${bkIt.amount}|${bkIt.summary}`)
+                    }
+                    setFixedItems(newFixed)
+                    setBookChecked(new Set()); setBankChecked(new Set())
+                    setAiError('')
+                    setResult((prev: any) => { const n = structuredClone(prev); n.summary.matched_count += matched; return n })
+                    const allBookFixed = bookItems.length === 0 || (bookItems as any[]).every((it: any) => newFixed.has(itemKey(it)))
+                    const allBankFixed = bankItems.length === 0 || (bankItems as any[]).every((it: any) => newFixed.has(itemKey(it)))
+                    if (allBookFixed && allBankFixed) {
+                      const finalFixed = new Set(newFixed)
+                      for (const it of bookItems) finalFixed.add(itemKey(it))
+                      for (const it of bankItems) finalFixed.add(itemKey(it))
+                      setFixedItems(finalFixed)
+                    }
+                  }}
+                  style={{ width: '100%', padding: '8px 0', border: 'none', borderRadius: 8,
+                    background: (bookChecked.size > 0 || bankChecked.size > 0) ? '#6366f1' : '#d4d4d8',
+                    color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                    pointerEvents: 'auto', position: 'relative', zIndex: 20 }}>
+                    ✅ {bookChecked.size > 0 && bankChecked.size > 0
+                      ? `确认手工匹配 (企业 ${bookChecked.size} 笔 | 银行 ${bankChecked.size} 笔)`
+                      : bookChecked.size > 0
+                      ? `确认单边核销 (企业 ${bookChecked.size} 笔)`
+                      : bankChecked.size > 0
+                      ? `确认单边核销 (银行 ${bankChecked.size} 笔)`
+                      : '请勾选要匹配的明细'}
                   </button>
                 </div>
               </div>

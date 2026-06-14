@@ -435,13 +435,21 @@ export default function TaskManager() {
 
   // 从数据库加载
   useEffect(() => {
-    loadTasks().then(data => {
-      if (data.length > 0) setTasks(data)
-      setDbLoaded(true)
-    }).catch((e) => {
-      console.error("DB load failed:", e)
-      setDbLoaded(true)
-    })
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      loadTasks().then(data => {
+        if (cancelled) return
+        if (data.length > 0) setTasks(data)
+        setDbLoaded(true)
+      }).catch((e) => {
+        console.error("DB load failed:", e)
+        if (!cancelled) setDbLoaded(true)
+      })
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [])
 
   // 保存到数据库（立即保存，不延时）

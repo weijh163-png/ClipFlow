@@ -10,8 +10,10 @@ export function TaskReminder() {
   const [dismissed, setDismissed] = useState<Set<string>>(new Set())
 
   useEffect(() => {
+    let cancelled = false
     const check = async () => {
       const tasks = await loadTasks()
+      if (cancelled) return
       const now = Date.now()
       const urgent = tasks.filter(task => {
         if (task.completed || dismissed.has(task.id)) return false
@@ -20,9 +22,13 @@ export function TaskReminder() {
       })
       setUrgentTasks(urgent)
     }
-    check()
+    const firstCheck = setTimeout(() => { check().catch(() => {}) }, 2500)
     const interval = setInterval(check, 60000)
-    return () => clearInterval(interval)
+    return () => {
+      cancelled = true
+      clearTimeout(firstCheck)
+      clearInterval(interval)
+    }
   }, [dismissed])
 
   if (urgentTasks.length === 0) return null

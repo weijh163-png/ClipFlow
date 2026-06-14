@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -23,6 +25,8 @@ static HOOK_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::nul
 static KEYBOARD_HOOK_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
 static RADIAL_RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_SHORTCUT_DOWN: AtomicBool = AtomicBool::new(false);
+static TOGGLE_SHORTCUT_DOWN: AtomicBool = AtomicBool::new(false);
+static TOGGLE_SHORTCUT_REGISTERED: AtomicBool = AtomicBool::new(false);
 static RADIAL_START_X: AtomicI32 = AtomicI32::new(0);
 static RADIAL_START_Y: AtomicI32 = AtomicI32::new(0);
 static LAST_MOVE_EMIT_MS: AtomicU64 = AtomicU64::new(0);
@@ -100,14 +104,11 @@ unsafe extern "system" fn mouse_hook_callback(
             // Ctrl+Shift+RightClick → toggle main window
             if ctrl && shift {
                 if let Some(app) = APP_HANDLE.get() {
-                    if let Some(w) = app.get_webview_window("main") {
-                        if w.is_visible().unwrap_or(false) {
-                            let _ = w.hide();
-                        } else {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    let app_handle = app.clone();
+                    let state = app.state::<Arc<Mutex<crate::SlideState>>>().inner().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::toggle_main_window_impl(app_handle, state).await;
+                    });
                 }
                 return LRESULT(1);
             }
@@ -190,11 +191,33 @@ unsafe extern "system" fn keyboard_hook_callback(
         let msg = w_param.0 as u32;
         let kb = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
         let is_v = kb.vkCode == 0x56;
+        let is_c = kb.vkCode == 0x43;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
         if is_v && is_up {
             CLIPBOARD_SHORTCUT_DOWN.store(false, Ordering::SeqCst);
+        }
+        if is_c && is_up {
+            TOGGLE_SHORTCUT_DOWN.store(false, Ordering::SeqCst);
+        }
+
+        if is_c && is_down && !TOGGLE_SHORTCUT_REGISTERED.load(Ordering::SeqCst) {
+            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0;
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
+            let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16) & 0x8000 != 0;
+
+            if alt && !ctrl && !shift {
+                if !TOGGLE_SHORTCUT_DOWN.swap(true, Ordering::SeqCst) {
+                    if let Some(app) = APP_HANDLE.get() {
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::toggle_main_window_now(&app);
+                        });
+                    }
+                }
+                return LRESULT(1);
+            }
         }
 
         if is_v && is_down {
@@ -220,6 +243,47 @@ unsafe extern "system" fn keyboard_hook_callback(
     CallNextHookEx(Some(h), n_code, w_param, l_param)
 }
 
+pub fn set_toggle_shortcut_registered(registered: bool) {
+    TOGGLE_SHORTCUT_REGISTERED.store(registered, Ordering::SeqCst);
+    TOGGLE_SHORTCUT_DOWN.store(false, Ordering::SeqCst);
+}
+
+pub fn install_toggle_hotkey(app: &AppHandle) -> bool {
+    const TOGGLE_HOTKEY_ID: i32 = 0x4301;
+
+    let app = app.clone();
+    let (status_tx, status_rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || unsafe {
+        let modifiers = HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0);
+        let registered = RegisterHotKey(None, TOGGLE_HOTKEY_ID, modifiers, 0x43).is_ok();
+        let _ = status_tx.send(registered);
+        if !registered {
+            return;
+        }
+
+        let mut message = MSG::default();
+        loop {
+            if !GetMessageW(&mut message, None, 0, 0).as_bool() {
+                continue;
+            }
+            if message.message == WM_HOTKEY
+                && message.wParam.0 == TOGGLE_HOTKEY_ID as usize
+            {
+                let toggle_app = app.clone();
+                thread::spawn(move || {
+                    crate::toggle_main_window_now(&toggle_app);
+                });
+            }
+        }
+    });
+
+    let registered = status_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap_or(false);
+    set_toggle_shortcut_registered(registered);
+    registered
+}
+
 pub fn install_mouse_hook(app: &AppHandle) {
     APP_HANDLE.set(app.clone()).ok();
     let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_callback), None, 0) };
@@ -237,7 +301,7 @@ pub fn install_mouse_hook(app: &AppHandle) {
     match keyboard_hook {
         Ok(h) => {
             KEYBOARD_HOOK_HANDLE.store(h.0, Ordering::SeqCst);
-            log::info!("Global keyboard hook installed (Ctrl+Shift+V)");
+            log::info!("Global keyboard hook installed (Ctrl+Shift+V / Alt+C fallback)");
         }
         Err(e) => {
             log::warn!("Failed to install keyboard hook: {}", e);

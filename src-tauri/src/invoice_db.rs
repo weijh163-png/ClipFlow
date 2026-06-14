@@ -14,6 +14,8 @@ pub struct Invoice {
     pub counterparty: String,
     pub summary: String,
     pub amount: f64,
+    pub tax_amount: f64,
+    pub paid_amount: f64,
     pub direction: String,
     pub category: String,
     pub status: String,
@@ -45,6 +47,55 @@ pub struct MatchResult {
     pub diff: f64,
     pub match_type: String,
     pub confidence: f64,
+}
+
+// ═══════════════════════════════════════════ Tax Recon Types ═══
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TaxEntry {
+    pub id: Option<i64>,
+    pub date: String,
+    pub voucher_no: String,
+    pub summary: String,
+    pub amount: f64,
+    pub counterparty: String,
+    pub matched: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TaxMatchResult {
+    pub tax_entry_id: i64,
+    pub invoice_id: i64,
+    pub tax_date: String,
+    pub invoice_date: String,
+    pub voucher_no: String,
+    pub invoice_no: String,
+    pub tax_summary: String,
+    pub invoice_summary: String,
+    pub counterparty: String,
+    pub tax_amount: f64,
+    pub invoice_tax: f64,
+    pub diff: f64,
+    pub match_type: String,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct TaxReconResult {
+    pub matches: Vec<TaxMatchResult>,
+    pub unmatched_tax: Vec<TaxEntry>,
+    pub unmatched_invoices: Vec<Invoice>,
+    pub summary: TaxReconSummary,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct TaxReconSummary {
+    pub total_tax_entries: i64,
+    pub total_invoices_with_tax: i64,
+    pub matched_count: i64,
+    pub match_rate: f64,
+    pub total_tax_amount: f64,
+    pub total_matched_tax: f64,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -87,6 +138,8 @@ pub struct ReconSummary {
     pub unmatched_invoice_count: i64,
     pub unmatched_bank_count: i64,
     pub match_rate: f64,
+    pub invoice_match_rate: f64,
+    pub bank_match_rate: f64,
     pub total_invoice_amount: f64,
     pub total_matched_amount: f64,
 }
@@ -98,6 +151,12 @@ pub struct ReconSummary {
 static DB_INIT: std::sync::OnceLock<Mutex<bool>> = std::sync::OnceLock::new();
 
 fn db_path() -> PathBuf {
+    if let Some(data_dir) = dirs_next::data_dir() {
+        let dir = data_dir.join("com.xiaomishu.efficiency-tools");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("invoice_recon.db");
+    }
+    // 回退：exe 所在目录
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -123,6 +182,7 @@ fn ensure_tables() -> Result<(), String> {
             counterparty TEXT NOT NULL DEFAULT '',
             summary TEXT NOT NULL DEFAULT '',
             amount REAL NOT NULL DEFAULT 0,
+            tax_amount REAL NOT NULL DEFAULT 0,
             direction TEXT NOT NULL DEFAULT 'in',
             category TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'unpaid',
@@ -150,14 +210,54 @@ fn ensure_tables() -> Result<(), String> {
             FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE,
             FOREIGN KEY (bank_txn_id) REFERENCES bank_transactions(id) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS tax_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT NOT NULL,
+            voucher_no TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            amount REAL NOT NULL DEFAULT 0,
+            counterparty TEXT NOT NULL DEFAULT '',
+            matched INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        );
+        CREATE TABLE IF NOT EXISTS tax_match_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tax_entry_id INTEGER NOT NULL,
+            invoice_id INTEGER NOT NULL,
+            match_type TEXT NOT NULL DEFAULT 'auto',
+            confidence REAL NOT NULL DEFAULT 1.0,
+            diff REAL NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            FOREIGN KEY (tax_entry_id) REFERENCES tax_entries(id) ON DELETE CASCADE,
+            FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE
+        );
         CREATE INDEX IF NOT EXISTS idx_invoices_date ON invoices(date);
         CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
         CREATE INDEX IF NOT EXISTS idx_invoices_counterparty ON invoices(counterparty);
         CREATE INDEX IF NOT EXISTS idx_bank_txns_date ON bank_transactions(date);
         CREATE INDEX IF NOT EXISTS idx_match_invoice ON match_results(invoice_id);
-        CREATE INDEX IF NOT EXISTS idx_match_bank ON match_results(bank_txn_id);",
+        CREATE INDEX IF NOT EXISTS idx_match_bank ON match_results(bank_txn_id);
+        CREATE INDEX IF NOT EXISTS idx_tax_entries_date ON tax_entries(date);
+        CREATE INDEX IF NOT EXISTS idx_tax_match_tax ON tax_match_results(tax_entry_id);
+        CREATE INDEX IF NOT EXISTS idx_tax_match_inv ON tax_match_results(invoice_id);",
     )
     .map_err(|e| format!("创建表失败: {}", e))?;
+    // Migration: add tax_amount column if it doesn't exist (for existing DBs)
+    let has_col: bool = conn
+        .prepare("SELECT tax_amount FROM invoices LIMIT 0")
+        .is_ok();
+    if !has_col {
+        conn.execute_batch("ALTER TABLE invoices ADD COLUMN tax_amount REAL NOT NULL DEFAULT 0")
+            .map_err(|e| format!("数据库迁移失败: {}", e))?;
+    }
+    // Migration: add paid_amount column if it doesn't exist
+    let has_paid: bool = conn
+        .prepare("SELECT paid_amount FROM invoices LIMIT 0")
+        .is_ok();
+    if !has_paid {
+        conn.execute_batch("ALTER TABLE invoices ADD COLUMN paid_amount REAL NOT NULL DEFAULT 0")
+            .map_err(|e| format!("数据库迁移失败: {}", e))?;
+    }
     Ok(())
 }
 
@@ -183,8 +283,8 @@ pub fn import_invoices(invoices: Vec<Invoice>) -> Result<i64, String> {
     let mut count: i64 = 0;
     let mut stmt = conn
         .prepare(
-            "INSERT INTO invoices (date, invoice_no, counterparty, summary, amount, direction, category, status, matched)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO invoices (date, invoice_no, counterparty, summary, amount, tax_amount, paid_amount, direction, category, status, matched)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .map_err(|e| format!("准备语句失败: {}", e))?;
 
@@ -195,6 +295,8 @@ pub fn import_invoices(invoices: Vec<Invoice>) -> Result<i64, String> {
             inv.counterparty,
             inv.summary,
             inv.amount,
+            inv.tax_amount,
+            inv.paid_amount,
             inv.direction,
             inv.category,
             inv.status,
@@ -238,10 +340,10 @@ pub fn get_all_invoices(status_filter: String) -> Result<Vec<Invoice>, String> {
     init_db_once();
     let conn = get_conn()?;
     let query = if status_filter.is_empty() || status_filter == "all" {
-        "SELECT id, date, invoice_no, counterparty, summary, amount, direction, category, status, matched FROM invoices ORDER BY date DESC".to_string()
+        "SELECT id, date, invoice_no, counterparty, summary, amount, tax_amount, paid_amount, direction, category, status, matched FROM invoices ORDER BY date DESC".to_string()
     } else {
         format!(
-            "SELECT id, date, invoice_no, counterparty, summary, amount, direction, category, status, matched FROM invoices WHERE status = '{}' ORDER BY date DESC",
+            "SELECT id, date, invoice_no, counterparty, summary, amount, tax_amount, paid_amount, direction, category, status, matched FROM invoices WHERE status = '{}' ORDER BY date DESC",
             status_filter.replace('\'', "")
         )
     };
@@ -255,10 +357,12 @@ pub fn get_all_invoices(status_filter: String) -> Result<Vec<Invoice>, String> {
                 counterparty: row.get(3)?,
                 summary: row.get(4)?,
                 amount: row.get(5)?,
-                direction: row.get(6)?,
-                category: row.get(7)?,
-                status: row.get(8)?,
-                matched: row.get::<_, i32>(9)? != 0,
+                tax_amount: row.get(6)?,
+                paid_amount: row.get(7)?,
+                direction: row.get(8)?,
+                category: row.get(9)?,
+                status: row.get(10)?,
+                matched: row.get::<_, i32>(11)? != 0,
             })
         })
         .map_err(|e| format!("查询失败: {}", e))?;
@@ -319,6 +423,295 @@ pub fn delete_invoice(id: i64) -> Result<(), String> {
 }
 
 // ═══════════════════════════════════════════════════════
+//  Tax Recon — 销项税额核销
+// ═══════════════════════════════════════════════════════
+
+#[tauri::command]
+pub fn import_tax_entries(entries: Vec<TaxEntry>) -> Result<i64, String> {
+    init_db_once();
+    let conn = get_conn()?;
+    let mut count: i64 = 0;
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO tax_entries (date, voucher_no, summary, amount, counterparty, matched)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .map_err(|e| format!("准备语句失败: {}", e))?;
+    for e in &entries {
+        stmt.execute(rusqlite::params![e.date, e.voucher_no, e.summary, e.amount, e.counterparty, e.matched])
+            .map_err(|e| format!("插入税额条目失败: {}", e))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn get_all_tax_entries() -> Result<Vec<TaxEntry>, String> {
+    init_db_once();
+    let conn = get_conn()?;
+    let mut stmt = conn
+        .prepare("SELECT id, date, voucher_no, summary, amount, counterparty, matched FROM tax_entries ORDER BY date DESC")
+        .map_err(|e| format!("查询失败: {}", e))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(TaxEntry {
+                id: Some(row.get(0)?),
+                date: row.get(1)?,
+                voucher_no: row.get(2)?,
+                summary: row.get(3)?,
+                amount: row.get(4)?,
+                counterparty: row.get(5)?,
+                matched: row.get::<_, i32>(6)? != 0,
+            })
+        })
+        .map_err(|e| format!("查询失败: {}", e))?;
+    let mut entries = Vec::new();
+    for r in rows { entries.push(r.map_err(|e| format!("读取行失败: {}", e))?); }
+    Ok(entries)
+}
+
+#[tauri::command]
+pub fn clear_tax_data() -> Result<(), String> {
+    init_db_once();
+    let conn = get_conn()?;
+    conn.execute_batch("DELETE FROM tax_match_results; DELETE FROM tax_entries;")
+        .map_err(|e| format!("清空税务数据失败: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_tax_match_results() -> Result<Vec<TaxMatchResult>, String> {
+    init_db_once();
+    let conn = get_conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT tmr.tax_entry_id, tmr.invoice_id, te.date, i.date, te.voucher_no, i.invoice_no,
+                    te.summary, i.summary, te.counterparty, te.amount, i.tax_amount, tmr.diff, tmr.match_type, tmr.confidence
+             FROM tax_match_results tmr
+             JOIN tax_entries te ON te.id = tmr.tax_entry_id
+             JOIN invoices i ON i.id = tmr.invoice_id
+             ORDER BY te.date DESC",
+        )
+        .map_err(|e| format!("查询匹配结果失败: {}", e))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(TaxMatchResult {
+                tax_entry_id: row.get(0)?,
+                invoice_id: row.get(1)?,
+                tax_date: row.get(2)?,
+                invoice_date: row.get(3)?,
+                voucher_no: row.get(4)?,
+                invoice_no: row.get(5)?,
+                tax_summary: row.get(6)?,
+                invoice_summary: row.get(7)?,
+                counterparty: row.get(8)?,
+                tax_amount: row.get(9)?,
+                invoice_tax: row.get(10)?,
+                diff: row.get(11)?,
+                match_type: row.get(12)?,
+                confidence: row.get(13)?,
+            })
+        })
+        .map_err(|e| format!("读取匹配结果失败: {}", e))?;
+    let mut results = Vec::new();
+    for r in rows { results.push(r.map_err(|e| format!("读取行失败: {}", e))?); }
+    Ok(results)
+}
+
+#[tauri::command]
+pub fn get_tax_recon_summary() -> Result<TaxReconSummary, String> {
+    init_db_once();
+    let conn = get_conn()?;
+    let total_tax: i64 = conn.query_row("SELECT COUNT(*) FROM tax_entries", [], |r| r.get(0)).unwrap_or(0);
+    let invoices_with_tax: i64 = conn.query_row("SELECT COUNT(*) FROM invoices WHERE tax_amount > 0", [], |r| r.get(0)).unwrap_or(0);
+    let matched: i64 = conn.query_row("SELECT COUNT(*) FROM tax_match_results", [], |r| r.get(0)).unwrap_or(0);
+    let total_tax_amount: f64 = conn.query_row("SELECT COALESCE(SUM(amount),0) FROM tax_entries", [], |r| r.get(0)).unwrap_or(0.0);
+    let total_matched: f64 = conn.query_row(
+        "SELECT COALESCE(SUM(te.amount),0) FROM tax_match_results tmr JOIN tax_entries te ON te.id=tmr.tax_entry_id", [], |r| r.get(0)).unwrap_or(0.0);
+    let total = total_tax + invoices_with_tax;
+    let match_rate = if total > 0 { (matched as f64 * 2.0 / total as f64 * 1000.0).round() / 10.0 } else { 0.0 };
+    Ok(TaxReconSummary { total_tax_entries: total_tax, total_invoices_with_tax: invoices_with_tax, matched_count: matched, match_rate, total_tax_amount, total_matched_tax: total_matched })
+}
+
+// ─── Tax Matching Engine ──────────────────────────────
+
+#[tauri::command]
+pub fn run_tax_recon() -> Result<TaxReconResult, String> {
+    init_db_once();
+    let conn = get_conn()?;
+    let entity_db = crate::reconciliation::load_entity_db();
+
+    // Load tax entries (unmatched)
+    let mut te_stmt = conn.prepare("SELECT id, date, voucher_no, summary, amount, counterparty FROM tax_entries WHERE matched=0")
+        .map_err(|e| format!("查询税额条目失败: {}", e))?;
+    let tax_entries: Vec<(i64, String, String, String, f64, String)> = te_stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))
+        .map_err(|e| format!("读取税额条目失败: {}", e))?
+        .filter_map(|r| r.ok()).collect();
+
+    // Load invoices with tax (unmatched)
+    let mut inv_stmt = conn.prepare("SELECT id, date, invoice_no, counterparty, summary, tax_amount FROM invoices WHERE matched=0 AND tax_amount>0.001")
+        .map_err(|e| format!("查询发票税额失败: {}", e))?;
+    let invoices: Vec<(i64, String, String, String, String, f64)> = inv_stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))
+        .map_err(|e| format!("读取发票税额失败: {}", e))?
+        .filter_map(|r| r.ok()).collect();
+
+    let mut matches: Vec<TaxMatchResult> = Vec::new();
+    let mut used_te = std::collections::HashSet::new();
+    let mut used_inv = std::collections::HashSet::new();
+
+    // R1: Exact tax match — same amount (±0.01), date ≤3d, token overlap ≥30%
+    for (te_id, te_date, te_vch, te_sum, te_amt, te_cp) in &tax_entries {
+        if used_te.contains(te_id) { continue; }
+        for (inv_id, inv_date, inv_no, inv_cp, inv_sum, inv_tax) in &invoices {
+            if used_inv.contains(inv_id) { continue; }
+            if (te_amt - inv_tax).abs() > 0.01 { continue; }
+            if days_between(te_date, inv_date) > 3 { continue; }
+            let mut te_tokens = cn_tokens(te_sum);
+            te_tokens.extend(augment_tokens_with_entities(&format!("{} {}", te_cp, te_sum), &entity_db));
+            let inv_text = format!("{} {}", inv_cp, inv_sum);
+            let mut inv_tokens = cn_tokens(&inv_text);
+            inv_tokens.extend(augment_tokens_with_entities(&inv_text, &entity_db));
+            if !te_tokens.is_empty() && !inv_tokens.is_empty() {
+                let hits = te_tokens.iter().filter(|t| inv_tokens.contains(t)).count();
+                if (hits as f64 / te_tokens.len() as f64) < 0.30 { continue; }
+            }
+            matches.push(TaxMatchResult {
+                tax_entry_id: *te_id, invoice_id: *inv_id,
+                tax_date: te_date.clone(), invoice_date: inv_date.clone(),
+                voucher_no: te_vch.clone(), invoice_no: inv_no.clone(),
+                tax_summary: te_sum.clone(), invoice_summary: inv_sum.clone(),
+                counterparty: te_cp.clone(),
+                tax_amount: *te_amt, invoice_tax: *inv_tax, diff: (te_amt - inv_tax).abs(),
+                match_type: "精确匹配".into(), confidence: 1.0,
+            });
+            used_te.insert(*te_id); used_inv.insert(*inv_id); break;
+        }
+    }
+
+    // R2: Tolerance match — amount ±0.50, date ≤7d, token ≥15%, best match
+    for (te_id, te_date, te_vch, te_sum, te_amt, te_cp) in &tax_entries {
+        if used_te.contains(te_id) { continue; }
+        let mut best: Option<(i64, f64, String, String, String, String, f64)> = None;
+        for (inv_id, inv_date, inv_no, inv_cp, inv_sum, inv_tax) in &invoices {
+            if used_inv.contains(inv_id) { continue; }
+            if (te_amt - inv_tax).abs() > 0.50 { continue; }
+            if days_between(te_date, inv_date) > 7 { continue; }
+            let mut te_tokens = cn_tokens(te_sum);
+            te_tokens.extend(augment_tokens_with_entities(&format!("{} {}", te_cp, te_sum), &entity_db));
+            let inv_text = format!("{} {}", inv_cp, inv_sum);
+            let mut inv_tokens = cn_tokens(&inv_text);
+            inv_tokens.extend(augment_tokens_with_entities(&inv_text, &entity_db));
+            let sim = if te_tokens.is_empty() || inv_tokens.is_empty() { 0.5 }
+            else { te_tokens.iter().filter(|t| inv_tokens.contains(t)).count() as f64 / te_tokens.len().max(inv_tokens.len()) as f64 };
+            if sim >= 0.15 && (best.is_none() || sim > best.as_ref().unwrap().6) {
+                best = Some((*inv_id, *inv_tax, inv_date.clone(), inv_no.clone(), inv_cp.clone(), inv_sum.clone(), sim));
+            }
+        }
+        if let Some((inv_id, inv_tax, inv_date, inv_no, inv_cp, inv_sum, _sim)) = best {
+            matches.push(TaxMatchResult {
+                tax_entry_id: *te_id, invoice_id: inv_id,
+                tax_date: te_date.clone(), invoice_date: inv_date,
+                voucher_no: te_vch.clone(), invoice_no: inv_no,
+                tax_summary: te_sum.clone(), invoice_summary: inv_sum,
+                counterparty: te_cp.clone(),
+                tax_amount: *te_amt, invoice_tax: inv_tax, diff: (te_amt - inv_tax).abs(),
+                match_type: "容差匹配".into(), confidence: 0.85,
+            });
+            used_te.insert(*te_id); used_inv.insert(inv_id);
+        }
+    }
+
+    // R3: Cross-period — amount ±2.0, date ≤30d, token ≥10%, greedy
+    for (te_id, te_date, te_vch, te_sum, te_amt, te_cp) in &tax_entries {
+        if used_te.contains(te_id) { continue; }
+        for (inv_id, inv_date, inv_no, inv_cp, inv_sum, inv_tax) in &invoices {
+            if used_inv.contains(inv_id) { continue; }
+            if (te_amt - inv_tax).abs() > 2.0 { continue; }
+            if days_between(te_date, inv_date) > 30 { continue; }
+            let te_tokens = cn_tokens(te_sum);
+            let inv_text = format!("{} {}", inv_cp, inv_sum);
+            let inv_tokens = cn_tokens(&inv_text);
+            if !te_tokens.is_empty() && !inv_tokens.is_empty() {
+                let hits = te_tokens.iter().filter(|t| inv_tokens.contains(t)).count();
+                if (hits as f64 / te_tokens.len().max(inv_tokens.len()) as f64) < 0.10 { continue; }
+            }
+            matches.push(TaxMatchResult {
+                tax_entry_id: *te_id, invoice_id: *inv_id,
+                tax_date: te_date.clone(), invoice_date: inv_date.clone(),
+                voucher_no: te_vch.clone(), invoice_no: inv_no.clone(),
+                tax_summary: te_sum.clone(), invoice_summary: inv_sum.clone(),
+                counterparty: te_cp.clone(),
+                tax_amount: *te_amt, invoice_tax: *inv_tax, diff: (te_amt - inv_tax).abs(),
+                match_type: "跨期匹配".into(), confidence: 0.65,
+            });
+            used_te.insert(*te_id); used_inv.insert(*inv_id); break;
+        }
+    }
+
+    // R4: Unique tax amount auto-match — exact cents + unique on both sides
+    let mut amt_te_map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    let mut amt_inv_map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    for (te_id, _, _, _, te_amt, _) in &tax_entries { if !used_te.contains(te_id) { amt_te_map.entry((te_amt*100.0).round() as i64).or_default().push(*te_id); } }
+    for (inv_id, _, _, _, _, inv_tax) in &invoices { if !used_inv.contains(inv_id) { amt_inv_map.entry((inv_tax*100.0).round() as i64).or_default().push(*inv_id); } }
+    for (amt_k, te_ids) in &amt_te_map {
+        if te_ids.len() != 1 { continue; }
+        if let Some(inv_ids) = amt_inv_map.get(amt_k) {
+            if inv_ids.len() != 1 { continue; }
+            let te = tax_entries.iter().find(|(id,_,_,_,_,_)| *id==te_ids[0]).unwrap();
+            let inv = invoices.iter().find(|(id,_,_,_,_,_)| *id==inv_ids[0]).unwrap();
+            matches.push(TaxMatchResult {
+                tax_entry_id: te.0, invoice_id: inv.0,
+                tax_date: te.1.clone(), invoice_date: inv.1.clone(),
+                voucher_no: te.2.clone(), invoice_no: inv.2.clone(),
+                tax_summary: te.3.clone(), invoice_summary: inv.4.clone(),
+                counterparty: te.5.clone(),
+                tax_amount: te.4, invoice_tax: inv.5, diff: (te.4 - inv.5).abs(),
+                match_type: "唯一金额匹配".into(), confidence: 0.80,
+            });
+            used_te.insert(te.0); used_inv.insert(inv.0);
+        }
+    }
+
+    // Save match results
+    let mut ins_stmt = conn.prepare("INSERT INTO tax_match_results (tax_entry_id, invoice_id, match_type, confidence, diff) VALUES (?1,?2,?3,?4,?5)")
+        .map_err(|e| format!("准备插入税务匹配失败: {}", e))?;
+    for m in &matches {
+        ins_stmt.execute(rusqlite::params![m.tax_entry_id, m.invoice_id, m.match_type, m.confidence, m.diff])
+            .map_err(|e| format!("保存税务匹配失败: {}", e))?;
+    }
+    for te_id in &used_te { conn.execute("UPDATE tax_entries SET matched=1 WHERE id=?1", rusqlite::params![te_id]).ok(); }
+    for inv_id in &used_inv { conn.execute("UPDATE invoices SET matched=1, status='paid' WHERE id=?1", rusqlite::params![inv_id]).ok(); }
+
+    // Build result
+    let unmatched_tax: Vec<TaxEntry> = tax_entries.iter().filter(|(id,_,_,_,_,_)| !used_te.contains(id)).map(|(id,d,vch,s,amt,cp)| TaxEntry { id:Some(*id), date:d.clone(), voucher_no:vch.clone(), summary:s.clone(), amount:*amt, counterparty:cp.clone(), matched:false }).collect();
+    let unmatched_inv: Vec<Invoice> = invoices.iter().filter(|(id,_,_,_,_,_)| !used_inv.contains(id)).map(|(id,d,no,cp,s,tax)| Invoice { id:Some(*id), date:d.clone(), invoice_no:no.clone(), counterparty:cp.clone(), summary:s.clone(), amount:0.0, tax_amount:*tax, paid_amount:0.0, direction:"in".into(), category:String::new(), status:"unpaid".into(), matched:false }).collect();
+
+    let total_inv_tax = invoices.iter().filter(|(id,_,_,_,_,_)| !used_inv.contains(id)).count() as i64 + matches.len() as i64;
+    let total_entries = tax_entries.len() as i64;
+    let matched_count = matches.len() as i64;
+    let total_tax_amount: f64 = tax_entries.iter().map(|(_,_,_,_,a,_)| a).sum();
+    let total_matched_tax: f64 = matches.iter().map(|m| m.tax_amount).sum();
+    let total = total_entries + total_inv_tax;
+    let match_rate = if total > 0 { (matched_count as f64 * 2.0 / total as f64 * 1000.0).round() / 10.0 } else { 0.0 };
+
+    Ok(TaxReconResult {
+        matches,
+        unmatched_tax,
+        unmatched_invoices: unmatched_inv,
+        summary: TaxReconSummary {
+            total_tax_entries: total_entries,
+            total_invoices_with_tax: total_inv_tax,
+            matched_count,
+            match_rate,
+            total_tax_amount,
+            total_matched_tax,
+        },
+    })
+}
+
+// ═══════════════════════════════════════════════════════
 //  Matching Engine (TypeScript equivalent logic in Rust)
 // ═══════════════════════════════════════════════════════
 
@@ -340,6 +733,20 @@ fn cn_tokens(s: &str) -> Vec<String> {
         }
     }
     tokens
+}
+
+/// 增强词元：从文本中提取实体名称并归一化后加入匹配词元池
+fn augment_tokens_with_entities(text: &str, entity_db: &crate::reconciliation::EntityDB) -> Vec<String> {
+    let mut extra = Vec::new();
+    let entities = crate::reconciliation::extract_entity_names(text);
+    for (raw_name, _entity_type) in &entities {
+        let normalized = crate::reconciliation::normalize_entity(raw_name, entity_db);
+        if !normalized.is_empty() {
+            // 归一化后的实体名作为扩展词元
+            extra.push(normalized);
+        }
+    }
+    extra
 }
 
 fn days_between(a: &str, b: &str) -> i64 {
@@ -373,6 +780,8 @@ fn days_between(a: &str, b: &str) -> i64 {
 pub fn run_invoice_recon() -> Result<ReconResultData, String> {
     init_db_once();
     let conn = get_conn()?;
+    // Load entity DB for alias normalization
+    let entity_db = crate::reconciliation::load_entity_db();
 
     // Load all data
     let mut inv_stmt = conn
@@ -416,6 +825,37 @@ pub fn run_invoice_recon() -> Result<ReconResultData, String> {
     let mut used_invoices = std::collections::HashSet::new();
     let mut used_bank = std::collections::HashSet::new();
 
+    // R0: 红冲核销 — 红冲/作废发票与正常发票配对核销，无需银行流水
+    // 在 R1 之前直接标记双方 matched + paid，不通过 match_results FK
+    {
+        let mut red_pairs: Vec<(i64, i64)> = Vec::new(); // (red_id, normal_id)
+        for (inv_id, inv_date, _inv_no, inv_cp, _inv_sum, inv_amt, inv_dir) in &invoices {
+            if *inv_dir != "out" { continue; }
+            if used_invoices.contains(inv_id) { continue; }
+            for (bk_id, bk_date, _bk_no, bk_cp, bk_sum, bk_amt, bk_dir) in &invoices {
+                if *bk_dir != "in" { continue; }
+                if used_invoices.contains(bk_id) { continue; }
+                if inv_id == bk_id { continue; }
+                if (inv_amt * 100.0).round() as i64 != (bk_amt * 100.0).round() as i64 { continue; }
+                if !inv_cp.is_empty() && !bk_cp.is_empty() && inv_cp != bk_cp {
+                    let inv_tok = cn_tokens(inv_cp);
+                    let bk_tok = cn_tokens(bk_cp);
+                    if inv_tok.iter().filter(|t| bk_tok.contains(t)).count() == 0 { continue; }
+                }
+                if days_between(inv_date, bk_date) > 90 { continue; }
+                // Don't insert into match_results; just mark matched on both sides
+                red_pairs.push((*inv_id, *bk_id));
+                break;
+            }
+        }
+        for (red_id, normal_id) in &red_pairs {
+            conn.execute("UPDATE invoices SET matched=1, paid_amount=amount, status='paid' WHERE id=?1", rusqlite::params![red_id]).ok();
+            conn.execute("UPDATE invoices SET matched=1, paid_amount=amount, status='paid' WHERE id=?1", rusqlite::params![normal_id]).ok();
+            used_invoices.insert(*red_id);
+            used_invoices.insert(*normal_id);
+        }
+    }
+
     // R1: Exact match — same direction, same amount (tolerance 0.01), date within 3 days
     for (inv_id, inv_date, inv_no, inv_cp, inv_sum, inv_amt, inv_dir) in &invoices {
         if used_invoices.contains(inv_id) { continue; }
@@ -425,10 +865,14 @@ pub fn run_invoice_recon() -> Result<ReconResultData, String> {
             if (inv_amt - bk_amt).abs() > 0.01 { continue; }
             if days_between(inv_date, bk_date) > 3 { continue; }
 
-            // Token overlap check
-            let inv_tokens = cn_tokens(inv_sum);
+            // Token overlap check (with entity normalization)
+            let mut inv_tokens = cn_tokens(inv_sum);
+            let inv_entities = augment_tokens_with_entities(&format!("{} {}", inv_cp, inv_sum), &entity_db);
+            inv_tokens.extend(inv_entities);
             let bk_text = format!("{} {}", bk_cp, bk_sum);
-            let bk_tokens = cn_tokens(&bk_text);
+            let mut bk_tokens = cn_tokens(&bk_text);
+            let bk_entities = augment_tokens_with_entities(&bk_text, &entity_db);
+            bk_tokens.extend(bk_entities);
             if !inv_tokens.is_empty() && !bk_tokens.is_empty() {
                 let hits = inv_tokens.iter().filter(|t| bk_tokens.contains(t)).count();
                 let ratio = hits as f64 / inv_tokens.len() as f64;
@@ -467,9 +911,11 @@ pub fn run_invoice_recon() -> Result<ReconResultData, String> {
             if (inv_amt - bk_amt).abs() > 0.5 { continue; }
             if days_between(inv_date, bk_date) > 7 { continue; }
 
-            let inv_tokens = cn_tokens(inv_sum);
+            let mut inv_tokens = cn_tokens(inv_sum);
+            inv_tokens.extend(augment_tokens_with_entities(&format!("{} {}", inv_cp, inv_sum), &entity_db));
             let bk_text = format!("{} {}", bk_cp, bk_sum);
-            let bk_tokens = cn_tokens(&bk_text);
+            let mut bk_tokens = cn_tokens(&bk_text);
+            bk_tokens.extend(augment_tokens_with_entities(&bk_text, &entity_db));
             let sim = if inv_tokens.is_empty() || bk_tokens.is_empty() {
                 0.5
             } else {
@@ -508,6 +954,14 @@ pub fn run_invoice_recon() -> Result<ReconResultData, String> {
             if inv_dir != bk_dir { continue; }
             if (inv_amt - bk_amt).abs() > 2.0 { continue; }
             if days_between(inv_date, bk_date) > 30 { continue; }
+            // Token overlap check (min 10% for cross-period)
+            let inv_tokens = cn_tokens(inv_sum);
+            let bk_text = format!("{} {}", bk_cp, bk_sum);
+            let bk_tokens = cn_tokens(&bk_text);
+            if !inv_tokens.is_empty() && !bk_tokens.is_empty() {
+                let hits = inv_tokens.iter().filter(|t| bk_tokens.contains(t)).count();
+                if (hits as f64 / inv_tokens.len().max(bk_tokens.len()) as f64) < 0.10 { continue; }
+            }
 
             matched_results.push(MatchResult {
                 invoice_id: *inv_id,
@@ -572,19 +1026,118 @@ pub fn run_invoice_recon() -> Result<ReconResultData, String> {
         }
     }
 
+    // R5: Split-merge matching — N-to-1 (N invoices → 1 bank) and 1-to-M (1 invoice → M banks)
+    let bk_by_cp: std::collections::HashMap<String, Vec<(i64, f64, String, String, String)>> = {
+        let mut m: std::collections::HashMap<String, Vec<(i64, f64, String, String, String)>> = std::collections::HashMap::new();
+        for (bk_id, bk_date, bk_amt, bk_dir, bk_cp, bk_sum) in &bank_txns {
+            if used_bank.contains(bk_id) { continue; }
+            let key = format!("{}|{}", bk_cp, bk_dir);
+            m.entry(key).or_default().push((*bk_id, *bk_amt, bk_date.clone(), bk_dir.clone(), bk_sum.clone()));
+        }
+        m
+    };
+    let inv_by_cp: std::collections::HashMap<String, Vec<(i64, f64, String, String)>> = {
+        let mut m: std::collections::HashMap<String, Vec<(i64, f64, String, String)>> = std::collections::HashMap::new();
+        for (inv_id, _inv_date, _inv_no, inv_cp, inv_sum, inv_amt, inv_dir) in &invoices {
+            if used_invoices.contains(inv_id) { continue; }
+            let key = format!("{}|{}", inv_cp, inv_dir);
+            m.entry(key).or_default().push((*inv_id, *inv_amt, _inv_no.clone(), inv_sum.clone()));
+        }
+        m
+    };
+
+    // N-to-1: multiple invoices → one bank transaction
+    for (cp_key, bk_list) in &bk_by_cp {
+        if let Some(inv_list) = inv_by_cp.get(cp_key) {
+            if inv_list.len() < 2 || inv_list.len() > 5 { continue; }
+            for (bk_id, bk_amt, bk_date, _bk_dir, bk_sum) in bk_list {
+                if used_bank.contains(bk_id) { continue; }
+                // Try to find a combination of invoices that sum to bk_amt
+                let n = inv_list.len();
+                let active: Vec<(usize, f64)> = inv_list.iter().enumerate()
+                    .filter(|(_, (id, _, _, _))| !used_invoices.contains(id))
+                    .map(|(i, (_, amt, _, _))| (i, *amt))
+                    .collect();
+                if active.len() < 2 || active.len() > 5 { continue; }
+                // Simple 2-item and 3-item combination search
+                let target = (bk_amt * 100.0).round() as i64;
+                let mut found = None;
+                // Check 2-item combos
+                for i in 0..active.len() {
+                    for j in i+1..active.len() {
+                        if ((active[i].1 + active[j].1) * 100.0).round() as i64 == target {
+                            found = Some(vec![active[i].0, active[j].0]);
+                            break;
+                        }
+                    }
+                    if found.is_some() { break; }
+                }
+                // Check 3-item combos
+                if found.is_none() && active.len() >= 3 {
+                    for i in 0..active.len() {
+                        for j in i+1..active.len() {
+                            for k in j+1..active.len() {
+                                if ((active[i].1 + active[j].1 + active[k].1) * 100.0).round() as i64 == target {
+                                    found = Some(vec![active[i].0, active[j].0, active[k].0]);
+                                    break;
+                                }
+                            }
+                            if found.is_some() { break; }
+                        }
+                        if found.is_some() { break; }
+                    }
+                }
+                if let Some(indices) = found {
+                    for &idx in &indices {
+                        let (inv_id, inv_amt, inv_no, inv_sum) = &inv_list[idx];
+                        matched_results.push(MatchResult {
+                            invoice_id: *inv_id, bank_txn_id: *bk_id,
+                            invoice_date: String::new(), bank_date: bk_date.clone(),
+                            invoice_no: inv_no.clone(), invoice_summary: inv_sum.clone(),
+                            bank_summary: bk_sum.clone(),
+                            counterparty: cp_key.split('|').next().unwrap_or("").into(),
+                            amount: *inv_amt, diff: 0.0,
+                            match_type: format!("合并匹配({}合1)", indices.len()), confidence: 0.75,
+                        });
+                        used_invoices.insert(*inv_id);
+                    }
+                    used_bank.insert(*bk_id);
+                }
+            }
+        }
+    }
+
     // Save match results and update matched flags
     let mut ins_stmt = conn
         .prepare("INSERT INTO match_results (invoice_id, bank_txn_id, match_type, confidence, diff) VALUES (?1, ?2, ?3, ?4, ?5)")
         .map_err(|e| format!("准备插入匹配结果失败: {}", e))?;
     for mr in &matched_results {
+        if mr.bank_txn_id == 0 { continue; } // Skip red-invoice matches (no bank involved)
         ins_stmt
             .execute(rusqlite::params![mr.invoice_id, mr.bank_txn_id, mr.match_type, mr.confidence, mr.diff])
             .map_err(|e| format!("保存匹配结果失败: {}", e))?;
     }
-    // Update matched flags
+    // Update matched flags with paid_amount accumulation
     for inv_id in &used_invoices {
-        conn.execute("UPDATE invoices SET matched = 1, status = 'paid' WHERE id = ?1", rusqlite::params![inv_id])
-            .ok();
+        // Get the matched bank amount for this invoice
+        let matched_bank_amt: f64 = matched_results.iter()
+            .filter(|m| m.invoice_id == *inv_id)
+            .map(|m| m.amount)
+            .fold(0.0, |a, b| a + b);
+        conn.execute(
+            "UPDATE invoices SET paid_amount = paid_amount + ?1 WHERE id = ?2",
+            rusqlite::params![matched_bank_amt, inv_id],
+        ).ok();
+        // Automatically set matched=1 and status='paid' if fully paid
+        conn.execute(
+            "UPDATE invoices SET matched = 1, status = 'paid' WHERE id = ?1 AND paid_amount >= amount",
+            rusqlite::params![inv_id],
+        ).ok();
+        // Set partial status if partially paid
+        conn.execute(
+            "UPDATE invoices SET status = 'partial' WHERE id = ?1 AND paid_amount > 0 AND paid_amount < amount",
+            rusqlite::params![inv_id],
+        ).ok();
     }
     for bk_id in &used_bank {
         conn.execute("UPDATE bank_transactions SET matched = 1 WHERE id = ?1", rusqlite::params![bk_id])
@@ -594,18 +1147,26 @@ pub fn run_invoice_recon() -> Result<ReconResultData, String> {
     let total_invoices = invoices.len() as i64;
     let total_bank_txns = bank_txns.len() as i64;
     let matched_count = matched_results.len() as i64;
+    let matched_inv_count = used_invoices.len() as i64;
+    let matched_bank_count = used_bank.len() as i64;
     let total_invoice_amount: f64 = invoices.iter().map(|(_, _, _, _, _, amt, _)| amt).sum();
     let total_matched_amount: f64 = matched_results.iter().map(|m| m.amount).sum();
+    let unmatched_inv = total_invoices - matched_inv_count;
+    let unmatched_bank = total_bank_txns - matched_bank_count;
     let total = total_invoices + total_bank_txns;
     let match_rate = if total > 0 { (matched_count as f64 * 2.0 / total as f64 * 1000.0).round() / 10.0 } else { 0.0 };
+    let invoice_match_rate = if total_invoices > 0 { (matched_inv_count as f64 / total_invoices as f64 * 1000.0).round() / 10.0 } else { 0.0 };
+    let bank_match_rate = if total_bank_txns > 0 { (matched_bank_count as f64 / total_bank_txns as f64 * 1000.0).round() / 10.0 } else { 0.0 };
 
     let summary = ReconSummary {
         total_invoices,
         total_bank_txns,
         matched_count,
-        unmatched_invoice_count: total_invoices - used_invoices.len() as i64,
-        unmatched_bank_count: total_bank_txns - used_bank.len() as i64,
+        unmatched_invoice_count: unmatched_inv,
+        unmatched_bank_count: unmatched_bank,
         match_rate,
+        invoice_match_rate,
+        bank_match_rate,
         total_invoice_amount,
         total_matched_amount,
     };
@@ -694,7 +1255,7 @@ pub fn get_ar_aging(today_override: Option<String>) -> Result<(Vec<ARAgingItem>,
     let mut stmt = conn
         .prepare(
             "SELECT id, date, invoice_no, counterparty, summary, amount
-             FROM invoices WHERE matched = 0 AND status = 'unpaid'
+             FROM invoices WHERE paid_amount < amount AND status != 'cancelled'
              ORDER BY date ASC",
         )
         .map_err(|e| format!("查询应收款失败: {}", e))?;
@@ -828,12 +1389,16 @@ pub fn get_recon_summary() -> Result<ReconSummary, String> {
             |row| row.get(0),
         )
         .unwrap_or(0);
+    let matched_inv_count = total_invoices - unmatched_inv;
+    let matched_bank_count = total_bank_txns - unmatched_bank;
     let total = total_invoices + total_bank_txns;
     let match_rate = if total > 0 {
         (matched_count as f64 * 2.0 / total as f64 * 1000.0).round() / 10.0
     } else {
         0.0
     };
+    let invoice_match_rate = if total_invoices > 0 { (matched_inv_count as f64 / total_invoices as f64 * 1000.0).round() / 10.0 } else { 0.0 };
+    let bank_match_rate = if total_bank_txns > 0 { (matched_bank_count as f64 / total_bank_txns as f64 * 1000.0).round() / 10.0 } else { 0.0 };
 
     Ok(ReconSummary {
         total_invoices,
@@ -842,6 +1407,8 @@ pub fn get_recon_summary() -> Result<ReconSummary, String> {
         unmatched_invoice_count: unmatched_inv,
         unmatched_bank_count: unmatched_bank,
         match_rate,
+        invoice_match_rate,
+        bank_match_rate,
         total_invoice_amount,
         total_matched_amount,
     })
@@ -1090,6 +1657,9 @@ pub fn parse_invoice_file(fp: String) -> Result<Vec<Invoice>, String> {
         let st = get(status_col);
         let status = if st.contains("作废") || st.contains("红冲") { "cancelled" } else { "unpaid" };
 
+        // ── Tax Amount ──
+        let tax_amount = clean_amount(&get(tax_col)).unwrap_or(0.0);
+
         invoices.push(Invoice {
             id: None,
             date,
@@ -1097,6 +1667,8 @@ pub fn parse_invoice_file(fp: String) -> Result<Vec<Invoice>, String> {
             counterparty,
             summary,
             amount,
+            tax_amount,
+            paid_amount: 0.0,
             direction,
             category: String::new(),
             status: status.to_string(),
@@ -1137,6 +1709,152 @@ pub fn parse_bank_file(fp: String) -> Result<Vec<BankTransaction>, String> {
 }
 
 // ═══════════════════════════════════════════════════════
+//  用友科目余额表 — 销项税额解析
+//  支持: 用友科目余额表格式 (月/日/凭证号/摘要/本期发生额借方/本期发生额贷方)
+//  只提取贷方发生额中的销项税额明细
+// ═══════════════════════════════════════════════════════
+
+#[tauri::command]
+pub fn parse_tax_file(fp: String) -> Result<Vec<TaxEntry>, String> {
+    let rows = load_rows(&fp).map_err(|e| format!("文件加载失败: {}", e))?;
+    if rows.len() < 2 { return Err("文件为空或只有表头".into()); }
+
+    // ── 找表头行 ── 参考 parse_enterprise 的列检测逻辑 ──
+    let header_keyword_sets: &[&[&str]] = &[
+        &["本期发生额借方", "本期发生额贷方"],  // 用友科目余额表
+        &["发生额借方", "发生额贷方"],          // 用友简版
+        &["借方发生额", "贷方发生额"],          // 用友变体
+        &["借方金额", "贷方金额"],              // 其他ERP
+        &["借方", "贷方"],                      // 通用格式
+        &["借", "贷"],                          // 极简格式
+    ];
+
+    let mut header_idx = None;
+    for (i, row) in rows.iter().enumerate() {
+        let line = row.join(" ");
+        for kw_set in header_keyword_sets {
+            let hits = kw_set.iter().filter(|kw| line.contains(*kw)).count();
+            if hits >= 2 {
+                header_idx = Some(i);
+                break;
+            }
+        }
+        if header_idx.is_some() { break; }
+    }
+    let hdr_idx = header_idx.ok_or("未检测到用友科目余额表表头（需要借方/贷方列）。\n支持格式: 用友科目余额表(月/日/凭证号/摘要/本期发生额借方/本期发生额贷方)")?;
+    let hdr = &rows[hdr_idx];
+
+    let month_col = find_col(hdr, &["月"]);
+    let day_col = find_col(hdr, &["日"]);
+    let date_col = find_col(hdr, &["日期", "记账日期", "凭证日期"]);
+    let vch_col = find_col(hdr, &["凭证号", "凭证编号", "编号", "凭证"]);
+    let sum_col = find_col(hdr, &["摘要", "用途", "说明", "备注", "科目名称"]);
+    let credit_col = find_col(hdr, &["本期发生额贷方", "发生额贷方", "贷方发生额", "贷方金额", "贷方", "贷"]);
+    let acct_col = find_col(hdr, &["科目代码", "科目编码", "科目名称", "科目"]);
+
+    if credit_col.is_none() {
+        return Err(format!("未识别到贷方金额列。表头: {}", hdr.iter().take(10).map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+
+    // Detect year from rows above header
+    let current_year = chrono::Local::now().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
+    let year = if hdr_idx > 0 {
+        let mut found_year = None;
+        for row in rows.iter().take(hdr_idx) {
+            for cell in row {
+                if let Ok(y) = cell.trim().parse::<i32>() {
+                    if y >= 2020 && y <= 2030 { found_year = Some(y); break; }
+                }
+                if cell.contains("年") {
+                    let parts: Vec<&str> = cell.split('年').collect();
+                    if let Ok(y) = parts[0].trim().parse::<i32>() { if y >= 2020 && y <= 2030 { found_year = Some(y); break; } }
+                }
+            }
+            if found_year.is_some() { break; }
+        }
+        found_year.unwrap_or(current_year)
+    } else { current_year };
+
+    // Determine max column
+    let all_cols = [month_col, day_col, date_col, vch_col, sum_col, credit_col, acct_col];
+    let max_col = all_cols.iter().filter_map(|&c| c).max().unwrap_or(0);
+
+    let mut entries = Vec::new();
+    for row in rows.iter().skip(hdr_idx + 1) {
+        if row.iter().all(|c| c.trim().is_empty()) { continue; }
+        if row.len() <= max_col { continue; }
+
+        let get = |c: Option<usize>| -> String { c.and_then(|i| row.get(i)).map(|s| s.trim().to_string()).unwrap_or_default() };
+
+        // Noise filter — skip summary/account rows
+        let line = row.join("");
+        if line.contains("合计") || line.contains("小计") || line.contains("期初") || line.contains("期末")
+            || line.contains("累计") || line.contains("本年") || line.contains("本月") || line.contains("承前页")
+            || line.contains("过次页") || line.contains("制表人") || line.contains("打印日期") { continue; }
+
+        // Account code filter — if present, only keep 销项税额
+        let acct_text = get(acct_col);
+        if !acct_text.is_empty() && !acct_text.contains("销项税额") && !acct_text.contains("销项税") { continue; }
+
+        // Only extract credit entries (output VAT is on the credit side)
+        let credit_amt = clean_amount(&get(credit_col)).unwrap_or(0.0);
+        if credit_amt < 0.001 { continue; }
+
+        // Date
+        let date = if date_col.is_some() {
+            clean_date(&get(date_col))
+        } else if let (Some(mc), Some(dc)) = (month_col, day_col) {
+            let m: u32 = get(Some(mc)).split('.').next().unwrap_or("0").parse().unwrap_or(0);
+            let d: u32 = get(Some(dc)).split('.').next().unwrap_or("0").parse().unwrap_or(0);
+            if m >= 1 && m <= 12 && d >= 1 && d <= 31 { format!("{}-{:02}-{:02}", year, m, d) } else { String::new() }
+        } else { String::new() };
+        if date.is_empty() || !date.starts_with(|c: char| c.is_ascii_digit()) { continue; }
+
+        let summary = get(sum_col);
+        let voucher_no = get(vch_col);
+
+        // Extract counterparty from summary (simple entity extraction)
+        let cp = extract_cp_from_summary(&summary);
+
+        entries.push(TaxEntry {
+            id: None,
+            date,
+            voucher_no,
+            summary,
+            amount: credit_amt,
+            counterparty: cp,
+            matched: false,
+        });
+    }
+
+    if entries.is_empty() {
+        return Err(format!("未解析到销项税额数据。\n表头: {}\n请确认文件为用友【科目余额表】→【应交税费-应交增值税-销项税额】导出", hdr.iter().take(8).map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    Ok(entries)
+}
+
+/// Extract counterparty name from summary text
+fn extract_cp_from_summary(summary: &str) -> String {
+    // Look for known entity patterns
+    let suffixes = ["公司", "大学", "学院", "集团", "中心", "工厂", "经营部", "服务部", "餐厅", "食堂"];
+    for sfx in &suffixes {
+        if let Some(pos) = summary.find(sfx) {
+            let end = pos + sfx.len();
+            // Scan backward to find the start of the entity name
+            let chars: Vec<char> = summary[..pos].chars().collect();
+            let mut start = chars.len();
+            for (j, ch) in chars.iter().enumerate().rev() {
+                if ch.is_whitespace() || *ch == '，' || *ch == ',' || *ch == '（' || *ch == '(' || *ch == '收' || *ch == '付' || *ch == '开' { break; }
+                start = j;
+            }
+            let name = summary[start..end].to_string();
+            if name.chars().count() >= 2 { return name; }
+        }
+    }
+    String::new()
+}
+
+// ═══════════════════════════════════════════════════════
 //  Tests
 // ═══════════════════════════════════════════════════════
 
@@ -1151,9 +1869,9 @@ mod tests {
 
         // Import test invoices
         let invoices = vec![
-            Invoice { id: None, date: "2026-05-01".into(), invoice_no: "FP001".into(), counterparty: "南京大学".into(), summary: "蔬菜采购".into(), amount: 15000.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
-            Invoice { id: None, date: "2026-05-03".into(), invoice_no: "FP002".into(), counterparty: "苏州大学".into(), summary: "冻品采购".into(), amount: 28000.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
-            Invoice { id: None, date: "2026-05-05".into(), invoice_no: "FP003".into(), counterparty: "扬大".into(), summary: "粮油采购".into(), amount: 12000.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+            Invoice { id: None, date: "2026-05-01".into(), invoice_no: "FP001".into(), counterparty: "南京大学".into(), summary: "蔬菜采购".into(), amount: 15000.0, tax_amount: 0.0, paid_amount: 0.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+            Invoice { id: None, date: "2026-05-03".into(), invoice_no: "FP002".into(), counterparty: "苏州大学".into(), summary: "冻品采购".into(), amount: 28000.0, tax_amount: 0.0, paid_amount: 0.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+            Invoice { id: None, date: "2026-05-05".into(), invoice_no: "FP003".into(), counterparty: "扬大".into(), summary: "粮油采购".into(), amount: 12000.0, tax_amount: 0.0, paid_amount: 0.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
         ];
         let count = import_invoices(invoices).unwrap();
         assert_eq!(count, 3);
@@ -1224,7 +1942,7 @@ mod tests {
         clear_all_data().unwrap();
 
         let invoices = vec![
-            Invoice { id: None, date: "2026-05-10".into(), invoice_no: "UQ001".into(), counterparty: "测试公司A".into(), summary: "唯一金额测试".into(), amount: 9999.99, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+            Invoice { id: None, date: "2026-05-10".into(), invoice_no: "UQ001".into(), counterparty: "测试公司A".into(), summary: "唯一金额测试".into(), amount: 9999.99, tax_amount: 0.0, paid_amount: 0.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
         ];
         import_invoices(invoices).unwrap();
 
@@ -1285,5 +2003,77 @@ mod tests {
         assert_eq!(invoices[1].amount, 8000.0);
         assert_eq!(invoices[1].direction, "out");
         let _ = std::fs::remove_file(&fp);
+    }
+
+    // ─── Tax Recon Tests ───
+
+    #[test]
+    fn test_parse_tax_file_ufida() {
+        let dir = std::env::temp_dir();
+        let fp = dir.join("test_ufida_tax.csv");
+        let csv = "月,日,凭证号,摘要,本期发生额借方,本期发生额贷方\n5,1,记-0001,销售商品给南京大学,0,13000\n5,3,记-0002,提供服务给苏州大学食堂,0,9100\n5,5,记-0003,本月合计,0,22100\n";
+        std::fs::write(&fp, csv).unwrap();
+        let entries = parse_tax_file(fp.to_str().unwrap().to_string()).unwrap();
+        assert_eq!(entries.len(), 2, "Should filter out 本月合计 row");
+        assert_eq!(entries[0].voucher_no, "记-0001");
+        assert_eq!(entries[0].amount, 13000.0);
+        assert!(entries[0].counterparty.contains("南京大学"));
+        assert_eq!(entries[1].amount, 9100.0);
+        assert!(entries[1].counterparty.contains("苏州大学"));
+        let _ = std::fs::remove_file(&fp);
+    }
+
+    #[test]
+    fn test_tax_recon_exact_match() {
+        let _ = ensure_tables();
+        clear_tax_data().ok();
+
+        // Import invoices with tax
+        let inv = vec![
+            Invoice { id: None, date: "2026-05-01".into(), invoice_no: "FP-T1".into(), counterparty: "南京大学".into(), summary: "销售蔬菜".into(), amount: 100000.0, tax_amount: 13000.0, paid_amount: 0.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+            Invoice { id: None, date: "2026-05-03".into(), invoice_no: "FP-T2".into(), counterparty: "苏州大学".into(), summary: "销售冻品".into(), amount: 70000.0, tax_amount: 9100.0, paid_amount: 0.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+        ];
+        import_invoices(inv).unwrap();
+
+        // Import tax entries
+        let tax = vec![
+            TaxEntry { id: None, date: "2026-05-02".into(), voucher_no: "记-0001".into(), summary: "销售商品给南京大学".into(), amount: 13000.0, counterparty: "南京大学".into(), matched: false },
+            TaxEntry { id: None, date: "2026-05-04".into(), voucher_no: "记-0002".into(), summary: "提供服务给苏州大学食堂".into(), amount: 9100.0, counterparty: "苏州大学".into(), matched: false },
+            TaxEntry { id: None, date: "2026-05-10".into(), voucher_no: "记-0003".into(), summary: "其他收入".into(), amount: 5000.0, counterparty: "".into(), matched: false },
+        ];
+        import_tax_entries(tax).unwrap();
+
+        let result = run_tax_recon().unwrap();
+        assert_eq!(result.summary.matched_count, 2, "Should match FP-T1→记-0001 and FP-T2→记-0002");
+        assert_eq!(result.summary.match_rate, 80.0, "2/5*2*100 = 80%");
+        assert_eq!(result.unmatched_tax.len(), 1);
+        assert_eq!(result.unmatched_tax[0].amount, 5000.0);
+
+        clear_tax_data().ok();
+        clear_all_data().ok();
+    }
+
+    #[test]
+    fn test_tax_recon_unique_amount() {
+        let _ = ensure_tables();
+        clear_all_data().ok();
+        clear_tax_data().ok();
+
+        let inv = vec![
+            Invoice { id: None, date: "2026-06-15".into(), invoice_no: "FP-U1".into(), counterparty: "某公司".into(), summary: "唯一税额测试".into(), amount: 50000.0, tax_amount: 6500.0, paid_amount: 0.0, direction: "in".into(), category: "".into(), status: "unpaid".into(), matched: false },
+        ];
+        import_invoices(inv).unwrap();
+
+        let tax = vec![
+            TaxEntry { id: None, date: "2026-06-20".into(), voucher_no: "记-U01".into(), summary: "跨期收入".into(), amount: 6500.0, counterparty: "某公司".into(), matched: false },
+        ];
+        import_tax_entries(tax).unwrap();
+
+        let result = run_tax_recon().unwrap();
+        assert_eq!(result.summary.matched_count, 1, "Unique 6500 should match");
+        assert_eq!(result.unmatched_tax.len(), 0);
+
+        clear_tax_data().ok();
+        clear_all_data().ok();
     }
 }

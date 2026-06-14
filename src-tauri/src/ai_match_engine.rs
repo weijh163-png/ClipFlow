@@ -1,5 +1,6 @@
 use crate::ai_db;
 use crate::deepseek_client;
+use crate::invoice_db;
 use crate::reconciliation::UnmatchedItem;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -913,4 +914,58 @@ pub async fn ai_get_logs(limit: Option<i64>) -> Result<Vec<ai_db::LogEntry>, Str
 pub async fn ai_write_log(level: String, module: String, message: String) -> Result<(), String> {
     ai_db::log(&level, &module, &message);
     Ok(())
+}
+
+// ═══════════════════════════════════════════════════════
+//  Invoice Recon AI Adapters
+// ═══════════════════════════════════════════════════════
+
+fn invoice_to_unmatched(inv: &invoice_db::Invoice) -> UnmatchedItem {
+    UnmatchedItem {
+        date: inv.date.clone(), voucher_no: inv.invoice_no.clone(),
+        summary: inv.summary.clone(), amount: inv.amount,
+        counterparty: inv.counterparty.clone(), extracted_remark: String::new(),
+        warn_label: String::new(), direction: inv.direction.clone(),
+        raw: vec![], business_tags: vec![], normalized_summary: inv.summary.clone(),
+    }
+}
+
+fn banktxn_to_unmatched(txn: &invoice_db::BankTransaction) -> UnmatchedItem {
+    UnmatchedItem {
+        date: txn.date.clone(), voucher_no: String::new(),
+        summary: txn.summary.clone(), amount: txn.amount,
+        counterparty: txn.counterparty.clone(), extracted_remark: String::new(),
+        warn_label: String::new(), direction: txn.direction.clone(),
+        raw: vec![], business_tags: vec![], normalized_summary: txn.summary.clone(),
+    }
+}
+
+#[tauri::command]
+pub async fn ai_match_invoice(
+    unmatched_invoices: Vec<invoice_db::Invoice>,
+    unmatched_bank: Vec<invoice_db::BankTransaction>,
+) -> Result<AIResult, String> {
+    let book_items: Vec<UnmatchedItem> = unmatched_invoices.iter().map(invoice_to_unmatched).collect();
+    let bank_items: Vec<UnmatchedItem> = unmatched_bank.iter().map(banktxn_to_unmatched).collect();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    ai_db::log("INFO", "ai_match", &format!("ai_match_invoice: book={}, bank={}", book_items.len(), bank_items.len()));
+    run_ai_match(book_items, bank_items, session_id).await
+}
+
+#[tauri::command]
+pub async fn ai_match_tax(
+    unmatched_tax: Vec<invoice_db::TaxEntry>,
+    unmatched_invoices: Vec<invoice_db::Invoice>,
+) -> Result<AIResult, String> {
+    let book_items: Vec<UnmatchedItem> = unmatched_invoices.iter().map(invoice_to_unmatched).collect();
+    let bank_items: Vec<UnmatchedItem> = unmatched_tax.iter().map(|te| UnmatchedItem {
+        date: te.date.clone(), voucher_no: te.voucher_no.clone(),
+        summary: te.summary.clone(), amount: te.amount,
+        counterparty: te.counterparty.clone(), extracted_remark: String::new(),
+        warn_label: String::new(), direction: "in".into(),
+        raw: vec![], business_tags: vec![], normalized_summary: te.summary.clone(),
+    }).collect();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    ai_db::log("INFO", "ai_match", &format!("ai_match_tax: book={}, bank={}", book_items.len(), bank_items.len()));
+    run_ai_match(book_items, bank_items, session_id).await
 }

@@ -196,6 +196,8 @@ fn cn_tokens(s: &str) -> Vec<String> {
     t
 }
 
+fn to_cents(a: f64) -> i64 { (a * 100.0).round() as i64 }
+
 fn days_diff(a: &str, b: &str) -> i64 {
     let parse = |s: &str| -> Option<i64> {
         let p: Vec<&str> = s.split(&['-','/','.','年','月','日'][..]).collect();
@@ -517,7 +519,7 @@ fn compute_match_score(book_tags: &[String], bank_tags: &[String], _book_ct: &st
 // ═══════════════════════════════════════════════════════
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-struct EntityDB {
+pub struct EntityDB {
     entities: HashMap<String, EntityEntry>,
     alias_map: HashMap<String, String>,
 }
@@ -540,7 +542,7 @@ fn entity_db_path() -> PathBuf {
     entity_data_dir().join("entity_db.json")
 }
 
-fn load_entity_db() -> EntityDB {
+pub fn load_entity_db() -> EntityDB {
     let p = entity_db_path();
     if p.exists() {
         std::fs::read_to_string(&p).ok()
@@ -582,7 +584,7 @@ fn save_entity_db(db: &EntityDB) {
 }
 
 /// 从文本中提取教育机构主体名称
-fn extract_entity_names(text: &str) -> Vec<(String, String)> {
+pub fn extract_entity_names(text: &str) -> Vec<(String, String)> {
     let mut results = Vec::new();
     let suffixes = ["大学", "学院", "校区", "食堂", "档口"];
     for sfx in &suffixes {
@@ -620,7 +622,7 @@ fn extract_entity_names(text: &str) -> Vec<(String, String)> {
 }
 
 /// 归一化实体名：别名→标准名
-fn normalize_entity(name: &str, db: &EntityDB) -> String {
+pub fn normalize_entity(name: &str, db: &EntityDB) -> String {
     // 精确匹配别名
     if let Some(canon) = db.alias_map.get(name) { return canon.clone(); }
     // 部分匹配：检查已知实体的别名是否包含此名称
@@ -752,7 +754,7 @@ fn sort_by_unlikeliness(items: &mut [UnmatchedItem], other_side: &[UnmatchedItem
 
 fn unlikeliness_score(item: &UnmatchedItem, other_side: &[UnmatchedItem]) -> i32 {
     let mut score = 0;
-    let same_amt = other_side.iter().filter(|o| (o.amount - item.amount).abs() < 0.01).count();
+    let same_amt = other_side.iter().filter(|o| to_cents(o.amount) == to_cents(item.amount)).count();
     if same_amt == 0 { score += 20; }
     let tokens = cn_tokens(&item.summary);
     if !tokens.is_empty() {
@@ -782,16 +784,17 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
     save_entity_db(&entity_db);
     let fast_mode = book.len() > 20000 || bank.len() > 20000;
     let tol = opts.tolerance.unwrap_or(0.5);
+    let tol_cents = (tol * 100.0).round() as i64;
     let _dtol = opts.date_tolerance.unwrap_or(3);
     let mut ub = HashSet::new(); let mut ubk = HashSet::new();
     let mut matched = Vec::new();
 
-    // R1: direction + amount exact + date ±dtol + tokens ≥30%
+    // R1: direction + amount exact（分精度）+ date ±dtol + tokens ≥30%
     for (bi, be) in book.iter().enumerate().take(if fast_mode { 5000 } else { usize::MAX }) {
         for (bki, bke) in bank.iter().enumerate() {
             if ub.contains(&bi) || ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
-            if (be.amount - bke.amount).abs() > 0.001 { continue; }
+            if to_cents(be.amount) != to_cents(bke.amount) { continue; }
             
             let tokens = cn_tokens(&be.summary);
             if !tokens.is_empty() {
@@ -811,8 +814,8 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
         for (bki, bke) in bank.iter().enumerate() {
             if ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
-            if (be.amount - bke.amount).abs() > tol { continue; }
-            
+            if (to_cents(be.amount) - to_cents(bke.amount)).abs() > tol_cents { continue; }
+
             let tokens = cn_tokens(&be.summary);
             let sim = if tokens.is_empty() { 0.5 } else { tokens.iter().filter(|t| bke.summary.contains(t.as_str())).count() as f64 / tokens.len() as f64 };
             if sim >= 0.2 && (best.is_none() || sim > best.unwrap().1) { best = Some((bki, sim)); }
@@ -830,7 +833,7 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
         for (bki, bke) in bank.iter().enumerate() {
             if ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
-            if (be.amount - bke.amount).abs() > tol { continue; }
+            if (to_cents(be.amount) - to_cents(bke.amount)).abs() > tol_cents { continue; }
             let _d = 0;
             
             let tokens = cn_tokens(&be.summary);
@@ -847,8 +850,8 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
         for (bki, bke) in bank.iter().enumerate() {
             if ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
-            if (be.amount - bke.amount).abs() > tol { continue; }
-            
+            if (to_cents(be.amount) - to_cents(bke.amount)).abs() > tol_cents { continue; }
+
             let diff = be.amount - bke.amount;
             matched.push(MatchRecord { confidence: 0.65, match_type: "summary".into(), details: "金额匹配".into(), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: vec![], bank_row: vec![], evidence: "仅金额匹配".into(), score: 55 });
             ub.insert(bi); ubk.insert(bki); break;
@@ -910,8 +913,8 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
     // 回写 warn_label 到 ub_items / ubk_items
     let mut ub_items = ub_items; let mut ubk_items = ubk_items;
     for g in &groups {
-        for ui in &mut ub_items { if g.book_items.iter().any(|it| it.date == ui.date && (it.amount - ui.amount).abs() < 0.01 && it.summary == ui.summary) { ui.warn_label = g.reason_label.clone(); } }
-        for ui in &mut ubk_items { if g.bank_items.iter().any(|it| it.date == ui.date && (it.amount - ui.amount).abs() < 0.01 && it.summary == ui.summary) { ui.warn_label = g.reason_label.clone(); } }
+        for ui in &mut ub_items { if g.book_items.iter().any(|it| it.date == ui.date && to_cents(it.amount) == to_cents(ui.amount) && it.summary == ui.summary) { ui.warn_label = g.reason_label.clone(); } }
+        for ui in &mut ubk_items { if g.bank_items.iter().any(|it| it.date == ui.date && to_cents(it.amount) == to_cents(ui.amount) && it.summary == ui.summary) { ui.warn_label = g.reason_label.clone(); } }
     }
 
     // ─── Refund detection ───
@@ -919,9 +922,9 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
     for (bki, it) in ubk_items.iter().enumerate() {
         if !it.summary.contains("退") && !it.summary.contains("返") && !it.summary.contains("冲") { continue; }
         let mut related = vec![bki];
-        for (j, o) in ubk_items.iter().enumerate() { if j != bki && (it.amount - o.amount).abs() < 0.01 { related.push(j); } }
-        if related.len() >= 2 && ub_items.iter().filter(|bi| (bi.amount - it.amount).abs() < 0.01).count() < related.len() {
-            refunds.push(RefundAlert { book_items: ub_items.iter().filter(|bi| (bi.amount - it.amount).abs() < 0.01).cloned().collect(), bank_items: related.iter().map(|&i| ubk_items[i].clone()).collect(), diagnosis: "银行流水一进一出多笔,企业只做了一笔→可能打款失败退款重付".into() });
+        for (j, o) in ubk_items.iter().enumerate() { if j != bki && to_cents(it.amount) == to_cents(o.amount) { related.push(j); } }
+        if related.len() >= 2 && ub_items.iter().filter(|bi| to_cents(bi.amount) == to_cents(it.amount)).count() < related.len() {
+            refunds.push(RefundAlert { book_items: ub_items.iter().filter(|bi| to_cents(bi.amount) == to_cents(it.amount)).cloned().collect(), bank_items: related.iter().map(|&i| ubk_items[i].clone()).collect(), diagnosis: "银行流水一进一出多笔,企业只做了一笔→可能打款失败退款重付".into() });
             break;
         }
     }

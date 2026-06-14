@@ -13,41 +13,45 @@
         margin: 0;
         padding: 0;
         min-height: 100vh;
-        /* 秒开：预置背景色防止白屏闪烁 */
         background: oklch(0.965 0.003 260);
         color: oklch(0.21 0.006 286);
       }
-      /* 透明主题覆盖：毛玻璃下 HTML 背景必须透明 */
       html.transparent, html.transparent body, html.transparent #root {
         background: transparent;
       }
+      @keyframes pulse{0%,100%{opacity:0.6}50%{opacity:0.2}}
+      @keyframes fadeIn{from{opacity:0}to{opacity:1}}
+      #skeleton {
+        position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 9999;
+        background: oklch(0.965 0.003 260);
+        display: flex; flex-direction: column; padding: 12px; gap: 8px; box-sizing: border-box;
+      }
+      html.transparent #skeleton { background: rgba(255,255,255,0.95); }
+      .sk-block { border-radius: 8px; background: oklch(0.85 0.01 260); }
+      html.transparent .sk-block { background: rgba(0,0,0,0.08); }
     </style>
   </head>
   <body>
     <div id="root">
-      <!-- 骨架屏：React 加载前即刻显示 -->
-      <div id="skeleton" style="display:flex;flex-direction:column;height:100vh;padding:12px;gap:8px;box-sizing:border-box">
-        <div style="height:32px;border-radius:8px;background:oklch(0.92 0.003 260);animation:pulse 2s infinite"></div>
-        <div style="height:32px;border-radius:8px;background:oklch(0.92 0.003 260);animation:pulse 2s infinite 0.1s"></div>
+      <div id="skeleton">
+        <div class="sk-block" style="height:32px;animation:pulse 2s infinite"></div>
+        <div class="sk-block" style="height:32px;animation:pulse 2s infinite 0.1s"></div>
         <div style="display:flex;gap:6px;height:24px">
-          <div style="width:48px;border-radius:12px;background:oklch(0.92 0.003 260);animation:pulse 2s infinite 0.2s"></div>
-          <div style="width:48px;border-radius:12px;background:oklch(0.92 0.003 260);animation:pulse 2s infinite 0.3s"></div>
-          <div style="width:48px;border-radius:12px;background:oklch(0.92 0.003 260);animation:pulse 2s infinite 0.4s"></div>
+          <div class="sk-block" style="width:48px;border-radius:12px;animation:pulse 2s infinite 0.2s"></div>
+          <div class="sk-block" style="width:48px;border-radius:12px;animation:pulse 2s infinite 0.3s"></div>
+          <div class="sk-block" style="width:48px;border-radius:12px;animation:pulse 2s infinite 0.4s"></div>
         </div>
         <div style="flex:1;display:flex;flex-direction:column;gap:6px;overflow:hidden">
-          <div style="height:56px;border-radius:12px;background:oklch(0.94 0.003 260);animation:pulse 2s infinite 0.5s"></div>
-          <div style="height:56px;border-radius:12px;background:oklch(0.94 0.003 260);animation:pulse 2s infinite 0.6s"></div>
-          <div style="height:56px;border-radius:12px;background:oklch(0.94 0.003 260);animation:pulse 2s infinite 0.7s"></div>
-          <div style="height:56px;border-radius:12px;background:oklch(0.94 0.003 260);animation:pulse 2s infinite 0.8s"></div>
-          <div style="height:56px;border-radius:12px;background:oklch(0.94 0.003 260);animation:pulse 2s infinite 0.9s"></div>
+          <div class="sk-block" style="height:56px;border-radius:12px;animation:pulse 2s infinite 0.5s"></div>
+          <div class="sk-block" style="height:56px;border-radius:12px;animation:pulse 2s infinite 0.6s"></div>
+          <div class="sk-block" style="height:56px;border-radius:12px;animation:pulse 2s infinite 0.7s"></div>
+          <div class="sk-block" style="height:56px;border-radius:12px;animation:pulse 2s infinite 0.8s"></div>
+          <div class="sk-block" style="height:56px;border-radius:12px;animation:pulse 2s infinite 0.9s"></div>
         </div>
-        <div style="height:28px;border-radius:8px;background:oklch(0.92 0.003 260);animation:pulse 2s infinite 1s"></div>
+        <div class="sk-block" style="height:28px;animation:pulse 2s infinite 1s"></div>
+        <div style="text-align:center;color:#9CA3AF;font-size:12px;margin-top:8px">财务小秘书 · 加载中...</div>
       </div>
     </div>
-    <style>
-      @keyframes pulse{0%,100%{opacity:1}50%{opacity:0.5}}
-      #skeleton{position:fixed;top:0;left:0;right:0;bottom:0;z-index:9999}
-    </style>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

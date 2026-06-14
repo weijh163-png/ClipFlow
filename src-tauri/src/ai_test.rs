@@ -8,9 +8,21 @@ mod ai_acceptance_tests {
         println!("  灵犀对账 AI匹配引擎 验收测试");
         println!("═══════════════════════════════════════════════\n");
 
-        // ─── 初始化 ───
+        // ─── 初始化 + 清理旧数据 ───
         ai_db::ensure_ai_tables().expect("❌ ensure_ai_tables failed");
-        println!("✅ 数据库表初始化完成\n");
+        {
+            let conn = ai_db::get_ai_conn().expect("❌ get_conn failed");
+            conn.execute_batch(
+                "DELETE FROM ai_feedback;
+                 DELETE FROM match_history;
+                 DELETE FROM summary_aliases;
+                 DELETE FROM customer_aliases;
+                 DELETE FROM summary_aliases_fts;
+                 DELETE FROM customer_aliases_fts;
+                 DELETE FROM match_history_fts;",
+            ).expect("❌ cleanup failed");
+        }
+        println!("✅ 数据库表初始化 + 清理完成\n");
 
         // ═══ 测试1: 写入 customer_aliases + summary_aliases ═══
         println!("── 测试1: 模拟用户采纳 → 写入知识库 ──");

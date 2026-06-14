@@ -19,7 +19,6 @@ import { Switch } from "@/components/ui/switch"
 import { ClipboardHistory } from "@/components/clipboard-history"
 import { SnippetsPanel } from "@/components/snippets-panel"
 import TaskManager from "@/components/task-manager"
-import { exportAllData, importAllData } from "@/lib/db"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
 import { useSettings } from "@/lib/settings-context"
 import { AboutDialog } from "@/components/about-dialog"
@@ -107,6 +106,7 @@ export default function MainApp() {
       filters: [{ name: "JSON", extensions: ["json"] }],
     })
     if (!filePath) return
+    const { exportAllData } = await import("@/lib/db")
     const json = await exportAllData()
     await writeTextFile(filePath, json)
   }
@@ -117,6 +117,7 @@ export default function MainApp() {
     })
     if (!filePath) return
     const text = await readTextFile(filePath as string)
+    const { importAllData } = await import("@/lib/db")
     await importAllData(text)
     window.location.reload()
   }

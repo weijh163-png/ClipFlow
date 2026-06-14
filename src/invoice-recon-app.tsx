@@ -24,7 +24,8 @@ interface MatchResult {
 }
 interface ReconSummary {
   total_invoices: number; total_bank_txns: number; matched_count: number;
-  unmatched_invoice_count: number; unmatched_bank_count: number; match_rate: number;
+  unmatched_invoice_count: number; unmatched_bank_count: number;
+  match_rate: number; invoice_match_rate: number; bank_match_rate: number;
   total_invoice_amount: number; total_matched_amount: number;
 }
 interface InvoiceStat { month: string; count: number; total_amount: number; tax_amount: number; }
@@ -34,6 +35,14 @@ interface ARAgingItem {
 }
 interface ARAgingSummary { bucket: string; count: number; total_amount: number; }
 interface CpStats { counterparty: string; count: number; total: number; paid: number; unpaid: number; }
+interface TaxEntry { id?: number; date: string; voucher_no: string; summary: string; amount: number; counterparty: string; matched: boolean; }
+interface TaxMatchResult {
+  tax_entry_id: number; invoice_id: number; tax_date: string; invoice_date: string;
+  voucher_no: string; invoice_no: string; tax_summary: string; invoice_summary: string;
+  counterparty: string; tax_amount: number; invoice_tax: number; diff: number;
+  match_type: string; confidence: number;
+}
+interface TaxReconSummary { total_tax_entries: number; total_invoices_with_tax: number; matched_count: number; match_rate: number; total_tax_amount: number; total_matched_tax: number; }
 
 // ═══════════════════════════════════════════ Helpers ═══
 
@@ -137,7 +146,7 @@ function DataTable({ columns, data, rowKey, maxH }: {
 
 // ═══════════════════════════════════════════ Main App ═══
 
-type Tab = 'import-inv' | 'import-bank' | 'recon' | 'stats' | 'ar'
+type Tab = 'import-inv' | 'import-bank' | 'recon' | 'tax' | 'stats' | 'ar'
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('import-inv')
@@ -156,6 +165,13 @@ export default function App() {
   const [arSummary, setArSummary] = useState<ARAgingSummary[]>([])
   const [cpStats, setCpStats] = useState<CpStats[]>([])
   const [invStatusFilter, setInvStatusFilter] = useState('all')
+
+  // Tax recon state
+  const [taxFile, setTaxFile] = useState('')
+  const [taxEntries, setTaxEntries] = useState<TaxEntry[]>([])
+  const [taxMatches, setTaxMatches] = useState<TaxMatchResult[]>([])
+  const [taxSummary, setTaxSummary] = useState<TaxReconSummary | null>(null)
+  const [fileC, setFileC] = useState('')
 
   const toast = (msg: string) => { setSuccess(msg); setTimeout(() => setSuccess(''), 4000) }
   const showErr = (msg: string) => { setError(msg) }
@@ -186,14 +202,18 @@ export default function App() {
   const loadAR = useCallback(async () => {
     try { const [items, summary] = await invoke('get_ar_aging', { todayOverride: null }) as [ARAgingItem[], ARAgingSummary[]]; setArItems(items); setArSummary(summary) } catch (e) { console.error(e) }
   }, [])
+  const loadTaxEntries = useCallback(async () => { try { setTaxEntries(await invoke('get_all_tax_entries')) } catch (e) { console.error(e) } }, [])
+  const loadTaxMatches = useCallback(async () => { try { setTaxMatches(await invoke('get_tax_match_results')) } catch (e) { console.error(e) } }, [])
+  const loadTaxSummary = useCallback(async () => { try { setTaxSummary(await invoke('get_tax_recon_summary')) } catch (e) { console.error(e) } }, [])
 
   useEffect(() => {
     if (tab === 'import-inv') loadInvoices()
     else if (tab === 'import-bank') loadBankTxns()
     else if (tab === 'recon') { loadSummary(); loadMatches() }
+    else if (tab === 'tax') { loadTaxEntries(); loadTaxMatches(); loadTaxSummary() }
     else if (tab === 'stats') { loadStats(); loadCpStats(); loadSummary() }
     else if (tab === 'ar') { loadAR(); loadSummary() }
-  }, [tab, loadInvoices, loadBankTxns, loadMatches, loadSummary, loadStats, loadCpStats, loadAR])
+  }, [tab, loadInvoices, loadBankTxns, loadMatches, loadSummary, loadStats, loadCpStats, loadAR, loadTaxEntries, loadTaxMatches, loadTaxSummary])
 
   // Import invoice file
   const importInvoices = async () => {
@@ -245,9 +265,30 @@ export default function App() {
     setLoading(false)
   }
 
+  // ── Tax Recon Handlers ──
+  const importTax = async () => {
+    if (!taxFile) { showErr('请选择用友科目余额表文件'); return }
+    setLoading(true); setError('')
+    try { const parsed: TaxEntry[] = await invoke('parse_tax_file', { fp: taxFile }); if (!parsed?.length) { showErr('未解析到销项税额数据'); return }
+      const count = await invoke('import_tax_entries', { entries: parsed }); toast(`成功导入 ${count} 条销项税额`); setTaxFile(''); loadTaxEntries()
+    } catch (e: any) { showErr(String(e)) } finally { setLoading(false) }
+  }
+
+  const runTaxRecon = async () => {
+    setLoading(true); setError('')
+    try { const data = await invoke('run_tax_recon') as { matches: TaxMatchResult[]; unmatched_tax: TaxEntry[]; unmatched_invoices: Invoice[]; summary: TaxReconSummary }
+      setTaxMatches(data.matches); setTaxSummary(data.summary); toast(`税务对账完成：匹配 ${data.summary.matched_count} 笔`); loadTaxEntries(); loadInvoices()
+    } catch (e: any) { showErr(String(e)) } finally { setLoading(false) }
+  }
+
+  const exportTaxMatches = () => {
+    exportTable('税务核销匹配表', ['用友日期','发票日期','凭证号','发票号','用友摘要','发票摘要','税额','发票税额','差额','匹配类型'],
+      taxMatches.map(m => [m.tax_date, m.invoice_date, m.voucher_no, m.invoice_no, m.tax_summary, m.invoice_summary, fmt(m.tax_amount), fmt(m.invoice_tax), fmt(m.diff), m.match_type]))
+  }
+
   // Clear all
   const clearAll = async () => {
-    try { await invoke('clear_all_data'); setInvoices([]); setBankTxns([]); setMatches([]); setReconSummary(null); toast('数据已清空') } catch (e: any) { showErr(String(e)) }
+    try { await invoke('clear_all_data'); await invoke('clear_tax_data'); setInvoices([]); setBankTxns([]); setMatches([]); setReconSummary(null); setTaxEntries([]); setTaxMatches([]); setTaxSummary(null); toast('数据已清空') } catch (e: any) { showErr(String(e)) }
   }
 
   // Delete invoice
@@ -303,6 +344,7 @@ export default function App() {
     { key: 'import-inv', label: '发票导入', icon: '📄' },
     { key: 'import-bank', label: '银行导入', icon: '🏦' },
     { key: 'recon', label: '对账结果', icon: '🔗' },
+    { key: 'tax', label: '税务核销', icon: '🧾' },
     { key: 'stats', label: '开票统计', icon: '📊' },
     { key: 'ar', label: '应收统计', icon: '💰' },
   ]
@@ -452,7 +494,8 @@ export default function App() {
                 <StatCard label="已匹配" value={String(reconSummary.matched_count)} color={T.green} sub={`到账金额 ¥${fmt(reconSummary.total_matched_amount)}`} />
                 <StatCard label="未到账发票" value={String(reconSummary.unmatched_invoice_count)} color={T.amber} />
                 <StatCard label="未匹配银行流水" value={String(reconSummary.unmatched_bank_count)} color={T.red} />
-                <StatCard label="匹配率" value={`${reconSummary.match_rate}%`} color={reconSummary.match_rate >= 80 ? T.green : T.amber} />
+                <StatCard label="发票匹配率" value={`${reconSummary.invoice_match_rate}%`} color={reconSummary.invoice_match_rate >= 80 ? T.green : T.amber} />
+                <StatCard label="银行匹配率" value={`${reconSummary.bank_match_rate}%`} color={reconSummary.bank_match_rate >= 80 ? T.green : T.amber} />
               </div>
             )}
             {matches.length > 0 && (
@@ -480,6 +523,86 @@ export default function App() {
               />
             )}
             {!reconSummary && <div style={{ textAlign: 'center', padding: 60, color: T.t3, fontSize: 13 }}>请先导入发票和银行流水，然后点击"开始自动对账"</div>}
+          </div>
+        )}
+
+        {/* ═══ TAB: 税务核销 ═══ */}
+        {tab === 'tax' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {/* Import area */}
+            <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end' }}>
+              <DropZone file={taxFile} label="用友科目余额表 (Excel/CSV)" onFile={setTaxFile} onError={showErr} />
+              <button onClick={importTax} disabled={loading || !taxFile} style={{
+                ...S.btn, background: loading ? '#D1D5DB' : T.brand, color: '#fff', cursor: loading ? 'not-allowed' : 'pointer'
+              }}>{loading ? '导入中...' : '导入税额'}</button>
+              <span style={{ fontSize: 11, color: T.t3 }}>共 {taxEntries.length} 条</span>
+            </div>
+            <div style={{ fontSize: 11, color: T.t3, lineHeight: 1.6 }}>
+              支持格式：用友科目余额表 (月/日/凭证号/摘要/本期发生额贷方)。自动提取「应交税费-应交增值税-销项税额」贷方明细。
+            </div>
+
+            {/* Tax data table */}
+            {taxEntries.length > 0 && (
+              <DataTable
+                columns={[
+                  { key: 'date', label: '日期', width: 100, render: (v: string) => fmtDate(v) },
+                  { key: 'voucher_no', label: '凭证号', width: 100 },
+                  { key: 'counterparty', label: '对方单位', width: 120 },
+                  { key: 'summary', label: '摘要', render: (v: string) => <span style={{ maxWidth: 200, display: 'inline-block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={v}>{v}</span> },
+                  { key: 'amount', label: '销项税额', width: 110, align: 'right', render: (v: number) => <span style={{ fontWeight: 600 }}>¥{fmt(v)}</span> },
+                  { key: 'matched', label: '状态', width: 80, align: 'center', render: (v: boolean) => (
+                    <span style={{ padding: '2px 8px', borderRadius: 9999, fontSize: 10, fontWeight: 500,
+                      background: v ? T.greenBg : '#F3F4F6', color: v ? T.green : T.t3 }}>{v ? '已匹配' : '未匹配'}</span>
+                  )},
+                ]}
+                data={taxEntries} rowKey={(r) => r.id ?? Math.random()} maxH={300}
+              />
+            )}
+
+            {/* Recon button */}
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+              <button onClick={runTaxRecon} disabled={loading} style={{
+                ...S.btn, background: loading ? '#D1D5DB' : '#7C3AED', color: '#fff',
+                cursor: loading ? 'not-allowed' : 'pointer', fontSize: 14, padding: '10px 28px'
+              }}>{loading ? '对账中...' : '🔗 开始税务对账'}</button>
+              {taxMatches.length > 0 && <button onClick={exportTaxMatches} style={{ ...S.btn, background: T.green, color: '#fff' }}>📥 导出对账结果</button>}
+              <span style={{ fontSize: 11, color: T.t3 }}>将用友销项税额与发票税额自动匹配，支持精确/容差/跨期/唯一金额四级匹配</span>
+            </div>
+
+            {/* Summary cards */}
+            {taxSummary && (
+              <div style={{ display: 'flex', gap: 12 }}>
+                <StatCard label="用友税额条目" value={String(taxSummary.total_tax_entries)} color={T.brand} sub={`总额 ¥${fmt(taxSummary.total_tax_amount)}`} />
+                <StatCard label="已匹配" value={String(taxSummary.matched_count)} color={T.green} sub={`匹配税额 ¥${fmt(taxSummary.total_matched_tax)}`} />
+                <StatCard label="有税发票" value={String(taxSummary.total_invoices_with_tax)} color={T.brand} />
+                <StatCard label="匹配率" value={`${taxSummary.match_rate}%`} color={taxSummary.match_rate >= 80 ? T.green : T.amber} />
+              </div>
+            )}
+
+            {/* Match results table */}
+            {taxMatches.length > 0 && (
+              <DataTable
+                columns={[
+                  { key: 'tax_date', label: '用友日期', width: 90, render: (v: string) => fmtDate(v) },
+                  { key: 'invoice_date', label: '发票日期', width: 90, render: (v: string) => fmtDate(v) },
+                  { key: 'voucher_no', label: '凭证号', width: 90 },
+                  { key: 'invoice_no', label: '发票号', width: 90 },
+                  { key: 'tax_summary', label: '用友摘要', render: (v: string) => <span style={{ maxWidth: 140, display: 'inline-block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={v}>{v}</span> },
+                  { key: 'counterparty', label: '对方', width: 120 },
+                  { key: 'tax_amount', label: '用友税额', width: 100, align: 'right', render: (v: number) => <span style={{ fontWeight: 600 }}>¥{fmt(v)}</span> },
+                  { key: 'invoice_tax', label: '发票税额', width: 100, align: 'right', render: (v: number) => <span style={{ fontWeight: 600 }}>¥{fmt(v)}</span> },
+                  { key: 'diff', label: '差额', width: 80, align: 'right', render: (v: number) => <span style={{ color: v > 0.01 ? T.amber : T.green, fontWeight: 600 }}>¥{fmt(v)}</span> },
+                  { key: 'match_type', label: '匹配类型', width: 100, align: 'center', render: (v: string) => (
+                    <span style={{ padding: '2px 6px', borderRadius: 4, fontSize: 10,
+                      background: v === '精确匹配' ? T.greenBg : v === '容差匹配' ? T.blueBg : v === '唯一金额匹配' ? T.amberBg : '#F3F4F6',
+                      color: v === '精确匹配' ? T.green : v === '容差匹配' ? T.brand : v === '唯一金额匹配' ? T.amber : T.t2 }}>{v}</span>
+                  )},
+                ]}
+                data={taxMatches} rowKey={(r) => `${r.tax_entry_id}-${r.invoice_id}`} maxH={400}
+              />
+            )}
+            {taxEntries.length === 0 && <div style={{ textAlign: 'center', padding: 60, color: T.t3, fontSize: 13 }}>请先导入用友科目余额表（应交税费-应交增值税-销项税额），再导入发票文件</div>}
+            {taxEntries.length > 0 && taxMatches.length === 0 && !loading && <div style={{ textAlign: 'center', padding: 40, color: T.t3, fontSize: 13 }}>已导入 {taxEntries.length} 条税额明细，点击「开始税务对账」进行匹配</div>}
           </div>
         )}
 
