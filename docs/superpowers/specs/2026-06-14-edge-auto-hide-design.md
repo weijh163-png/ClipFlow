@@ -178,6 +178,7 @@ Rust 自动吸附、隐藏或显示窗口前设置 `internal_move = true`，完�
 - 新增 `src-tauri/src/edge_auto_hide.rs`：状态机、显示器选择、鼠标检测、位置计算和日志。
 - 修改 `src-tauri/src/lib.rs`：注册并启动模块，将整体显隐入口与贴边状态同步。
 - 删除 `src/hooks/use-edge-auto-hide.ts`：移除失效且未接入的前端控制逻辑，避免双重状态机。
+- 修改 `src/components/main-app.tsx`：仅将“智能隐藏”的直接窗口 `hide/show` 调用改为现有 Rust 显隐命令，确保贴边状态同步；不改变界面和设置含义。
 
 不修改剪贴板弹窗、径向菜单、对账功能和窗口创建配置。
 
