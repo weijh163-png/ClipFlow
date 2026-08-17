@@ -697,6 +697,9 @@ pub fn run() {
             // Invoice Recon AI adapters
             ai_match_engine::ai_match_invoice,
             ai_match_engine::ai_match_tax,
+            // Knowledge Graph commands
+            knowledge_graph::kg_status,
+            knowledge_graph::kg_sync,
         ])
         .setup(|app| {
             // ─── 主窗口焦点追踪 + 径向菜单窗口 ────────

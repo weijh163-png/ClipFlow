@@ -169,3 +169,125 @@ mod tests {
         assert_eq!(list_nodes_in(&conn, "").unwrap().len(), 2);
     }
 }
+
+// ─── 内部辅助：按名字去重计数 ───
+fn upsert_count(conn: &Connection, name: &str, etype: &str, source: &str) -> bool {
+    conn.execute(
+        "INSERT INTO nodes (name, etype, source) VALUES (?1, ?2, ?3)
+         ON CONFLICT(name) DO NOTHING",
+        params![name, etype, source],
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+fn store_extraction(conn: &Connection, result: &crate::deepseek_client::ExtractionResult, source: &str) -> usize {
+    let mut added = 0;
+    for e in &result.entities {
+        if upsert_count(conn, &e.name, &e.etype, source) { added += 1; }
+    }
+    for r in &result.relations {
+        let _ = add_edge_in(conn, &r.source, &r.target, &r.rtype);
+    }
+    added
+}
+
+fn read_clipboard_texts() -> Result<Vec<String>, String> {
+    let db = crate::ai_db::app_data_dir().join("efficiency.db");
+    let conn = rusqlite::Connection::open(&db).map_err(|e| format!("打开剪贴板库: {}", e))?;
+    let mut stmt = conn
+        .prepare("SELECT content FROM clipboard_items WHERE type = 'text' ORDER BY timestamp DESC LIMIT 200")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    Ok(rows.filter_map(|r| r.ok()).filter(|s| !s.trim().is_empty()).collect())
+}
+
+fn store_recon_nodes(conn: &Connection) -> Result<usize, String> {
+    let mut added = 0usize;
+
+    // 1) 灵犀对账：对方单位（book_counterparty 优先，否则 bank_counterparty）
+    let aconn = crate::ai_db::get_ai_conn()?;
+    {
+        let mut stmt = aconn
+            .prepare(
+                "SELECT DISTINCT COALESCE(NULLIF(book_counterparty,''), bank_counterparty) AS cp
+                 FROM match_history
+                 WHERE COALESCE(NULLIF(book_counterparty,''), bank_counterparty) != ''
+                 LIMIT 500",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        for r in rows {
+            if let Ok(cp) = r {
+                if !cp.trim().is_empty() && upsert_count(conn, &cp, "Org", "recon") { added += 1; }
+            }
+        }
+    }
+
+    // 2) 发票：对方单位 + 项目
+    for inv in crate::invoice_db::get_all_invoices("all".into()).unwrap_or_default() {
+        if !inv.counterparty.trim().is_empty() && upsert_count(conn, &inv.counterparty, "Org", "recon") { added += 1; }
+        if !inv.project_name.trim().is_empty() && upsert_count(conn, &inv.project_name, "Project", "recon") { added += 1; }
+    }
+    for p in crate::invoice_db::get_projects("all".into()).unwrap_or_default() {
+        if !p.name.trim().is_empty() && upsert_count(conn, &p.name, "Project", "recon") { added += 1; }
+    }
+
+    Ok(added)
+}
+
+// ─── 命令 ───
+#[tauri::command]
+pub async fn kg_status() -> Result<serde_json::Value, String> {
+    let conn = get_conn()?;
+    let (n, e) = counts_in(&conn)?;
+    let has_key = !crate::deepseek_client::load_ai_config().api_key.is_empty();
+    let last = std::fs::read_to_string(crate::ai_db::app_data_dir().join("kg_last_sync.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    Ok(serde_json::json!({
+        "node_count": n,
+        "edge_count": e,
+        "has_api_key": has_key,
+        "last_sync": last,
+    }))
+}
+
+#[tauri::command]
+pub async fn kg_sync() -> Result<serde_json::Value, String> {
+    let conn = get_conn()?;
+    let config = crate::deepseek_client::load_ai_config();
+    let mut node_added = 0usize;
+    let mut processed = 0usize;
+
+    // 剪贴板：逐条抽取（无 key 时正则兜底，有 key 时走 DeepSeek）
+    for text in read_clipboard_texts()? {
+        let result = crate::deepseek_client::extract_entities_relations(&config, &text).await?;
+        node_added += store_extraction(&conn, &result, "clipboard");
+        processed += 1;
+    }
+
+    // 对账：确定性建节点
+    node_added += store_recon_nodes(&conn)?;
+    processed += 1;
+
+    let (n, e) = counts_in(&conn)?;
+    let meta = serde_json::json!({
+        "at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        "processed": processed,
+        "node_added": node_added,
+        "node_count": n,
+        "edge_count": e,
+    });
+    std::fs::write(
+        crate::ai_db::app_data_dir().join("kg_last_sync.json"),
+        serde_json::to_string_pretty(&meta).unwrap_or_default(),
+    )
+    .ok();
+    Ok(meta)
+}
