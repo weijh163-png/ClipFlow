@@ -390,6 +390,18 @@ async fn open_invoice_recon(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// ─── 语义知识库 ─────────────────────────────────────
+
+#[tauri::command]
+async fn open_knowledge_graph(app: tauri::AppHandle) -> Result<(), String> {
+    let label = "knowledge";
+    if let Some(w) = app.get_webview_window(label) { let _ = w.set_focus(); return Ok(()); }
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("knowledge.html".into()))
+        .title("语义知识库").inner_size(760.0, 680.0).min_inner_size(520.0, 440.0).center()
+        .build().map_err(|e| format!("{}", e))?;
+    Ok(())
+}
+
 // ─── 快照管理 ────────────────────────────────────────
 
 use std::path::PathBuf;
@@ -628,7 +640,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             schedule_shutdown, cancel_shutdown,
             show_main_window, hide_main_window, toggle_main_window,
-            set_window_opacity, open_bank_recon, open_invoice_recon,
+            set_window_opacity, open_bank_recon, open_invoice_recon, open_knowledge_graph,
             paste_snippet, trigger_screenshot, quit_app,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
             update_global_shortcut, get_shortcut_config, open_clipboard_popup, hide_clipboard_popup, hide_radial_menu,

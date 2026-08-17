@@ -1,12 +1,12 @@
 import { useState, useEffect } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { invoke } from "@tauri-apps/api/core"
+import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
   Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, Power,
   Layout, ChevronRight, Building2, ReceiptText,
 } from "lucide-react"
-import { getCurrentWindow } from "@tauri-apps/api/window"
 import { listen } from "@tauri-apps/api/event"
 import { save, open } from "@tauri-apps/plugin-dialog"
 import { writeTextFile, readTextFile, mkdir } from "@tauri-apps/plugin-fs"
@@ -79,8 +79,8 @@ export default function MainApp() {
   const { theme, setTheme } = useTheme()
   const { clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
   useSmartHide({ enabled: smartHide, delayMinutes: smartHideDelay,
-    onIdle: () => getCurrentWindow().hide(),
-    onActive: () => { getCurrentWindow().show(); getCurrentWindow().setFocus() },
+    onIdle: () => { invoke("hide_main_window").catch(() => {}) },
+    onActive: () => { invoke("show_main_window").catch(() => {}) },
   })
 
   // Ctrl+Shift+V 快捷呼出剪贴板
@@ -120,6 +120,17 @@ export default function MainApp() {
     const { importAllData } = await import("@/lib/db")
     await importAllData(text)
     window.location.reload()
+  }
+
+  const handleCloseMainWindow = async () => {
+    try {
+      await invoke("hide_main_window")
+    } catch (error) {
+      console.error("隐藏主窗口失败", error)
+      await getCurrentWindow().hide().catch((fallbackError) => {
+        console.error("窗口隐藏兜底失败", fallbackError)
+      })
+    }
   }
 
   return (
@@ -231,6 +242,10 @@ export default function MainApp() {
                       <span className="flex items-center gap-1.5 text-[11px]"><ReceiptText className="h-3 w-3 text-purple-500" />发票对账</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
+                    <div onClick={() => invoke("open_knowledge_graph").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-[11px]"><Sparkles className="h-3 w-3 text-amber-500" />语义知识库</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </div>
                     {/* 批量创建文件夹 — 行内点击 */}
                     <div onClick={() => setBatchFolderOpen(true)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
                       <span className="flex items-center gap-1.5 text-[11px]"><FolderPlus className="h-3 w-3 text-blue-500" />批量创建文件夹</span>
@@ -292,7 +307,11 @@ export default function MainApp() {
           <Button
             variant="ghost"
             size="icon"
-            onClick={() => getCurrentWindow().close()}
+            onMouseDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation()
+              void handleCloseMainWindow()
+            }}
             className="h-7 w-7 rounded-lg hover:bg-destructive/10 hover:text-destructive [&:not(:hover)]:opacity-50 transition-opacity"
           >
             <X className="h-3.5 w-3.5" />
