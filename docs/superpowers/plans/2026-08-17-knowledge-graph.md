@@ -523,11 +523,19 @@ fn docx_to_text(path: &PathBuf) -> Result<String, String> {
         use std::io::Read;
         f.read_to_string(&mut xml).map_err(|e| e.to_string())?;
     }
-    // 段落边界换行，再剥标签
+    // 段落边界换行，再按字符状态机剥标签（保留标签间正文）
     let with_breaks = xml.replace("</w:p>", "\n");
-    let text = with_breaks
-        .split(|c: char| c == '<').map(|seg| seg.split('>').next().unwrap_or("")).collect::<Vec<_>>();
-    Ok(text.iter().filter(|s| !s.trim().is_empty()).cloned().collect::<Vec<_>>().join(""))
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in with_breaks.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 pub fn is_allowed_ext(name: &str) -> bool {
