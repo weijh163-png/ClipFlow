@@ -373,3 +373,37 @@ pub async fn kg_import_files(paths: Vec<String>) -> Result<Vec<serde_json::Value
     }
     Ok(results)
 }
+
+#[tauri::command]
+pub async fn kg_extract_text(text: String) -> Result<crate::deepseek_client::ExtractionResult, String> {
+    let config = crate::deepseek_client::load_ai_config();
+    crate::deepseek_client::extract_entities_relations(&config, &text).await
+}
+
+#[tauri::command]
+pub async fn kg_add_extracted(payload: crate::deepseek_client::ExtractionResult) -> Result<serde_json::Value, String> {
+    let conn = get_conn()?;
+    let added = store_extraction(&conn, &payload, "paste");
+    let (n, e) = counts_in(&conn)?;
+    Ok(serde_json::json!({"node_added": added, "node_count": n, "edge_count": e}))
+}
+
+#[tauri::command]
+pub async fn kg_search(query: String) -> Result<serde_json::Value, String> {
+    let conn = get_conn()?;
+    let nodes = list_nodes_in(&conn, &query)?;
+    let mut out = Vec::new();
+    for n in nodes {
+        let edges = edges_of_in(&conn, &n.name)?;
+        out.push(serde_json::json!({"node": n, "edges": edges}));
+    }
+    Ok(serde_json::json!(out))
+}
+
+#[tauri::command]
+pub async fn kg_get_graph() -> Result<serde_json::Value, String> {
+    let conn = get_conn()?;
+    let nodes = list_nodes_in(&conn, "")?;
+    let edges = all_edges_in(&conn)?;
+    Ok(serde_json::json!({"nodes": nodes, "edges": edges}))
+}

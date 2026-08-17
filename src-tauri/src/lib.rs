@@ -701,6 +701,10 @@ pub fn run() {
             knowledge_graph::kg_status,
             knowledge_graph::kg_sync,
             knowledge_graph::kg_import_files,
+            knowledge_graph::kg_extract_text,
+            knowledge_graph::kg_add_extracted,
+            knowledge_graph::kg_search,
+            knowledge_graph::kg_get_graph,
         ])
         .setup(|app| {
             // ─── 主窗口焦点追踪 + 径向菜单窗口 ────────
