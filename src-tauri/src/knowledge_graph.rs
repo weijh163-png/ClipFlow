@@ -291,3 +291,85 @@ pub async fn kg_sync() -> Result<serde_json::Value, String> {
     .ok();
     Ok(meta)
 }
+
+fn xlsx_to_text(path: &std::path::Path) -> Result<String, String> {
+    use calamine::Reader;
+    let mut workbook = calamine::open_workbook_auto(path)
+        .map_err(|e| format!("打开 xlsx 失败: {}", e))?;
+    let mut parts = Vec::new();
+    for sheet_name in workbook.sheet_names().to_vec() {
+        if let Ok(range) = workbook.worksheet_range(&sheet_name) {
+            for row in range.rows() {
+                let cells: Vec<String> = row.iter().map(|c| c.to_string()).collect();
+                if cells.iter().any(|c| !c.trim().is_empty()) {
+                    parts.push(cells.join("\t"));
+                }
+            }
+        }
+    }
+    Ok(parts.join("\n"))
+}
+
+fn docx_to_text(path: &std::path::Path) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("打开 docx 失败: {}", e))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解压 docx 失败: {}", e))?;
+    let mut xml = String::new();
+    {
+        let mut f = archive
+            .by_name("word/document.xml")
+            .map_err(|e| format!("读取 document.xml: {}", e))?;
+        use std::io::Read;
+        f.read_to_string(&mut xml).map_err(|e| e.to_string())?;
+    }
+    // 段落边界换行，再按字符状态机剥标签（保留标签间正文）
+    let with_breaks = xml.replace("</w:p>", "\n");
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in with_breaks.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn is_allowed_ext(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.ends_with(".xlsx") || l.ends_with(".docx")
+}
+
+#[tauri::command]
+pub async fn kg_import_files(paths: Vec<String>) -> Result<Vec<serde_json::Value>, String> {
+    let conn = get_conn()?;
+    let config = crate::deepseek_client::load_ai_config();
+    let mut results = Vec::new();
+    for p in paths {
+        let path = std::path::PathBuf::from(&p);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        if !is_allowed_ext(&name) {
+            results.push(serde_json::json!({"file": name, "ok": false, "error": "不支持的文件类型"}));
+            continue;
+        }
+        let text = if name.to_lowercase().ends_with(".xlsx") {
+            xlsx_to_text(&path)
+        } else {
+            docx_to_text(&path)
+        };
+        match text {
+            Err(e) => results.push(serde_json::json!({"file": name, "ok": false, "error": e})),
+            Ok(t) => {
+                let result = crate::deepseek_client::extract_entities_relations(&config, &t).await?;
+                let added = store_extraction(&conn, &result, "file");
+                results.push(serde_json::json!({"file": name, "ok": true, "chars": t.len(), "node_added": added}));
+            }
+        }
+    }
+    Ok(results)
+}
