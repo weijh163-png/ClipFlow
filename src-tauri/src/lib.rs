@@ -17,9 +17,11 @@ mod reconciliation;
 mod invoice_db;
 mod focus_guard;
 mod mouse_hook;
+mod edge_auto_hide;
 mod ai_db;
 mod deepseek_client;
 mod ai_match_engine;
+mod knowledge_graph;
 use reconciliation::run_recon;
 use focus_guard::{register_clipboard_popup_hwnd, register_radial_hwnd, show_clipboard_popup_window};
 
@@ -139,8 +141,14 @@ fn set_main_window_visible(
         return;
     }
     let _guard = MainWindowToggleGuard;
+    let edge_state = w
+        .app_handle()
+        .state::<Arc<Mutex<edge_auto_hide::EdgeAutoHideState>>>()
+        .inner()
+        .clone();
 
     if visible {
+        edge_auto_hide::prepare_for_external_show(w, &edge_state);
         #[cfg(windows)]
         {
             focus_guard::save_foreground_window();
@@ -152,7 +160,9 @@ fn set_main_window_visible(
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        edge_auto_hide::resume(w, &edge_state);
     } else {
+        edge_auto_hide::suspend(&edge_state);
         let _ = w.hide();
     }
     state.lock().unwrap().visible = visible;
@@ -375,7 +385,7 @@ async fn open_invoice_recon(app: tauri::AppHandle) -> Result<(), String> {
     let label = "invoice-recon";
     if let Some(w) = app.get_webview_window(label) { let _ = w.set_focus(); return Ok(()); }
     tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("invoice-recon.html".into()))
-        .title("发票对账").inner_size(1200.0, 800.0).min_inner_size(900.0, 600.0).center()
+        .title("发票对账与销项税额核销").inner_size(1200.0, 800.0).min_inner_size(900.0, 600.0).center()
         .build().map_err(|e| format!("{}", e))?;
     Ok(())
 }
@@ -614,6 +624,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(Arc::new(Mutex::new(SlideState::default())))
+        .manage(Arc::new(Mutex::new(edge_auto_hide::EdgeAutoHideState::default())))
         .invoke_handler(tauri::generate_handler![
             schedule_shutdown, cancel_shutdown,
             show_main_window, hide_main_window, toggle_main_window,
@@ -627,18 +638,41 @@ pub fn run() {
             invoice_db::init_invoice_db,
             invoice_db::import_invoices,
             invoice_db::import_bank_transactions,
+            invoice_db::import_bank_transactions_incremental,
             invoice_db::get_all_invoices,
             invoice_db::get_all_bank_transactions,
+            invoice_db::get_receipt_ledger,
+            invoice_db::refresh_receipt_project_recommendations,
+            invoice_db::assign_bank_project,
+            invoice_db::create_pending_project_and_assign,
+            invoice_db::save_receipt_claim,
             invoice_db::clear_all_data,
+            invoice_db::get_import_batches,
+            invoice_db::delete_import_batch,
             invoice_db::delete_invoice,
             invoice_db::run_invoice_recon,
             invoice_db::get_match_results,
+            invoice_db::get_red_match_results,
+            invoice_db::save_manual_bank_match,
+            invoice_db::remove_bank_match,
+            invoice_db::confirm_bank_match,
             invoice_db::get_invoice_stats,
             invoice_db::get_ar_aging,
             invoice_db::get_invoice_stats_by_counterparty,
             invoice_db::get_recon_summary,
             invoice_db::parse_invoice_file,
             invoice_db::parse_bank_file,
+            invoice_db::parse_project_mapping_file,
+            invoice_db::parse_project_file,
+            invoice_db::get_project_mappings,
+            invoice_db::import_project_mappings,
+            invoice_db::save_invoice_project,
+            invoice_db::delete_project_mapping,
+            invoice_db::get_projects,
+            invoice_db::import_projects,
+            invoice_db::save_project,
+            invoice_db::approve_project,
+            invoice_db::merge_projects,
             // Tax Recon commands
             invoice_db::parse_tax_file,
             invoice_db::import_tax_entries,
@@ -647,6 +681,9 @@ pub fn run() {
             invoice_db::run_tax_recon,
             invoice_db::get_tax_match_results,
             invoice_db::get_tax_recon_summary,
+            invoice_db::save_manual_tax_match,
+            invoice_db::remove_tax_match_group,
+            invoice_db::confirm_tax_match_group,
             // AI Match Engine commands
             ai_match_engine::ai_further_match,
             ai_match_engine::ai_confirm_match,
@@ -667,6 +704,11 @@ pub fn run() {
                 if let Some(main_win) = app.get_webview_window("main") {
                     focus_guard::init_foreground_tracker(&main_win);
                 }
+                let edge_state = app
+                    .state::<Arc<Mutex<edge_auto_hide::EdgeAutoHideState>>>()
+                    .inner()
+                    .clone();
+                edge_auto_hide::start(app.handle().clone(), edge_state);
                 // Install global mouse hook for Ctrl+Alt+RightClick radial menu
                 mouse_hook::install_mouse_hook(app.handle());
 
@@ -732,7 +774,7 @@ pub fn run() {
             let quit_item = MenuItemBuilder::with_id("quit", "彻底退出程序").build(app)?;
             let tray_menu = MenuBuilder::new(app).items(&[&show_item, &quit_item]).build()?;
 
-            let _tray = TrayIconBuilder::new()
+            let tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("小秘书")
                 .menu(&tray_menu)
@@ -759,6 +801,7 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+            app.manage(tray);
 
             // ─── TCP 唤醒信号监听 ───────────────────
             let h_tcp = app.handle().clone();
@@ -965,8 +1008,22 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                let edge_state = window
+                    .app_handle()
+                    .state::<Arc<Mutex<edge_auto_hide::EdgeAutoHideState>>>()
+                    .inner()
+                    .clone();
+                edge_auto_hide::handle_window_event(window, event, &edge_state);
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
+                    let edge_state = window
+                        .app_handle()
+                        .state::<Arc<Mutex<edge_auto_hide::EdgeAutoHideState>>>()
+                        .inner()
+                        .clone();
+                    edge_auto_hide::suspend(&edge_state);
                     api.prevent_close();
                     let _ = window.hide();
                 }
