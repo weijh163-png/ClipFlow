@@ -48,6 +48,27 @@ struct ChatMessage {
     content: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct ExtractedEntity {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub etype: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct ExtractedRelation {
+    pub source: String,
+    pub target: String,
+    #[serde(rename = "type", default)]
+    pub rtype: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct ExtractionResult {
+    pub entities: Vec<ExtractedEntity>,
+    pub relations: Vec<ExtractedRelation>,
+}
+
 // ═══════════════════════════════════════════════════════
 //  Config
 // ═══════════════════════════════════════════════════════
@@ -413,5 +434,104 @@ pub async fn test_connection(config: &AIConfig) -> TestConnectionResult {
             latency_ms: Some(latency),
             error: Some(format!("解析响应失败: {}", e)),
         },
+    }
+}
+
+pub fn extract_entities_regex(text: &str) -> Vec<ExtractedEntity> {
+    let mut out: Vec<ExtractedEntity> = Vec::new();
+    let mut push = |name: &str, etype: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !out.iter().any(|e| e.name == name) {
+            out.push(ExtractedEntity { name: name.to_string(), etype: etype.to_string() });
+        }
+    };
+
+    for cap in regex::Regex::new(r"\d+(?:\.\d+)?\s*(?:万|亿)?\s*元").unwrap().find_iter(text) {
+        push(cap.as_str(), "Amount");
+    }
+    for cap in regex::Regex::new(r"\d{4}\s*[年/-]\s*\d{1,2}\s*[月/-]\s*\d{1,2}\s*日?").unwrap().find_iter(text) {
+        push(cap.as_str(), "Date");
+    }
+    for cap in regex::Regex::new(r"[\u{4e00}-\u{9fa5}]{2,}(?:公司|集团|大学|学院|银行|医院|局|部|院|中心|事务所|政府|委员会)").unwrap().find_iter(text) {
+        push(cap.as_str(), "Org");
+    }
+    out
+}
+
+pub async fn extract_entities_relations(config: &AIConfig, text: &str) -> Result<ExtractionResult, String> {
+    if config.api_key.is_empty() {
+        return Ok(ExtractionResult { entities: extract_entities_regex(text), relations: vec![] });
+    }
+    if text.trim().is_empty() { return Ok(ExtractionResult::default()); }
+
+    let prompt = format!(
+        r#"你是信息抽取助手。从以下文本抽取实体与关系，只返回 JSON。
+
+## 实体类型（type）：Person 人名 / Org 机构 / Amount 金额 / Date 日期 / Project 项目 / Location 地点 / Other 其他
+## 关系类型（type）：related_to 相关 / part_of 属于 / pays_to 支付给 / located_in 位于
+
+## 文本
+{text}
+
+## 输出要求
+返回一个 JSON 对象：{{"entities":[{{"name":"...","type":"Org"}}], "relations":[{{"source":"...","target":"...","type":"..."}}]}}
+只返回 JSON，不要其他内容。"#
+    );
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/chat/completions", config.base_url);
+    let body = serde_json::json!({
+        "model": config.model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.1,
+        "max_tokens": 4096,
+        "response_format": { "type": "json_object" }
+    });
+    let response = client.post(&url)
+        .header("Authorization", format!("Bearer {}", config.api_key))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(60))
+        .send().await
+        .map_err(|e| format!("抽取请求失败: {}", e))?;
+    if !response.status().is_success() {
+        let t = response.text().await.unwrap_or_default();
+        return Err(format!("抽取 API 错误: {}", &t[..t.len().min(300)]));
+    }
+    let resp_text = response.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+    let trimmed = resp_text.trim();
+    let json_str = if let Some(s) = trimmed.find("```json") {
+        let inner = &trimmed[s + 7..];
+        inner[..inner.find("```").unwrap_or(inner.len())].trim()
+    } else { trimmed };
+    let result: ExtractionResult = serde_json::from_str(json_str)
+        .map_err(|e| format!("解析抽取结果失败: {}", e))?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_entities_regex;
+
+    #[test]
+    fn test_regex_extracts_amount_and_date() {
+        let ents = extract_entities_regex("2024年3月15日 收到南京大学 12.5万元");
+        let names: Vec<&str> = ents.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.iter().any(|n| n.contains("2024") || n.contains("3月")), "日期: {:?}", names);
+        assert!(names.iter().any(|n| n.contains("12.5") || n.contains("万")), "金额: {:?}", names);
+        assert!(names.iter().any(|n| n.contains("南京大学")), "机构: {:?}", names);
+    }
+
+    #[test]
+    fn test_regex_org_suffix() {
+        let ents = extract_entities_regex("北京华信科技有限公司向工商银行转账");
+        let names: Vec<&str> = ents.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.iter().any(|n| n.contains("北京华信科技有限公司")));
+        assert!(names.iter().any(|n| n.contains("工商银行")));
+    }
+
+    #[test]
+    fn test_regex_empty() {
+        assert!(extract_entities_regex("").is_empty());
     }
 }
