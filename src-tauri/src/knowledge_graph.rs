@@ -168,6 +168,40 @@ mod tests {
         assert_eq!(list_nodes_in(&conn, "南京").unwrap().len(), 1);
         assert_eq!(list_nodes_in(&conn, "").unwrap().len(), 2);
     }
+
+    #[test]
+    fn test_store_extraction_pipeline() {
+        let conn = test_conn();
+        ensure_tables_in(&conn).unwrap();
+        let result = crate::deepseek_client::ExtractionResult {
+            entities: vec![
+                crate::deepseek_client::ExtractedEntity { name: "南京大学".into(), etype: "Org".into() },
+                crate::deepseek_client::ExtractedEntity { name: "12.5万元".into(), etype: "Amount".into() },
+            ],
+            relations: vec![crate::deepseek_client::ExtractedRelation {
+                source: "南京大学".into(),
+                target: "12.5万元".into(),
+                rtype: "pays_to".into(),
+            }],
+        };
+        let added = store_extraction(&conn, &result, "clipboard");
+        assert_eq!(added, 2);
+        let (n, e) = counts_in(&conn).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(e, 1);
+    }
+
+    #[test]
+    fn test_regex_to_graph() {
+        let conn = test_conn();
+        ensure_tables_in(&conn).unwrap();
+        let ents = crate::deepseek_client::extract_entities_regex("收到南京大学 12.5万元，2024年3月15日");
+        assert!(!ents.is_empty());
+        let result = crate::deepseek_client::ExtractionResult { entities: ents, relations: vec![] };
+        store_extraction(&conn, &result, "clipboard");
+        let (n, _) = counts_in(&conn).unwrap();
+        assert!(n >= 1);
+    }
 }
 
 // ─── 内部辅助：按名字去重计数 ───
@@ -258,13 +292,15 @@ pub async fn kg_status() -> Result<serde_json::Value, String> {
 #[tauri::command]
 pub async fn kg_sync() -> Result<serde_json::Value, String> {
     let conn = get_conn()?;
-    let config = crate::deepseek_client::load_ai_config();
     let mut node_added = 0usize;
     let mut processed = 0usize;
 
-    // 剪贴板：逐条抽取（无 key 时正则兜底，有 key 时走 DeepSeek）
+    // 剪贴板：批量正则抽取（快、确定性，不逐条调 LLM，避免数百次 API 调用拖慢同步）
     for text in read_clipboard_texts()? {
-        let result = crate::deepseek_client::extract_entities_relations(&config, &text).await?;
+        let result = crate::deepseek_client::ExtractionResult {
+            entities: crate::deepseek_client::extract_entities_regex(&text),
+            relations: vec![],
+        };
         node_added += store_extraction(&conn, &result, "clipboard");
         processed += 1;
     }

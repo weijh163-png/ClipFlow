@@ -1,6 +1,11 @@
-import React, { useState, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
+import { Badge } from '@/components/ui/badge'
+import { Network, Sparkles, FolderPlus, ClipboardList, Search, RefreshCw, Upload } from 'lucide-react'
 
 type Ent = { name: string; type: string }
 type Rel = { source: string; target: string; type: string }
@@ -9,9 +14,12 @@ type Status = { node_count: number; edge_count: number; has_api_key: boolean; la
 type Node = { name: string; etype: string; source: string }
 type Graph = { nodes: Node[]; edges: Rel[] }
 
-const Tab = ({ active, onClick, label }: { active: boolean; onClick: () => void; label: string }) => (
-  <button onClick={onClick} className={`px-3 py-1.5 text-xs rounded-lg ${active ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-gray-100'}`}>{label}</button>
-)
+const TABS = [
+  { key: 'sync', label: '同步入图', icon: ClipboardList },
+  { key: 'file', label: '文件导入', icon: Upload },
+  { key: 'paste', label: '粘贴识别', icon: Sparkles },
+  { key: 'graph', label: '图谱浏览', icon: Network },
+]
 
 export default function KnowledgeApp() {
   const [status, setStatus] = useState<Status | null>(null)
@@ -24,94 +32,152 @@ export default function KnowledgeApp() {
   const [sel, setSel] = useState('')
   const [selEdges, setSelEdges] = useState<Rel[]>([])
   const [busy, setBusy] = useState('')
-  const [msg, setMsg] = useState('')
+  const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
 
-  const refresh = () => invoke<Status>('kg_status').then(setStatus).catch(e => setMsg(String(e)))
-  const loadGraph = () => invoke<Graph>('kg_get_graph').then(setGraph).catch(e => setMsg(String(e)))
+  const refresh = () => invoke<Status>('kg_status').then(setStatus).catch(e => setMsg({ kind: 'err', text: String(e) }))
+  const loadGraph = () => invoke<Graph>('kg_get_graph').then(setGraph).catch(e => setMsg({ kind: 'err', text: String(e) }))
   useEffect(() => { refresh(); loadGraph() }, [])
 
   const sync = () => {
-    setBusy('同步中…')
-    invoke<any>('kg_sync').then(r => { setMsg('同步完成，新增实体 ' + r.node_added); refresh(); loadGraph() }).catch(e => setMsg(String(e))).finally(() => setBusy(''))
+    setBusy('sync')
+    invoke<any>('kg_sync')
+      .then(r => { setMsg({ kind: 'ok', text: `同步完成：新增实体 ${r.node_added}，当前 ${r.node_count} 实体 / ${r.edge_count} 关系` }); refresh(); loadGraph() })
+      .catch(e => setMsg({ kind: 'err', text: String(e) }))
+      .finally(() => setBusy(''))
   }
+
   const importFiles = async () => {
     const s = await open({ multiple: true, filters: [{ name: '文档', extensions: ['xlsx', 'docx'] }] })
+      .catch(e => { setMsg({ kind: 'err', text: String(e) }); return null })
     if (!s) return
     const paths = Array.isArray(s) ? s : [s]
-    setBusy('导入中…')
-    invoke<any>('kg_import_files', { paths }).then(r => { setMsg('导入完成 ' + JSON.stringify(r)); refresh(); loadGraph() }).catch(e => setMsg(String(e))).finally(() => setBusy(''))
+    setBusy('file')
+    invoke<any>('kg_import_files', { paths })
+      .then(r => { setMsg({ kind: 'ok', text: `导入完成：${r.filter((x: any) => x.ok).length}/${r.length} 个成功` }); refresh(); loadGraph() })
+      .catch(e => setMsg({ kind: 'err', text: String(e) }))
+      .finally(() => setBusy(''))
   }
+
   const extract = () => {
-    setBusy('识别中…')
-    invoke<Extracted>('kg_extract_text', { text }).then(setExtracted).catch(e => setMsg(String(e))).finally(() => setBusy(''))
+    setBusy('paste')
+    invoke<Extracted>('kg_extract_text', { text })
+      .then(setExtracted)
+      .catch(e => setMsg({ kind: 'err', text: String(e) }))
+      .finally(() => setBusy(''))
   }
-  const addToGraph = () => invoke('kg_add_extracted', { payload: extracted }).then(() => { setMsg('已加入图谱'); setExtracted(null); refresh(); loadGraph() }).catch(e => setMsg(String(e)))
-  const search = () => invoke<{ node: Node; edges: Rel[] }[]>('kg_search', { query: q }).then(setResults).catch(e => setMsg(String(e)))
+
+  const addToGraph = () => invoke('kg_add_extracted', { payload: extracted })
+    .then(() => { setMsg({ kind: 'ok', text: '已加入图谱' }); setExtracted(null); refresh(); loadGraph() })
+    .catch(e => setMsg({ kind: 'err', text: String(e) }))
+
+  const search = () => invoke<{ node: Node; edges: Rel[] }[]>('kg_search', { query: q })
+    .then(setResults).catch(e => setMsg({ kind: 'err', text: String(e) }))
+
   const pick = (name: string) => { setSel(name); const hit = results.find(x => x.node.name === name); setSelEdges(hit ? hit.edges : []) }
 
   return (
-    <div className="flex flex-col h-full p-3 gap-3 bg-[#F8F9FA] text-sm">
-      <div className="flex items-center justify-between">
-        <h1 className="text-base font-semibold">语义知识库</h1>
-        <div className="text-xs text-gray-500">{status ? `实体 ${status.node_count} · 关系 ${status.edge_count}${status.has_api_key ? '' : ' · 未配 key(正则兜底)'}` : '加载中…'}</div>
+    <div className="h-full flex flex-col bg-background text-foreground">
+      {/* header */}
+      <div className="px-4 py-3 border-b border-border/50 flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-2">
+          <Network className="h-4 w-4 text-primary" />
+          <h1 className="text-sm font-medium">语义知识库</h1>
+        </div>
+        <div className="flex items-center gap-2">
+          {status && <span className="text-[11px] text-muted-foreground">实体 {status.node_count} · 关系 {status.edge_count}</span>}
+          {status && !status.has_api_key && <Badge variant="secondary" className="text-[10px]">未配 key · 正则兜底</Badge>}
+        </div>
       </div>
 
-      <div className="flex gap-2">
-        <Tab active={tab==='sync'} onClick={()=>setTab('sync')} label="剪贴板+对账" />
-        <Tab active={tab==='file'} onClick={()=>setTab('file')} label="文件导入" />
-        <Tab active={tab==='paste'} onClick={()=>setTab('paste')} label="粘贴识别" />
-        <Tab active={tab==='graph'} onClick={()=>setTab('graph')} label="图谱浏览" />
+      {/* tabs */}
+      <div className="px-4 pt-3 shrink-0">
+        <div className="inline-flex w-full rounded-lg bg-secondary/50 p-1">
+          {TABS.map(t => {
+            const Icon = t.icon
+            return (
+              <button key={t.key} onClick={() => setTab(t.key)}
+                className={`flex-1 flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs transition-colors ${tab === t.key ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}>
+                <Icon className="h-3.5 w-3.5" />{t.label}
+              </button>
+            )
+          })}
+        </div>
       </div>
 
-      {tab === 'sync' && (
-        <div className="flex flex-col gap-2">
-          <div className="text-xs text-gray-500">{status?.last_sync ? `上次同步：${new Date(status.last_sync.at*1000).toLocaleString()}` : '尚未同步'}</div>
-          <button onClick={sync} disabled={!!busy} className="px-3 py-2 bg-blue-600 text-white rounded-lg text-xs disabled:opacity-50">{busy || '同步入图'}</button>
-        </div>
-      )}
-      {tab === 'file' && (
-        <div className="flex flex-col gap-2">
-          <button onClick={importFiles} className="px-3 py-2 bg-blue-600 text-white rounded-lg text-xs">导入 Excel / Word</button>
-          <div className="text-xs text-gray-400">支持 .xlsx、.docx</div>
-        </div>
-      )}
-      {tab === 'paste' && (
-        <div className="flex flex-col gap-2 flex-1 min-h-0">
-          <textarea value={text} onChange={e => setText(e.target.value)} placeholder="粘贴文本或 Excel 表格…" className="flex-1 p-2 text-xs border border-gray-200 rounded-lg resize-none" />
-          <button onClick={extract} disabled={!text || !!busy} className="px-3 py-2 bg-blue-600 text-white rounded-lg text-xs disabled:opacity-50">{busy || '识别'}</button>
-          {extracted && (
-            <div className="border rounded-lg p-2 max-h-48 overflow-y-auto">
-              <div className="text-xs font-medium mb-1">识别结果</div>
-              {extracted.entities.map((e,i) => <div key={i} className="text-xs">▪ {e.name} <span className="text-gray-400">({e.type})</span></div>)}
-              {extracted.relations.map((r,i) => <div key={i} className="text-xs text-gray-500">→ {r.source} —{r.type}→ {r.target}</div>)}
-              <button onClick={addToGraph} className="px-3 py-2 bg-green-600 text-white rounded-lg text-xs mt-1">加入图谱</button>
+      {/* content */}
+      <div className="flex-1 overflow-y-auto px-4 py-3 min-h-0">
+        {tab === 'sync' && (
+          <div className="rounded-xl border bg-card/60 shadow-sm p-4 space-y-3">
+            <div className="text-[11px] text-muted-foreground">
+              {status?.last_sync
+                ? `上次同步：${new Date(status.last_sync.at * 1000).toLocaleString()}`
+                : '把剪贴板历史与对账数据抽取成知识图谱（对方单位、项目、金额、日期等实体）。'}
             </div>
-          )}
-        </div>
-      )}
-      {tab === 'graph' && (
-        <div className="flex flex-col gap-2 flex-1 min-h-0">
-          <div className="flex gap-2">
-            <input value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => e.key === 'Enter' && search()} placeholder="搜索实体…" className="flex-1 p-1.5 text-xs border border-gray-200 rounded" />
-            <button onClick={search} className="px-3 py-1.5 bg-gray-700 text-white rounded text-xs">搜索</button>
+            <Button onClick={sync} disabled={!!busy} className="w-full gap-1.5" size="sm">
+              <RefreshCw className={`h-3.5 w-3.5 ${busy === 'sync' ? 'animate-spin' : ''}`} />
+              {busy === 'sync' ? '同步中…' : '同步入图'}
+            </Button>
           </div>
-          <div className="flex gap-2 flex-1 min-h-0">
-            <div className="w-1/2 border rounded-lg overflow-y-auto p-2">
-              {(results.length ? results.map(r => r.node) : graph.nodes).map(n => (
-                <div key={n.name} onClick={() => pick(n.name)} className={`text-xs py-1 px-1 cursor-pointer rounded ${sel===n.name ? 'bg-blue-100' : 'hover:bg-gray-100'}`}>
-                  {n.name} <span className="text-gray-400">({n.etype})</span>
-                </div>
-              ))}
-            </div>
-            <div className="w-1/2 border rounded-lg overflow-y-auto p-2">
-              <div className="text-xs font-medium mb-1">{sel || '选择一个实体'}</div>
-              {selEdges.map((r,i) => <div key={i} className="text-xs py-0.5">{r.source} —{r.type}→ {r.target}</div>)}
-            </div>
-          </div>
-        </div>
-      )}
+        )}
 
-      <div className="text-xs text-red-500 break-all">{msg}</div>
+        {tab === 'file' && (
+          <div className="rounded-xl border bg-card/60 shadow-sm p-4 space-y-3">
+            <div className="text-[11px] text-muted-foreground">选择 .xlsx 或 .docx 文档，抽取其中的实体与关系入图。</div>
+            <Button onClick={importFiles} disabled={!!busy} className="w-full gap-1.5" size="sm">
+              <FolderPlus className="h-3.5 w-3.5" />
+              {busy === 'file' ? '导入中…' : '导入 Excel / Word'}
+            </Button>
+          </div>
+        )}
+
+        {tab === 'paste' && (
+          <div className="rounded-xl border bg-card/60 shadow-sm p-4 space-y-3">
+            <Textarea value={text} onChange={e => setText(e.target.value)} placeholder="粘贴一段文本或 Excel 表格…" className="min-h-[140px] text-xs" />
+            <Button onClick={extract} disabled={!text || !!busy} className="w-full gap-1.5" size="sm">
+              <Sparkles className="h-3.5 w-3.5" />
+              {busy === 'paste' ? '识别中…' : '识别'}
+            </Button>
+            {extracted && (
+              <div className="rounded-lg border bg-background/60 p-3 space-y-2 max-h-48 overflow-y-auto">
+                <div className="text-xs font-medium">识别结果（实体 {extracted.entities.length} · 关系 {extracted.relations.length}）</div>
+                {extracted.entities.map((e, i) => <div key={i} className="text-xs">▪ {e.name} <span className="text-muted-foreground">({e.type})</span></div>)}
+                {extracted.relations.map((r, i) => <div key={i} className="text-xs text-muted-foreground">→ {r.source} —{r.type}→ {r.target}</div>)}
+                <Button onClick={addToGraph} variant="secondary" className="w-full" size="sm">加入图谱</Button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'graph' && (
+          <div className="rounded-xl border bg-card/60 shadow-sm p-4 space-y-3">
+            <div className="flex gap-2">
+              <Input value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => e.key === 'Enter' && search()} placeholder="搜索实体…" className="text-xs" />
+              <Button onClick={search} size="sm" variant="outline" className="gap-1.5 shrink-0"><Search className="h-3.5 w-3.5" />搜索</Button>
+            </div>
+            <div className="flex gap-2 min-h-[240px]">
+              <div className="w-1/2 rounded-lg border p-2 overflow-y-auto">
+                {(results.length ? results.map(r => r.node) : graph.nodes).map(n => (
+                  <div key={n.name} onClick={() => pick(n.name)} className={`text-xs py-1.5 px-2 cursor-pointer rounded-md ${sel === n.name ? 'bg-secondary' : 'hover:bg-secondary/50'}`}>
+                    {n.name} <span className="text-muted-foreground">({n.etype})</span>
+                  </div>
+                ))}
+                {!results.length && graph.nodes.length === 0 && <div className="text-xs text-muted-foreground py-2 text-center">暂无实体，请先同步或导入。</div>}
+              </div>
+              <div className="w-1/2 rounded-lg border p-2 overflow-y-auto">
+                <div className="text-xs font-medium mb-1">{sel || '选择一个实体查看关系'}</div>
+                {selEdges.map((r, i) => <div key={i} className="text-xs py-0.5">{r.source} —{r.type}→ {r.target}</div>)}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* footer msg */}
+      {msg && (
+        <div className="px-4 pb-3 shrink-0">
+          <div className={`text-[11px] px-3 py-2 rounded-lg ${msg.kind === 'ok' ? 'bg-secondary/50 text-foreground' : 'bg-destructive/10 text-destructive'}`}>{msg.text}</div>
+        </div>
+      )}
     </div>
   )
 }
