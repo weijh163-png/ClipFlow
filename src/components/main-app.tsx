@@ -16,7 +16,7 @@ import { Label } from "@/components/ui/label"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
-import { ClipboardHistory } from "@/components/clipboard-history"
+import { ClipboardHistory, useClipboardRecorder } from "@/components/clipboard-history"
 import { SnippetsPanel } from "@/components/snippets-panel"
 import TaskManager from "@/components/task-manager"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
@@ -30,6 +30,7 @@ import { ShortcutInput } from "@/components/shortcut-input"
 type ActiveModule = "clipboard" | "todo" | "snippets"
 
 export default function MainApp() {
+  useClipboardRecorder()
   const [activeModule, setActiveModule] = useState<ActiveModule>("todo")
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [skinOpen, setSkinOpen] = useState(false)

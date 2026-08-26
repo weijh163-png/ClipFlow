@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { Copy, FileText, Image as ImageIcon, Trash2, Pin, Clock, Search, MoreHorizontal, X, FileIcon, Sparkles, ExternalLink } from "lucide-react"
-import { listen } from "@tauri-apps/api/event"
+import { listen, emit } from "@tauri-apps/api/event"
 import { invoke } from "@tauri-apps/api/core"
 import { loadClipboard, saveClipboardItem, deleteClipboardItem, checkTaskExists } from "@/lib/db"
 import { saveTask } from "@/lib/db"
@@ -155,6 +155,66 @@ function SmartFormDialog({ open, onClose, smartForm, onConfirm }: { open: boolea
   )
 }
 
+// ─── 后台剪贴板录制（常驻，与当前页签无关）──────────────────
+
+function persistItem(item: ClipboardItem) {
+  saveClipboardItem({
+    id: item.id, content: item.content, type: item.type,
+    timestamp: item.timestamp.getTime(), pinned: item.pinned,
+    filePath: item.filePath, fileName: item.fileName, fileSize: item.fileSize,
+    smartForm: item.smartForm ? JSON.stringify(item.smartForm) : undefined,
+  }).catch(() => {})
+}
+
+export function recordClipboardEvent(content: string, type: "text" | "image" | "files", files?: FileInfo[]) {
+  if (!content.trim()) return
+  const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
+
+  if (type === "files" && files && files.length > 0) {
+    files.forEach(f => persistItem({
+      id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
+      content: f.path, type: "file", timestamp: new Date(), pinned: false,
+      fileName: f.name, filePath: f.path, fileSize: f.size,
+    }))
+    return
+  }
+
+  if (type === "image") {
+    persistItem({ id, content, type: "image", timestamp: new Date(), pinned: false })
+    return
+  }
+
+  if (shouldTriggerSmartForm(content)) {
+    const sf = processSmartForm(content)
+    persistItem({ id, content, type: "form", timestamp: new Date(), pinned: false, smartForm: sf })
+    const now = Date.now()
+    const deadlineTime = sf.deadline
+    const links = sf.relatedUrls.length > 0 ? sf.relatedUrls : undefined
+    const mkTask = (deadline: Date) => {
+      checkTaskExists(sf.taskType, links).then(exists => {
+        if (!exists) saveTask({ id: Date.now().toString(), title: sf.taskType, description: sf.requirements.join("；") || sf.description, deadline, completed: false, category: "table-task", links: sf.relatedUrls, createdAt: new Date(), isImportant: false, isUrgent: false }).catch(() => {})
+      })
+    }
+    if (deadlineTime && deadlineTime > now) mkTask(new Date(deadlineTime))
+    else { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(17, 0, 0, 0); mkTask(d) }
+    return
+  }
+
+  persistItem({ id, content, type: "text", timestamp: new Date(), pinned: false })
+}
+
+export function useClipboardRecorder() {
+  useEffect(() => {
+    const unlisten = listen<ClipboardPayload>("clipboard-change", e => {
+      recordClipboardEvent(e.payload.content, e.payload.type as "text" | "image" | "files", e.payload.files)
+      emit("clipboard-recorded")
+      const label = e.payload.type === "image" ? "图片" : e.payload.type === "files" ? "文件" : "文本"
+      toast(`新${label}已记录`, { duration: 1200, className: "text-xs" })
+    })
+    return () => { unlisten.then(f => f()) }
+  }, [])
+}
+
 // ─── 主组件 ───────────────────────────────────────
 
 export function ClipboardHistory() {
@@ -177,59 +237,13 @@ export function ClipboardHistory() {
   const { showCategoryCount, clipboardMaxItems } = useSettings()
   const maxItems = clipboardMaxItems || 100
 
-  useEffect(() => { loadClipboard().then(rows => { if (rows.length > 0) setItems(rows.map(r=>({ id: r.id, content: r.content, type: (r.type==="text"||r.type==="image"||r.type==="file"||r.type==="form")?r.type:"text", timestamp: new Date(r.timestamp), pinned: r.pinned, filePath: r.filePath, fileName: r.fileName, fileSize: r.fileSize, smartForm: r.smartForm?JSON.parse(r.smartForm):undefined }))); setDbLoaded(true) }).catch(e => { console.error("Clipboard load failed:", e); setDbLoaded(true) }) }, [])
+  const refresh = useCallback(() => { loadClipboard().then(rows => { setItems(rows.map(r=>({ id: r.id, content: r.content, type: (r.type==="text"||r.type==="image"||r.type==="file"||r.type==="form")?r.type:"text", timestamp: new Date(r.timestamp), pinned: r.pinned, filePath: r.filePath, fileName: r.fileName, fileSize: r.fileSize, smartForm: r.smartForm?JSON.parse(r.smartForm):undefined }))); setDbLoaded(true) }).catch(e => { console.error("Clipboard load failed:", e); setDbLoaded(true) }) }, [])
+
+  useEffect(() => { refresh() }, [refresh])
+  useEffect(() => { const unlisten = listen("clipboard-recorded", () => refresh()); return () => { unlisten.then(f => f()) } }, [refresh])
 
   const persist = useCallback((item: ClipboardItem) => { saveClipboardItem({ id: item.id, content: item.content, type: item.type, timestamp: item.timestamp.getTime(), pinned: item.pinned, filePath: item.filePath, fileName: item.fileName, fileSize: item.fileSize, smartForm: item.smartForm?JSON.stringify(item.smartForm):undefined }).catch(()=>{}) }, [])
 
-  const addItem = useCallback((content: string, eventType: "text" | "image" | "files", files?: FileInfo[]) => {
-    if (!content.trim()) return
-    const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
-
-    if (eventType === "files" && files && files.length > 0) {
-      const fileItems = files.map(f => ({
-        id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
-        content: f.path, type: "file" as const, timestamp: new Date(), pinned: false,
-        fileName: f.name, filePath: f.path, fileSize: f.size,
-      }))
-      setItems(prev => [...fileItems, ...prev].slice(0, maxItems))
-      fileItems.forEach(item => persist(item))
-      return
-    }
-
-    if (eventType === "image") {
-      const item: ClipboardItem = { id, content, type: "image", timestamp: new Date(), pinned: false }
-      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, maxItems)); persist(item); return
-    }
-
-    if (shouldTriggerSmartForm(content)) {
-      const sf = processSmartForm(content)
-      const item: ClipboardItem = { id, content, type: "form", timestamp: new Date(), pinned: false, smartForm: sf }
-      setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, maxItems)); persist(item)
-      const now = Date.now()
-      const deadlineTime = sf.deadline
-      // 有明确截止日且在未来 → 静默自动创建
-      if (deadlineTime && deadlineTime > now) {
-        checkTaskExists(sf.taskType, sf.relatedUrls.length > 0 ? sf.relatedUrls : undefined).then(exists => {
-          if (!exists) {
-            saveTask({ id: Date.now().toString(), title: sf.taskType, description: sf.requirements.join("；") || sf.description, deadline: new Date(deadlineTime), completed: false, category: "table-task", links: sf.relatedUrls, createdAt: new Date(), isImportant: false, isUrgent: false }).then(() => console.log("任务已自动创建:", sf.taskType)).catch(err => console.error("创建任务失败:", err))
-          }
-        })
-      } else {
-        // 无明确截止日 → 自动用明天17:00静默创建，不弹横幅
-        const defaultDl = new Date(); defaultDl.setDate(defaultDl.getDate() + 1); defaultDl.setHours(17, 0, 0, 0)
-        checkTaskExists(sf.taskType, sf.relatedUrls.length > 0 ? sf.relatedUrls : undefined).then(exists => {
-          if (!exists) {
-            saveTask({ id: Date.now().toString(), title: sf.taskType, description: sf.requirements.join("；") || sf.description, deadline: defaultDl, completed: false, category: "table-task", links: sf.relatedUrls, createdAt: new Date(), isImportant: false, isUrgent: false }).then(() => console.log("任务已自动创建(默认):", sf.taskType)).catch(err => console.error("创建任务失败:", err))
-          }
-        })
-      }
-      return
-    }
-    const item: ClipboardItem = { id, content, type: "text", timestamp: new Date(), pinned: false }
-    setItems(prev => [item, ...prev.filter(i => i.content !== content)].slice(0, maxItems)); persist(item)
-  }, [persist])
-
-  useEffect(() => { const unlisten = listen<ClipboardPayload>("clipboard-change", e => { addItem(e.payload.content, e.payload.type as "text"|"image"|"files", e.payload.files); const label = e.payload.type === "image" ? "图片" : e.payload.type === "files" ? "文件" : "文本"; toast(`新${label}已记录`, { duration: 1200, className: "text-xs" }) }); return () => { unlisten.then(f => f()) } }, [addItem])
 
   // DB实时清理：超出maxItems的非置顶条目从数据库删除
   useEffect(() => {
