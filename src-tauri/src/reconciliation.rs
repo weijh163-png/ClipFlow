@@ -254,14 +254,21 @@ fn parse_enterprise(fp: &str) -> Result<Vec<Rec>, String> {
     for row in rows.iter().skip(hdr_idx + 1) {
         if row.len() <= mx || is_noise(row) { continue; }
         let g = |c: usize| if c < row.len() { row[c].trim().to_string() } else { String::new() };
-        let (amt, dir) = match (parse_amt(&g(dc)), parse_amt(&g(cc))) {
+        let (amt, mut dir) = match (parse_amt(&g(dc)), parse_amt(&g(cc))) {
             (Some(d), _) if d > 0.001 => (d, "in"), (_, Some(c)) if c > 0.001 => (c, "out"), _ => continue,
         };
+        // Direction keyword override: summary text can disambiguate
+        let summary_text = g(sc);
+        if dir == "out" && (summary_text.contains("收到") || summary_text.contains("收") || summary_text.contains("来账") || summary_text.contains("入账")) {
+            dir = "in";
+        } else if dir == "in" && (summary_text.contains("支付") || summary_text.contains("付") || summary_text.contains("退款") || summary_text.contains("退回")) {
+            dir = "out";
+        }
         let date = if has_split {
             let pn = |s: &str| -> u32 { s.split('.').next().unwrap_or(s).parse().unwrap_or(1) };
             format!("{}-{:02}-{:02}", year, pn(&g(month_c)).min(12).max(1), pn(&g(day_c)).min(31).max(1))
         } else { fix_date(&g(date_c)) };
-        recs.push(Rec { date, amount: amt, direction: dir.to_string(), summary: g(sc), voucher_no: g(vc), counterparty: String::new(), raw: vec![] });
+        recs.push(Rec { date, amount: amt, direction: dir.to_string(), summary: summary_text, voucher_no: g(vc), counterparty: String::new(), raw: vec![] });
     }
     if recs.is_empty() { return Err("企业明细:表头已识别但无有效数据行。请确认借方/贷方列为数字金额".into()); }
     Ok(recs)
@@ -902,8 +909,9 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
             if n == 0 && m == 0 { continue; }
             if n == m { continue; }
             let (exception_type, reason_label, diag, cause, sugg) = infer_exception_reason(d, n, m);
-            let mut bis: Vec<_> = book.iter().filter(|r| nk(r.amount) == *amt_k && r.direction == d).map(|r| { let mut it = to_ui(r, true); it.warn_label = reason_label.clone(); it }).collect();
-            let mut bkis: Vec<_> = bank.iter().filter(|r| nk(r.amount) == *amt_k && r.direction == d).map(|r| { let mut it = to_ui(r, false); it.warn_label = reason_label.clone(); it }).collect();
+            // Build group items from unmatched indices only (prevents detail panel showing already-matched items)
+            let mut bis: Vec<_> = bi.map(|indices| indices.iter().filter_map(|&i| ub_items.get(i).cloned()).map(|mut it| { it.warn_label = reason_label.clone(); it }).collect()).unwrap_or_default();
+            let mut bkis: Vec<_> = bki.map(|indices| indices.iter().filter_map(|&i| ubk_items.get(i).cloned()).map(|mut it| { it.warn_label = reason_label.clone(); it }).collect()).unwrap_or_default();
             sort_by_unlikeliness(&mut bis, &bkis);
             sort_by_unlikeliness(&mut bkis, &bis);
             // 智能配对在前端完成 (Rust borrow checker限制, JS端计算词元重叠更灵活)

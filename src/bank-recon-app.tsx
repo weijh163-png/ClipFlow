@@ -448,10 +448,11 @@ export default function App() {
                         {sortedKeys.map(amtK => {
                           const group = amtMap.get(amtK)!
                           const g = sameGroups.find((sg: any) => sg.direction === card.dir && nk(sg.amount) === amtK)
-                          const totalN = g ? g.book_items.length : group.length
-                          const totalM = g ? g.bank_items.length : (oppCountMap.get(amtK) || 0)
                           const unmatchedN = group.length; const unmatchedM = oppCountMap.get(amtK) || 0
-                          const isMulti = totalN + totalM > 1
+                          // Badges show actual unmatched counts from this card's direction only
+                          const totalN = unmatchedN
+                          const totalM = unmatchedM
+                          const isMulti = (g ? g.book_items.length + g.bank_items.length : unmatchedN + unmatchedM) > 1
                           if (isMulti) {
                             const diff = unmatchedN - unmatchedM
                             // 计算是否全部匹配
