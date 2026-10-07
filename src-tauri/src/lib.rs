@@ -21,6 +21,7 @@ mod edge_auto_hide;
 mod ai_db;
 mod deepseek_client;
 mod ai_match_engine;
+mod cloud_reconciliation;
 mod knowledge_graph;
 use reconciliation::run_recon;
 use focus_guard::{register_clipboard_popup_hwnd, register_radial_hwnd, show_clipboard_popup_window};
@@ -643,6 +644,7 @@ pub fn run() {
             set_window_opacity, open_bank_recon, open_invoice_recon, open_knowledge_graph,
             paste_snippet, trigger_screenshot, quit_app,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
+            reconciliation::inspect_bank_file,
             update_global_shortcut, get_shortcut_config, open_clipboard_popup, hide_clipboard_popup, hide_radial_menu,
             focus_guard::paste_text, focus_guard::paste_existing_clipboard,
             get_clipboard_records, get_all_snippets,
@@ -698,6 +700,13 @@ pub fn run() {
             invoice_db::confirm_tax_match_group,
             // AI Match Engine commands
             ai_match_engine::ai_further_match,
+            cloud_reconciliation::cloud_reconcile_files,
+            cloud_reconciliation::cloud_recon_decide,
+            cloud_reconciliation::cloud_recon_load,
+            cloud_reconciliation::cloud_recon_rules,
+            cloud_reconciliation::cloud_recon_toggle_rule,
+            cloud_reconciliation::alias_learning::cloud_recon_learn_alias,
+            cloud_reconciliation::cloud_recon_local_matches,
             ai_match_engine::ai_confirm_match,
             ai_match_engine::ai_reject_match,
             ai_match_engine::ai_load_config,

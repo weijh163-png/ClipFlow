@@ -3,7 +3,7 @@ use crate::deepseek_client;
 use crate::invoice_db;
 use crate::reconciliation::UnmatchedItem;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // ═══════════════════════════════════════════════════════
 //  Types
@@ -357,77 +357,142 @@ async fn stage_a2_deepseek(
     ai_db::log("INFO", "a2_match", &format!("pairs: total={}, direction_pass={}, direction_filtered={}", total_pairs, direction_pass, direction_filtered));
     ai_db::log("INFO", "a2_match", &format!("send_candidates={}", direction_pass));
 
-    // Limit to avoid token explosion
-    let book_limited = if book_briefs.len() > 30 {
-        &book_briefs[..30]
-    } else {
-        &book_briefs
-    };
-    let bank_limited = if bank_briefs.len() > 30 {
-        &bank_briefs[..30]
-    } else {
-        &bank_briefs
-    };
+// L0 pre-filter: group by amount to reduce API candidates
+    let mut amount_groups: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (idx, &(_, ref item)) in book_filtered.iter().enumerate() {
+        let key = (item.amount * 100.0).round() as i64;
+        amount_groups.entry(key).or_default().push(idx);
+    }
+    let mut bank_groups: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (idx, &(_, ref item)) in bank_filtered.iter().enumerate() {
+        let key = (item.amount * 100.0).round() as i64;
+        bank_groups.entry(key).or_default().push(idx);
+    }
+    let mut keys: Vec<i64> = amount_groups
+        .keys()
+        .filter(|k| bank_groups.contains_key(*k))
+        .copied()
+        .collect();
+    keys.sort_unstable();
+    ai_db::log("INFO", "a2_match", &format!("L0_amount_filter: groups={}, book_filtered={}, bank_filtered={}", keys.len(), book_filtered.len(), bank_filtered.len()));
 
-    ai_db::log("INFO", "a2_match", &format!("deepseek_request: book={}, bank={}", book_limited.len(), bank_limited.len()));
-    let a2_start = std::time::Instant::now();
-    match deepseek_client::deepseek_match(&config, book_limited, bank_limited).await {
-        Ok(results) => {
-            let latency = a2_start.elapsed().as_millis();
-            ai_db::log("INFO", "a2_match", &format!("deepseek_response: raw_count={}, latency={}ms", results.len(), latency));
-            let mut valid_count = 0usize;
-            let mut invalid_count = 0usize;
-            for result in &results {
-                let bk_idx = result.bank_index;
-                let book_idx = result.book_index;
+    if keys.is_empty() {
+        ai_db::log("INFO", "a2_match", "skip: no amount-aligned candidates after L0 filter");
+        return (recs, new_used_book, new_used_bank);
+    }
 
-                // Validate indices
-                if bk_idx >= bank.len() || book_idx >= book.len() {
-                    invalid_count += 1; continue;
-                }
-                if used_bank.contains(&bk_idx)
-                    || used_book.contains(&book_idx)
-                    || new_used_bank.contains(&bk_idx)
-                    || new_used_book.contains(&book_idx)
-                {
-                    invalid_count += 1; continue;
-                }
+    // A2 batch loop: cover large unmatched sets by multiple API calls
+    // (each batch ≤ 100 candidates; at most 3 batches), merging results.
+    let mut combined_book = used_book.clone();
+    let mut combined_bank = used_bank.clone();
+    const MAX_BATCHES: usize = 3;
+    const BATCH_CAP: usize = 100;
+    let mut batch_seq = 0usize;
+    let mut ki = 0usize;
+    let mut valid_total = 0usize;
+    let mut invalid_total = 0usize;
 
-                let bk = &bank[bk_idx];
-                let book_item = &book[book_idx];
-
-                // Validate: direction and amount
-                if bk.direction != book_item.direction {
-                    invalid_count += 1; continue;
-                }
-                if (bk.amount - book_item.amount).abs() > 1.0 {
-                    invalid_count += 1; continue;
-                }
-
-                let id = format!("a2-{}-{}", bk_idx, book_idx);
-                recs.push(AIRecommendation {
-                    id,
-                    rec_type: "semantic".into(),
-                    confidence: result.confidence,
-                    reasoning: format!("DeepSeek: {}", result.reason),
-                    bank_index: bk_idx,
-                    book_indices: vec![book_idx],
-                    bank_summary: bk.summary.clone(),
-                    book_summaries: vec![book_item.summary.clone()],
-                    amount: bk.amount,
-                    diff: (bk.amount - book_item.amount).abs(),
-                    status: "pending".into(),
-                });
-                valid_count += 1;
-                new_used_book.insert(book_idx);
-                new_used_bank.insert(bk_idx);
+    while batch_seq < MAX_BATCHES && ki < keys.len() {
+        let mut book_limited: Vec<deepseek_client::BookItemBrief> = Vec::new();
+        let mut bank_limited: Vec<deepseek_client::BankItemBrief> = Vec::new();
+        while ki < keys.len() && book_limited.len() < BATCH_CAP && bank_limited.len() < BATCH_CAP {
+            let key = keys[ki];
+            ki += 1;
+            let bpos: Vec<usize> = amount_groups[&key]
+                .iter()
+                .copied()
+                .filter(|&p| !combined_book.contains(&book_filtered[p].0))
+                .take(20)
+                .collect();
+            let kpos: Vec<usize> = bank_groups[&key]
+                .iter()
+                .copied()
+                .filter(|&p| !combined_bank.contains(&bank_filtered[p].0))
+                .take(20)
+                .collect();
+            if bpos.is_empty() || kpos.is_empty() {
+                continue;
             }
-            ai_db::log("INFO", "a2_match", &format!("response_matches={}", valid_count));
+            for p in bpos {
+                if book_limited.len() < BATCH_CAP {
+                    book_limited.push(book_briefs[p].clone());
+                }
+            }
+            for p in kpos {
+                if bank_limited.len() < BATCH_CAP {
+                    bank_limited.push(bank_briefs[p].clone());
+                }
+            }
         }
-        Err(e) => {
-            log::warn!("[AI] DeepSeek 语义匹配失败: {}", e);
+        if book_limited.is_empty() || bank_limited.is_empty() {
+            break;
+        }
+        batch_seq += 1;
+        ai_db::log("INFO", "a2_match", &format!("deepseek_request: batch={}/{}, book={}, bank={}", batch_seq, MAX_BATCHES, book_limited.len(), bank_limited.len()));
+
+        let a2_start = std::time::Instant::now();
+        match deepseek_client::deepseek_match(&config, &book_limited, &bank_limited).await {
+            Ok(results) => {
+                let latency = a2_start.elapsed().as_millis();
+                ai_db::log("INFO", "a2_match", &format!("deepseek_response: batch={}, raw_count={}, latency={}ms", batch_seq, results.len(), latency));
+                let mut batch_valid = 0usize;
+                let mut batch_invalid = 0usize;
+                for result in &results {
+                    let bk_idx = result.bank_index;
+                    let book_idx = result.book_index;
+
+                    // Validate indices
+                    if bk_idx >= bank.len() || book_idx >= book.len() {
+                        batch_invalid += 1; continue;
+                    }
+                    if combined_bank.contains(&bk_idx)
+                        || combined_book.contains(&book_idx)
+                    {
+                        batch_invalid += 1; continue;
+                    }
+
+                    let bk = &bank[bk_idx];
+                    let book_item = &book[book_idx];
+
+                    // Validate: direction and amount
+                    if bk.direction != book_item.direction {
+                        batch_invalid += 1; continue;
+                    }
+                    if (bk.amount - book_item.amount).abs() > 1.0 {
+                        batch_invalid += 1; continue;
+                    }
+
+                    let id = format!("a2-{}-{}", bk_idx, book_idx);
+                    recs.push(AIRecommendation {
+                        id,
+                        rec_type: "semantic".into(),
+                        confidence: result.confidence,
+                        reasoning: format!("DeepSeek: {}", result.reason),
+                        bank_index: bk_idx,
+                        book_indices: vec![book_idx],
+                        bank_summary: bk.summary.clone(),
+                        book_summaries: vec![book_item.summary.clone()],
+                        amount: bk.amount,
+                        diff: (bk.amount - book_item.amount).abs(),
+                        status: "pending".into(),
+                    });
+                    batch_valid += 1;
+                    new_used_book.insert(book_idx);
+                    new_used_bank.insert(bk_idx);
+                    combined_book.insert(book_idx);
+                    combined_bank.insert(bk_idx);
+                }
+                valid_total += batch_valid;
+                invalid_total += batch_invalid;
+                ai_db::log("INFO", "a2_match", &format!("batch_matches={}, batch_invalid={}", batch_valid, batch_invalid));
+            }
+            Err(e) => {
+                log::warn!("[AI] DeepSeek 语义匹配失败(批次{}): {}", batch_seq, e);
+                ai_db::log("WARN", "a2_match", &format!("batch_failed: {}", e));
+            }
         }
     }
+    ai_db::log("INFO", "a2_match", &format!("a2_all_batches: batches={}, valid={}, invalid={}", batch_seq, valid_total, invalid_total));
 
     (recs, new_used_book, new_used_bank)
 }
@@ -690,6 +755,7 @@ pub fn confirm_recommendation(
     bank_item: &UnmatchedItem,
     book_items: &[UnmatchedItem],
 ) -> Result<(), String> {
+    validate_confirmation(rec, bank_item, book_items)?;
     // 1. Record to match_history as confirmed
     let (book_date, book_amount, book_summary, book_voucher, book_counterparty) =
         if !book_items.is_empty() {
@@ -753,6 +819,76 @@ pub fn confirm_recommendation(
     Ok(())
 }
 
+// Non-learnable invariant: AI and feedback may explain a transaction, never
+// reinterpret its imported cash-flow direction. Run before any history/learning write.
+fn validate_confirmation(rec: &AIRecommendation, bank: &UnmatchedItem, book: &[UnmatchedItem]) -> Result<(), String> {
+    if !matches!(bank.direction.as_str(), "in" | "out") || book.is_empty()
+        || book.iter().any(|item| item.direction != bank.direction) {
+        return Err("禁止核销：原始数据列的收付款方向不一致或缺失。摘要及AI不得改变借贷方向。".into());
+    }
+    // Legacy combo_n1 stores only one bank index, so it cannot safely consume all legs.
+    if rec.rec_type == "combo_n1" {
+        return Err("此合并建议缺少完整银行记录索引，不能自动确认。请核对拆分候选中的全部流水。".into());
+    }
+    if !bank.amount.is_finite() || bank.amount <= 0.0
+        || book.iter().any(|item| !item.amount.is_finite() || item.amount <= 0.0)
+        || !rec.confidence.is_finite() || !(0.0..=1.0).contains(&rec.confidence) {
+        return Err("AI建议包含无效金额或置信度，不能确认".into());
+    }
+    if rec.book_indices.len() != book.len()
+        || rec.book_indices.iter().collect::<HashSet<_>>().len() != book.len()
+        || rec.bank_summary != bank.summary
+        || rec.book_summaries != book.iter().map(|item| item.summary.clone()).collect::<Vec<_>>() {
+        return Err("AI建议与当前明细不一致，请重新分析后确认".into());
+    }
+    let total: f64 = book.iter().map(|item| (item.amount * 100.0).round()).sum();
+    if (total - (bank.amount * 100.0).round()).abs() > 100.0 {
+        return Err("AI建议的企业合计与银行金额不符，不能确认".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod direction_guard_tests {
+    use super::*;
+    fn item(direction: &str, summary: &str) -> UnmatchedItem {
+        UnmatchedItem { date: "2026-09-01".into(), voucher_no: String::new(), summary: summary.into(), amount: 100.0,
+            counterparty: String::new(), extracted_remark: String::new(), warn_label: String::new(), direction: direction.into(),
+            raw: vec![], business_tags: vec![], normalized_summary: String::new() }
+    }
+    fn recommendation() -> AIRecommendation {
+        AIRecommendation { id: "test".into(), rec_type: "semantic".into(), confidence: 0.99, reasoning: "摘要说支付，应改为支出".into(),
+            bank_index: 0, book_indices: vec![0], bank_summary: "银行收款".into(), book_summaries: vec!["拉卡拉支付".into()],
+            amount: 100.0, diff: 0.0, status: "pending".into() }
+    }
+    #[test]
+    fn ai_cannot_override_direction_even_with_high_confidence() {
+        let rec = recommendation();
+        let bank = item("in", "银行收款");
+        let book = item("out", "拉卡拉支付");
+        assert!(confirm_recommendation(&rec, &bank, &[book.clone()]).unwrap_err().contains("方向"));
+        assert_eq!(book.direction, "out");
+        assert!(validate_confirmation(&rec, &bank, &[item("in", "拉卡拉支付")]).is_ok());
+        assert!(validate_confirmation(&rec, &item("", "银行收款"), &[item("", "拉卡拉支付")]).is_err());
+    }
+    #[test]
+    fn stale_or_incomplete_recommendations_cannot_be_confirmed() {
+        let mut rec = recommendation();
+        assert!(validate_confirmation(&rec,&item("in","另一笔收款"),&[item("in","拉卡拉支付")]).is_err());
+        rec.rec_type = "combo_n1".into();
+        assert!(validate_confirmation(&rec,&item("in","银行收款"),&[item("in","拉卡拉支付")]).is_err());
+        rec.rec_type = "semantic".into();
+        let mut book = item("in","拉卡拉支付"); book.amount = 200.0;
+        assert!(validate_confirmation(&rec,&item("in","银行收款"),&[book]).is_err());
+    }
+    #[test]
+    fn empty_customer_never_matches_a_learned_alias() {
+        assert!(!customer_matches("供应商", ""));
+        assert!(!customer_matches("", "供应商"));
+        assert!(!customer_matches("", ""));
+    }
+}
+
 pub fn reject_recommendation(rec: &AIRecommendation) -> Result<(), String> {
     // Record rejection feedback
     let _ = ai_db::insert_feedback(0, "reject", None, Some(&format!("Rejected: {}", rec.id)));
@@ -792,6 +928,7 @@ fn extract_keywords(summary: &str) -> Vec<String> {
 }
 
 fn customer_matches(pattern: &str, customer: &str) -> bool {
+    if pattern.trim().is_empty() || customer.trim().is_empty() { return false; }
     if pattern == customer {
         return true;
     }

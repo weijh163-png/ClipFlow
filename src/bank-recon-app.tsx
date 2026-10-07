@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
+import { listen } from '@tauri-apps/api/event'
+import { CloudReconPanel } from '@/components/cloud-recon-panel'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { save, message, ask } from '@tauri-apps/plugin-dialog'
@@ -40,13 +42,13 @@ const smartRemark = (it: any): string => {
   return cp + ' ' + r
 }
 
-function DropZone({ file, label, onFile }: { file: string; label: string; onFile: (v: string) => void }) {
+function DropZone({ file, label, onFile, disabled = false }: { file: string; label: string; onFile: (v: string) => void; disabled?: boolean }) {
   const [busy, setBusy] = useState(false)
   const handleClick = async () => {
-    if (busy) return
+    if (busy || disabled) return
     setBusy(true)
     try {
-      const p = await open({ multiple: false, filters: [{ name: 'Excel/CSV', extensions: ['xlsx', 'xls', 'csv'] }] })
+      const p = await open({ multiple: false, filters: [{ name: 'Excel/表格文本', extensions: ['xlsx', 'xls', 'xlsm', 'xlsb', 'csv', 'tsv', 'txt'] }] })
       if (p) onFile(Array.isArray(p) ? p[0] ?? '' : p as string)
     } catch (e) {
       console.error('[灵犀对账] 文件选择失败:', e)
@@ -102,6 +104,10 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode; fallbac
 
 export default function App() {
   const [fileA, setFileA] = useState(''); const [fileB, setFileB] = useState('')
+  const [bankPreview, setBankPreview] = useState<any>(null)
+  const [bankPreviewError, setBankPreviewError] = useState('')
+  const [bankPreviewBusy, setBankPreviewBusy] = useState(false)
+  const bankPreviewRequest = useRef(0)
   const [loading, setLoading] = useState(false); const [result, setResult] = useState<any>(null)
   const [error, setError] = useState('')
   const [selectedGroup, setSelectedGroup] = useState<any>(null)
@@ -115,12 +121,81 @@ export default function App() {
   const [carryOver, setCarryOver] = useState<any>(null)
   const [dataPeriod, setDataPeriod] = useState('')
   const [isSidebarVisible, setSidebarVisible] = useState(true)
-  const [aiLoading, setAiLoading] = useState(false)
-  const [aiResult, setAiResult] = useState<any>(null)
-  const [aiError, setAiError] = useState('')
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false)
   const [aiLogsOpen, setAiLogsOpen] = useState(false)
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  const [activeSplit, setActiveSplit] = useState<number | null>(null)
+  const [autoCloud, setAutoCloud] = useState<boolean>(LS.get('autoCloud', true))
+  const [cloud, setCloud] = useState<any>(null)
+  const [cloudBusy, setCloudBusy] = useState(false)
+  const [cloudProgress, setCloudProgress] = useState('')
+  const [cloudError, setCloudError] = useState('')
+  const [cloudRules, setCloudRules] = useState<any[]>([])
+  const [learningScope, setLearningScope] = useState(LS.get('learningScope', ''))
+  const cloudRequest = useRef('')
+  const busyRef = useRef(false)
+  const chooseBank = async (file: string) => {
+    if (loading || busyRef.current) return
+    const request = ++bankPreviewRequest.current
+    setFileB(file); setResult(null); setCloud(null); setBankPreview(null); setBankPreviewError(''); setBankPreviewBusy(true); setError('')
+    try { const preview = await invoke('inspect_bank_file', { file }); if (request === bankPreviewRequest.current) setBankPreview(preview) }
+    catch (e) { if (request === bankPreviewRequest.current) setBankPreviewError(String(e)) }
+    finally { if (request === bankPreviewRequest.current) setBankPreviewBusy(false) }
+  }
+  const reconOptions = { key_col: null, amount_col: null, date_col: null, tolerance: 0.5, date_tolerance: 30 }
+  useEffect(() => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    listen<any>('cloud-recon-progress', e => { if (e.payload.request_id === cloudRequest.current) setCloudProgress(e.payload.message) })
+      .then(fn => { if (disposed) fn(); else unlisten = fn }).catch(() => {})
+    invoke<any[]>('cloud_recon_rules').then(setCloudRules).catch(() => {})
+    return () => { disposed = true; unlisten?.() }
+  }, [])
+  const acceptCloudEnvelope = (envelope: any) => {
+    setResult(envelope.result); setCloud(envelope.cloud); LS.set('lastCloudSession', envelope.cloud.session_id)
+    setSelectedGroup(null); setSelectedAlert(null); setFixedItems(new Set()); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()); setActiveSplit(null)
+  }
+  const runCloud = async () => {
+    if (busyRef.current || !fileA || !fileB) return
+    busyRef.current = true; setCloudBusy(true); setCloudError(''); setCloudProgress('准备完整数据…')
+    const requestId = crypto.randomUUID(); cloudRequest.current = requestId
+    try {
+      const envelope = await invoke<any>('cloud_reconcile_files', { fileBook: fileA, fileBank: fileB, opts: reconOptions, requestId, learningScope: learningScope.trim() || null })
+      if (cloudRequest.current === requestId) acceptCloudEnvelope(envelope)
+    } catch (e) { setCloudError(String(e)) }
+    finally { busyRef.current = false; setCloudBusy(false) }
+  }
+  const cloudDecision = async (matchId: string, action: string) => {
+    if (busyRef.current || !cloud) return
+    busyRef.current = true; setCloudBusy(true); setCloudError(''); setCloudProgress('正在保存并更新对账结果…')
+    try {
+      acceptCloudEnvelope(await invoke('cloud_recon_decide', { sessionId: cloud.session_id, matchId, action }))
+      setCloudRules(await invoke<any[]>('cloud_recon_rules'))
+    } catch (e) { setCloudError(String(e)) }
+    finally { busyRef.current = false; setCloudBusy(false) }
+  }
+  const toggleCloudRule = async (ruleId: string, enabled: boolean) => {
+    if (busyRef.current) return
+    busyRef.current = true; setCloudBusy(true); setCloudError('')
+    try { setCloudRules(await invoke<any[]>('cloud_recon_toggle_rule', { ruleId, enabled })) }
+    catch (e) { setCloudError(String(e)) }
+    finally { busyRef.current = false; setCloudBusy(false) }
+  }
+  const learnAlias = async (matchId: string, fullName: string, alias: string, kind: string) => {
+    if (busyRef.current || !cloud) return
+    busyRef.current = true; setCloudBusy(true); setCloudError(''); setCloudProgress('正在核对原文证据并回放已确认历史…')
+    try { setCloudRules(await invoke<any[]>('cloud_recon_learn_alias', { sessionId: cloud.session_id, matchId, fullName, alias, kind })) }
+    catch (e) { setCloudError(String(e)) }
+    finally { busyRef.current = false; setCloudBusy(false) }
+  }
+  const restoreCloud = async () => {
+    if (loading || busyRef.current) return
+    bankPreviewRequest.current++; setBankPreviewBusy(false)
+    busyRef.current = true; setCloudBusy(true); setCloudError(''); setCloudProgress('正在恢复上次任务…')
+    try { acceptCloudEnvelope(await invoke('cloud_recon_load', { sessionId: LS.get('lastCloudSession', '') })); setFileA(''); setFileB(''); setBankPreview(null); setBankPreviewError(''); setDataPeriod('') }
+    catch (e) { setCloudError(String(e)) }
+    finally { busyRef.current = false; setCloudBusy(false) }
+  }
   const [showFields, setShowFields] = useState(LS.get('fields', { voucher: true, summary: true, cp: true, remark: true, date: true }))
   const toggleField = (k: string) => { const n = { ...showFields, [k]: !(showFields as any)[k] }; setShowFields(n); LS.set('fields', n) }
   const [colWidths, setColWidths] = useState<Record<string, number>>(LS.get('colWidths', {}))
@@ -175,8 +250,10 @@ export default function App() {
   const loadSnaps = async () => { try { const s = await invoke('load_snapshots'); if (Array.isArray(s)) setSnapshots(s) } catch (e) { console.error('加载快照失败:', e) } }
 
   const run = async () => {
+    if (loading || busyRef.current || bankPreviewBusy || bankPreviewError) return
     if (!fileA || !fileB) { setError('请选择两个文件'); return }
-    setLoading(true); setError(''); setResult(null); setSelectedGroup(null); setSelectedAlert(null); setFixedItems(new Set()); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()); setCarryOver(null); setDataPeriod('')
+    setLoading(true); setError(''); setResult(null); setSelectedGroup(null); setSelectedAlert(null); setFixedItems(new Set()); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()); setCarryOver(null); setDataPeriod(''); setActiveSplit(null)
+    setCloud(null); setCloudError('')
     try {
       const r = await invoke('run_recon', { fileBook: fileA, fileBank: fileB, opts: { key_col: null, amount_col: null, date_col: null, tolerance: 0.5, date_tolerance: 30 } })
       if (!r || !(r as any).summary) { setError('对账返回数据异常'); setLoading(false); return }
@@ -190,74 +267,10 @@ export default function App() {
         const top = Object.entries(monthCount).sort((a,b) => b[1]-a[1])[0]
         if (top) setDataPeriod(top[0])
       }
-      setTimeout(() => {
-        const r2 = r as any
-        if (r2.same_amount_groups?.length > 0) setSelectedGroup(r2.same_amount_groups[0])
-        else if (r2.refund_alerts?.length > 0) setSelectedAlert(r2.refund_alerts[0])
-      }, 100)
+      if (autoCloud) await runCloud()
+      else if ((r as any).same_amount_groups?.length) setSelectedGroup((r as any).same_amount_groups[0])
     } catch (e: any) { setError(String(e)); console.error('对账失败:', e) }
     setLoading(false)
-  }
-
-  // AI进一步匹配
-  const runAiMatch = async () => {
-    if (!result) return
-    const ub = result.unmatched_book || []
-    const ubk = result.unmatched_bank || []
-    if (ub.length === 0 && ubk.length === 0) { setAiError('没有未匹配的记录'); return }
-    setAiLoading(true); setAiError(''); setAiResult(null)
-    try {
-      const r = await invoke('ai_further_match', { unmatchedBook: ub, unmatchedBank: ubk })
-      console.log('[AI] result:', r)
-      console.log('[AI] recommendations:', (r as any).recommendations?.length || 0, '条')
-      console.log('[AI] stats:', (r as any).stats)
-      setAiResult(r)
-      if ((r as any).recommendations?.length === 0) { setAiError('AI未找到新的匹配推荐') }
-    } catch (e: any) { setAiError(String(e)); console.error('[AI匹配失败]', e) }
-    setAiLoading(false)
-  }
-
-  // 确认AI推荐
-  const acceptAiRec = async (rec: any) => {
-    try {
-      const bankItem = (aiResult?.recommendations ? result.unmatched_bank[rec.bank_index] : null) || {}
-      const bookItems = rec.book_indices?.map((i: number) => result.unmatched_book[i]).filter(Boolean) || []
-      await invoke('ai_confirm_match', { recommendation: rec, bankItem, bookItems })
-      // 更新结果
-      setResult((prev: any) => {
-        const n = structuredClone(prev)
-        n.summary.matched_count += 1
-        // 从未匹配列表中移除
-        if (rec.bank_index < n.unmatched_bank.length) n.unmatched_bank.splice(rec.bank_index, 1)
-        for (const bi of (rec.book_indices || []).sort((a: number, b: number) => b - a)) {
-          if (bi < n.unmatched_book.length) n.unmatched_book.splice(bi, 1)
-        }
-        n.summary.unmatched_book = n.unmatched_book.length
-        n.summary.unmatched_bank = n.unmatched_bank.length
-        n.summary.match_rate = n.summary.matched_count > 0 ? ((n.summary.matched_count / (n.summary.matched_count + n.unmatched_book.length) * 1000).round() / 10) : 0
-        return n
-      })
-      // 从AI结果中移除
-      setAiResult((prev: any) => {
-        if (!prev) return null
-        const n = { ...prev, recommendations: prev.recommendations.filter((r: any) => r.id !== rec.id) }
-        n.stats.total_recommendations = n.recommendations.length
-        return n
-      })
-    } catch (e: any) { console.error('[AI确认失败]', e) }
-  }
-
-  // 拒绝AI推荐
-  const rejectAiRec = async (rec: any) => {
-    try {
-      await invoke('ai_reject_match', { recommendation: rec })
-      setAiResult((prev: any) => {
-        if (!prev) return null
-        const n = { ...prev, recommendations: prev.recommendations.filter((r: any) => r.id !== rec.id) }
-        n.stats.total_recommendations = n.recommendations.length
-        return n
-      })
-    } catch (e: any) { console.error('[AI拒绝失败]', e) }
   }
 
   const saveSnap = async () => {
@@ -265,7 +278,7 @@ export default function App() {
     try {
       const period = new Date().toISOString().slice(0, 7)
       const meta = { period, created_at: new Date().toISOString(), matched_count: result.summary?.matched_count ?? 0, unmatched_count: (result.summary?.unmatched_book ?? 0) + (result.summary?.unmatched_bank ?? 0), match_rate: result.summary?.match_rate ?? 0, bank_balance: 0, book_balance: 0 }
-      await invoke('save_snapshot', { period, meta, data: JSON.stringify(result) })
+      await invoke('save_snapshot', { period, meta, data: JSON.stringify({ ...result, cloud_report: cloud }) })
       await loadSnaps(); alert(`已暂存: ${period}`)
     } catch (e: any) { console.error('暂存失败:', e); alert('暂存失败: ' + String(e)) }
   }
@@ -298,6 +311,42 @@ export default function App() {
   const sameGroups = result?.same_amount_groups || []
   const refundAlerts = result?.refund_alerts || []
   const itemKey = (it: any) => `${it.date}|${it.amount}|${it.summary}`
+  const splitColors = [
+    { ink: '#1D4ED8', bg: '#EFF6FF', border: '#93C5FD' },
+    { ink: '#7E22CE', bg: '#FAF5FF', border: '#D8B4FE' },
+    { ink: '#0F766E', bg: '#F0FDFA', border: '#5EEAD4' },
+    { ink: '#9A3412', bg: '#FFF7ED', border: '#FDBA74' },
+  ]
+  const splitIdentity = (it: any) => JSON.stringify([it.date, Math.round(it.amount * 100), it.direction, it.voucher_no || '', it.summary || '', it.counterparty || ''])
+  const splitMembership = new Map<string, number[]>()
+  const addSplitMember = (side: string, it: any, index: number) => {
+    const key = side + splitIdentity(it)
+    const indices = splitMembership.get(key) || []
+    if (!indices.includes(index)) indices.push(index)
+    splitMembership.set(key, indices)
+  }
+  ;(result?.split_candidates || []).forEach((candidate: any, index: number) => {
+    addSplitMember('book', candidate.book_item, index)
+    candidate.bank_items.forEach((it: any) => addSplitMember('bank', it, index))
+  })
+  const splitGroupsFor = (items: any[], isBank: boolean): number[] => [...new Set(items.flatMap(it => splitMembership.get((isBank ? 'bank' : 'book') + splitIdentity(it)) || []))]
+  const splitLabel = (index: number) => `G${String(index + 1).padStart(2, '0')}`
+  const splitStyle = (indices: number[]): React.CSSProperties => {
+    if (!indices.length) return {}
+    const index = activeSplit !== null && indices.includes(activeSplit) ? activeSplit : indices[0]
+    const color = splitColors[index % splitColors.length]
+    return { background: indices.length === 1 || activeSplit === index ? color.bg : T.card,
+      borderLeft: `4px solid ${color.border}`, outline: activeSplit === index ? `2px solid ${color.ink}` : undefined, outlineOffset: -2 }
+  }
+  const splitBadges = (indices: number[]) => indices.map(index => {
+    const color = splitColors[index % splitColors.length]
+    return <button key={index} type="button" aria-label={`定位拆分候选 ${splitLabel(index)}`} aria-pressed={activeSplit === index}
+      title={`拆分候选 ${splitLabel(index)}，同组同色，尚未核销`}
+      onClick={e => { e.stopPropagation(); setActiveSplit(index); const detail = document.getElementById(`split-candidate-${index}`) as HTMLDetailsElement | null; if (detail) { detail.open = true; detail.scrollIntoView({ behavior: 'smooth', block: 'nearest' }) } }}
+      style={{ color: color.ink, background: color.bg, border: `1px solid ${color.border}`, borderRadius: 4, padding: '2px 5px', fontSize: 10, fontWeight: 600, cursor: 'pointer', flexShrink: 0 }}>
+      {splitLabel(index)}
+    </button>
+  })
 
   return (
     <ErrorBoundary>
@@ -315,16 +364,23 @@ export default function App() {
           </div>
           {/* 文件选择 + 操作 */}
           <div style={{ display: 'flex', gap: 8, flex: 1, alignItems: 'center' }}>
-            <DropZone file={fileA} label="来源A：银行科目明细" onFile={setFileA} />
-            <DropZone file={fileB} label="来源B：银行对账单" onFile={setFileB} />
-            <button onClick={run} disabled={loading || !fileA || !fileB} style={{ background: loading ? '#D1D5DB' : T.brand, color: '#fff', border: 'none', borderRadius: 6, padding: '8px 24px', fontSize: 12, fontWeight: 600, cursor: loading ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>{loading ? '匹配中...' : '开始对账'}</button>
+            <DropZone disabled={loading || cloudBusy} file={fileA} label="来源A：银行科目明细" onFile={v => { if (!loading && !busyRef.current) { setFileA(v); setResult(null); setCloud(null) } }} />
+            <DropZone disabled={loading || cloudBusy} file={fileB} label="来源B：银行对账单" onFile={chooseBank} />
+            <button onClick={run} disabled={loading || cloudBusy || bankPreviewBusy || !!bankPreviewError || !fileA || !fileB} style={{ background: loading ? '#D1D5DB' : T.brand, color: '#fff', border: 'none', borderRadius: 6, padding: '8px 24px', fontSize: 12, fontWeight: 600, cursor: loading ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>{loading ? '匹配中...' : '开始对账'}</button>
             {error && <span style={{ color: T.red, fontSize: 11, flexShrink: 0 }}>{error}</span>}
             <button onClick={() => setAiSettingsOpen(true)} style={{ background: '#F3F4F6', border: '1px solid #E5E7EB', borderRadius: 6, padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, color: '#6B7280' }}>⚙️ AI</button>
             <button onClick={() => setAiLogsOpen(true)} style={{ background: '#F3F4F6', border: '1px solid #E5E7EB', borderRadius: 6, padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, color: '#6B7280' }}>📋 日志</button>
           </div>
         </div>
         {/* 数据信息栏 */}
-        <div style={{ padding: '4px 20px 8px 56px', display: 'flex', gap: 20, fontSize: 10, color: T.t3 }}>
+        <div style={{ padding: '4px 20px 8px 56px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 11, color: T.t3 }}>
+          <label style={{ color: T.t2 }}><input type="checkbox" disabled={loading || cloudBusy} checked={autoCloud} onChange={e => { setAutoCloud(e.target.checked); LS.set('autoCloud', e.target.checked) }} />本地完成后自动全量云端分析</label>
+          <label>规则适用企业/账户 <input aria-label="规则适用企业或账户" value={learningScope} disabled={loading || cloudBusy} placeholder="如：科桥-中行3965" onChange={e => { setLearningScope(e.target.value); LS.set('learningScope', e.target.value) }} style={{ width: 160 }} /></label>
+          <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={runCloud}>AI原表全量复核</button>
+          <span>交易明细及复核所需原表内容发送至所配置的 AI 服务商；金额和方向保持不变</span>
+          {!result && cloudBusy && <span role="status">{cloudProgress || '正在复核原始文件…'}</span>}
+          {LS.get('lastCloudSession', '') && <button disabled={loading || cloudBusy} onClick={restoreCloud}>恢复上次云端任务</button>}
+          {!result && cloudError && <span role="alert" style={{ color: T.red }}>{cloudError}</span>}
           {dataPeriod ? (
             <span>对账期间：<span style={{ color: T.t1, fontWeight: 500 }}>{dataPeriod}</span></span>
           ) : (
@@ -333,22 +389,34 @@ export default function App() {
         </div>
       </div>
 
+      {(bankPreview || bankPreviewBusy || bankPreviewError) && <div role="status" style={{ padding: '7px 20px', fontSize: 12, background: bankPreviewError ? '#FEF2F2' : '#ECFDF5', color: bankPreviewError ? '#B91C1C' : '#065F46', flexShrink: 0 }}>
+        {bankPreviewBusy ? '正在本地识别银行格式并校验原始金额…' : bankPreviewError ? `银行文件识别失败：${bankPreviewError}` : `${bankPreview.format} · ${bankPreview.sheet} · ${bankPreview.count}笔：收入${bankPreview.income_count}笔 ¥${fmt(bankPreview.income)}，支出${bankPreview.expense_count}笔 ¥${fmt(bankPreview.expense)}。方向依据：${bankPreview.direction_basis}`}
+      </div>}
+
       {!s ? (
         <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: T.t3, fontSize: 13 }}>选择两个文件后点击"开始对账"</div>
       ) : (
         <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-        <Allotment key={isSidebarVisible ? 'vis' : 'hid'} defaultSizes={isSidebarVisible ? LS.get('panelSizes', [30, 47, 23]) : [50, 50, 0]} onChange={(sizes: number[]) => { if (isSidebarVisible) LS.set('panelSizes', sizes) }}>
+        <Allotment key={isSidebarVisible ? 'vis' : 'hid'} defaultSizes={isSidebarVisible ? (LS.get('panelSizes', []).length === 2 ? LS.get('panelSizes', [72, 28]) : [72, 28]) : [100, 0]} onChange={(sizes: number[]) => { if (isSidebarVisible) LS.set('panelSizes', sizes) }}>
           <Allotment.Pane minSize={180}>
           <div style={{ height: '100%', display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', padding: '8px 4px 8px 0', minHeight: 0 }}>
             {/* Stats Cards */}
             <div style={{ display: 'flex', gap: 12, padding: '0 4px 8px' }}>
-              {[{ l: '已对账', v: s.matched_count, c: T.green }, { l: '未匹配', v: s.unmatched_book + s.unmatched_bank, c: T.amber }, { l: '待确认', v: sameGroups.length, c: T.red }, { l: '对账率', v: s.match_rate + '%', c: T.brand }].map(x => (
+              {[{ l: '已对账（企业笔数）', v: s.matched_count, c: T.green }, { l: '未匹配（双方笔数）', v: s.unmatched_book + s.unmatched_bank, c: T.amber }, { l: '待确认金额组', v: sameGroups.length + '组', c: T.red }, { l: '对账率（企业侧）', v: s.match_rate + '%', c: T.brand }].map(x => (
                 <div key={x.l} style={{ flex: 1, background: T.card, borderRadius: 10, padding: '14px 18px', boxShadow: '0 1px 2px rgba(0,0,0,0.04)' }}>
                   <div style={{ fontSize: 10, color: T.t3, marginBottom: 4, fontWeight: 500 }}>{x.l}</div>
                   <div style={{ fontSize: 22, fontWeight: 700, color: x.c, ...mono }}>{x.v}</div>
                 </div>
               ))}
             </div>
+
+            {(cloud || cloudBusy || cloudError) && <CloudReconPanel report={cloud} busy={cloudBusy} progress={cloudProgress} error={cloudError} rules={cloudRules} onDecision={cloudDecision} onToggleRule={toggleCloudRule} onLearnAlias={learnAlias} />}
+
+            {carryOver && carryOver.engine_version !== 2 && (
+              <div role="status" style={{ padding: '8px 12px', background: T.amberBg, color: T.t2, fontSize: 12 }}>
+                此历史快照由旧版规则生成，可能存在收付款方向错误。请用原始文件重新对账后再处理结转。
+              </div>
+            )}
 
             {/* 期初未达 — 带防御渲染 */}
             {carryOver?.unmatched_book?.length > 0 && (
@@ -426,7 +494,7 @@ export default function App() {
                       style={{ padding: '10px 16px', display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', userSelect: 'none', background: '#FAFAFA', borderBottom: isOpen ? `1px solid ${T.border}` : 'none', transition: 'background .15s' }}>
                       <span style={{ fontSize: 14 }}>{card.icon}</span>
                       <span style={{ fontWeight: 600, fontSize: 12, color: T.t1, flex: 1 }}>{card.label}</span>
-                      <span style={{ fontSize: 10, color: T.t3, background: '#F3F4F6', borderRadius: 9999, padding: '2px 10px', fontWeight: 500 }}>{sortedKeys.length}笔</span>
+                      <span style={{ fontSize: 10, color: T.t3, background: '#F3F4F6', borderRadius: 9999, padding: '2px 10px', fontWeight: 500 }}>{items.length}笔 · {sortedKeys.length}组</span>
                       <span style={{ fontSize: 11, color: T.t2, fontWeight: 600, ...mono }}>¥{fmt(totalAmt)}</span>
                       <span style={{ fontSize: 10, color: T.t3 }}>{isOpen ? '▲' : '▼'}</span>
                     </div>
@@ -447,6 +515,7 @@ export default function App() {
                         </div>
                         {sortedKeys.map(amtK => {
                           const group = amtMap.get(amtK)!
+                          const splitIndices = splitGroupsFor(group, card.isBank)
                           const g = sameGroups.find((sg: any) => sg.direction === card.dir && nk(sg.amount) === amtK)
                           const unmatchedN = group.length; const unmatchedM = oppCountMap.get(amtK) || 0
                           // Badges show actual unmatched counts from this card's direction only
@@ -464,10 +533,11 @@ export default function App() {
                             const allFixed = hasItems && (bis.length === 0 || allBookFixed) && (bks.length === 0 || allBankFixed)
                             return (
                               <div key={'g'+amtK} style={{ padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid #F3F4F6',
-                                background: selectedGroup === g ? '#F9FAFB' : 'transparent',
+                                background: selectedGroup === g ? '#F9FAFB' : 'transparent', ...splitStyle(splitIndices),
                                 opacity: allFixed ? 0.35 : 1, textDecoration: allFixed ? 'line-through' : 'none', transition: 'all .2s' }}
-                                onMouseEnter={e => { if (!selectedGroup || selectedGroup !== g) (e.currentTarget as HTMLElement).style.background = '#F9FAFB' }}
-                                onMouseLeave={e => { if (!selectedGroup || selectedGroup !== g) (e.currentTarget as HTMLElement).style.background = 'transparent' }}>
+                                onMouseEnter={e => { if (!splitIndices.length && (!selectedGroup || selectedGroup !== g)) (e.currentTarget as HTMLElement).style.background = '#F9FAFB' }}
+                                onMouseLeave={e => { if (!splitIndices.length && (!selectedGroup || selectedGroup !== g)) (e.currentTarget as HTMLElement).style.background = 'transparent' }}>
+                                {splitBadges(splitIndices)}
                                 <span style={{ fontWeight: 700, fontSize: 13, color: T.t1, flexShrink: 0, minWidth: 90, ...mono }}>¥{fmt(amtK / 100)}</span>
                                 <span style={{ fontSize: 9, color: T.blue, background: T.blueBg, borderRadius: 9999, padding: '2px 8px', flexShrink: 0, fontWeight: 500 }}>企:{totalN}笔</span>
                                 <span style={{ fontSize: 9, color: T.green, background: T.greenBg, borderRadius: 9999, padding: '2px 8px', flexShrink: 0, fontWeight: 500 }}>银:{totalM}笔</span>
@@ -480,9 +550,10 @@ export default function App() {
                           } else {
                             const it = group[0]; const isMarked = fixedItems.has(itemKey(it)); const diff = unmatchedN - unmatchedM
                             return (
-                              <div key={'d'+amtK} style={{ ...S.stmtRow, opacity: isMarked ? 0.35 : 1, textDecoration: isMarked ? 'line-through' : 'none', borderBottom: '1px solid #F3F4F6', justifyContent: 'space-between' }}
-                                onMouseEnter={e => (e.currentTarget as HTMLElement).style.background = '#F9FAFB'}
-                                onMouseLeave={e => (e.currentTarget as HTMLElement).style.background = 'transparent'}>
+                              <div key={'d'+amtK} style={{ ...S.stmtRow, ...splitStyle(splitIndices), opacity: isMarked ? 0.35 : 1, textDecoration: isMarked ? 'line-through' : 'none', borderBottom: '1px solid #F3F4F6', justifyContent: 'space-between' }}
+                                onMouseEnter={e => { if (!splitIndices.length) e.currentTarget.style.background = '#F9FAFB' }}
+                                onMouseLeave={e => { if (!splitIndices.length) e.currentTarget.style.background = 'transparent' }}>
+                                {splitBadges(splitIndices)}
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
                                 {card.isBank ? (
                                   <><span style={{ fontSize: 10, color: T.t3, flexShrink: 0, width: colWidths.bkDate || 72, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }}>{it.date}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('bkDate', dx)} /><span style={{ fontSize: 10, color: T.t2, fontWeight: 600, flexShrink: 0, width: colWidths.bkCp || 64, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={it.counterparty}>{it.counterparty}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('bkCp', dx)} /><span style={{ flex: 1, fontSize: 10, color: T.t2, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={smartRemark(it)}>{smartRemark(it)}</span></>
@@ -493,7 +564,7 @@ export default function App() {
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                                 <span style={{ fontWeight: 600, fontSize: 12, color: T.t1, width: colWidths.amount || 80, textAlign: 'right', flexShrink: 0, ...mono }}>¥{fmt(Math.abs(it.amount))}</span>
                                 <span style={{ fontSize: 9, fontWeight: 500, color: T.t3, background: '#F3F4F6', borderRadius: 4, padding: '2px 6px', flexShrink: 0 }}>{diff !== 0 ? (diff > 0 ? `+${diff}` : `${diff}`) : '+0'}</span>
-                                <span onClick={(e) => { e.stopPropagation(); setFixedItems(prev => { const n = new Set(prev); const k = itemKey(it); if (n.has(k)) n.delete(k); else n.add(k); return n }) }}
+                                <span onClick={(e) => { e.stopPropagation(); if (cloud || cloudBusy || loading) return; setFixedItems(prev => { const n = new Set(prev); const k = itemKey(it); if (n.has(k)) n.delete(k); else n.add(k); return n }) }}
                                   style={{ fontSize: 12, color: isMarked ? T.green : T.t3, cursor: 'pointer', flexShrink: 0, userSelect: 'none', width: 18, textAlign: 'center' }} title="标记切换">{isMarked ? '✓' : '○'}</span>
                                 </div>
                               </div>
@@ -519,6 +590,27 @@ export default function App() {
               </div>
             ))}
 
+            {(result?.split_candidates || []).length > 0 && (
+              <div style={{ ...S.stmt, padding: 12 }}>
+                <div style={{ fontWeight: 600, fontSize: 12 }}>疑似拆分付款 / 收款（需核对凭证）</div>
+                <div style={{ color: T.t2, fontSize: 12, margin: '6px 0' }}>以下金额可以相加对应，仍保留在未匹配列表，尚未核销。</div>
+                {result.split_candidates.map((candidate: any, index: number) => (
+                  <details key={index} id={`split-candidate-${index}`} style={{ padding: '8px', marginTop: 8, fontSize: 12, borderRadius: 6, ...splitStyle([index]) }}>
+                    <summary style={{ cursor: 'pointer' }}>
+                      <span style={{ color: splitColors[index % splitColors.length].ink, fontWeight: 600, marginRight: 8 }}>{splitLabel(index)}</span>
+                      {candidate.book_item.voucher_no}：¥{fmt(candidate.book_item.amount)} = {candidate.bank_items.map((it: any) => '¥' + fmt(it.amount)).join(' + ')}
+                    </summary>
+                    <div style={{ padding: '6px 0', color: T.t2 }}>
+                      企业：{candidate.book_item.date} · {candidate.book_item.summary}
+                    </div>
+                    {candidate.bank_items.map((it: any, i: number) => <div key={i} style={{ padding: '3px 0', color: T.t2 }}>
+                      银行：{it.date} · {it.counterparty} · ¥{fmt(it.amount)}
+                    </div>)}
+                  </details>
+                ))}
+              </div>
+            )}
+
             {/* Cross-period alerts — 摘要月份 vs 银行月份不符 */}
             {(result?.cross_period_alerts || []).map((ca: any, i: number) => !ca ? null : (
               <div key={'cp'+i} style={{ background: '#fef3c7', border: '1px solid #fcd34d', borderRadius: 6, padding: '6px 10px', fontSize: 10 }}>
@@ -533,7 +625,7 @@ export default function App() {
             {/* Actions + Collapse */}
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <button onClick={() => {
-                if (fixedItems.size > 0 && result) {
+                if (fixedItems.size > 0 && result && !cloud && !cloudBusy && !loading) {
                   setResult((prev: any) => {
                     if (!prev) return prev
                     const n = structuredClone(prev)
@@ -546,80 +638,15 @@ export default function App() {
                 }
                 setFixedItems(new Set())
               }} style={{ ...S.btn, background: T.card, color: T.t2, border: `1px solid ${T.border}`, fontSize: 11, flex: 1 }}>🔄 刷新</button>
-              <button onClick={run} style={{ ...S.btn, background: T.brand, color: '#fff', fontSize: 11, flex: 1 }}>重新匹配</button>
+              <button onClick={run} disabled={loading || cloudBusy} style={{ ...S.btn, background: T.brand, color: '#fff', fontSize: 11, flex: 1 }}>重新匹配</button>
               <button onClick={() => setSidebarVisible(false)} title="折叠面板 (Ctrl+B)" style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14, color: T.t3, padding: '2px 4px', flexShrink: 0 }}>⟩</button>
             </div>
 
-            {/* AI进一步匹配 */}
-            {result && (result.unmatched_book?.length > 0 || result.unmatched_bank?.length > 0) && (
-              <div>
-                <button onClick={runAiMatch} disabled={aiLoading}
-                  style={{ ...S.btn, background: aiLoading ? '#D1D5DB' : 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 100%)', color: '#fff', fontSize: 11, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                  {aiLoading ? '🤖 AI分析中...' : '🤖 AI进一步匹配'}
-                  {!aiLoading && <span style={{ fontSize: 9, opacity: 0.7 }}>({result.unmatched_book?.length + result.unmatched_bank?.length}条未匹配)</span>}
-                </button>
-                {aiError && <div style={{ fontSize: 10, color: T.amber, marginTop: 4, padding: '4px 8px', background: T.amberBg, borderRadius: 6 }}>{aiError}</div>}
-              </div>
-            )}
-
-            {/* AI推荐结果面板 */}
-            {aiResult && aiResult.recommendations?.length > 0 && (
-              <div style={{ border: '1px solid #c4b5fd', borderRadius: 10, overflow: 'hidden', background: '#f5f3ff' }}>
-                <div style={{ background: '#ede9fe', padding: '8px 12px', fontWeight: 600, fontSize: 11, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>🤖 AI推荐匹配 ({aiResult.stats?.total_recommendations || aiResult.recommendations.length}条)</span>
-                  <button onClick={() => setAiResult(null)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 13 }}>✕</button>
-                </div>
-                <div style={{ padding: '6px 8px', fontSize: 10, color: '#6b7280', borderBottom: '1px solid #e5e7eb', display: 'flex', gap: 12 }}>
-                  {aiResult.stats?.a1_alias_count > 0 && <span>📚 知识库: {aiResult.stats.a1_alias_count}</span>}
-                  {aiResult.stats?.a2_semantic_count > 0 && <span>🧠 语义: {aiResult.stats.a2_semantic_count}</span>}
-                  {aiResult.stats?.a3_combination_count > 0 && <span>🔗 组合: {aiResult.stats.a3_combination_count}</span>}
-                </div>
-                <div style={{ maxHeight: 400, overflowY: 'auto' }}>
-                  {aiResult.recommendations.map((rec: any, i: number) => {
-                    const typeLabel = rec.rec_type === 'alias' ? '📚 知识库' : rec.rec_type === 'semantic' ? '🧠 DeepSeek' : '🔗 组合'
-                    const typeColor = rec.rec_type === 'alias' ? '#059669' : rec.rec_type === 'semantic' ? '#2563EB' : '#D97706'
-                    return (
-                      <div key={rec.id || i} style={{ padding: '8px 12px', borderBottom: '1px solid #e5e7eb', fontSize: 10 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                          <span style={{ background: typeColor, color: '#fff', borderRadius: 4, padding: '1px 6px', fontSize: 9, fontWeight: 600 }}>{typeLabel}</span>
-                          <span style={{ fontWeight: 600, color: T.t1 }}>¥{fmt(rec.amount)}</span>
-                          {rec.diff > 0 && <span style={{ color: T.amber, fontSize: 9 }}>差¥{rec.diff.toFixed(2)}</span>}
-                          <span style={{ marginLeft: 'auto', color: rec.confidence >= 0.8 ? T.green : rec.confidence >= 0.6 ? T.amber : T.t3, fontWeight: 600 }}>
-                            {Math.round(rec.confidence * 100)}%
-                          </span>
-                        </div>
-                        <div style={{ color: T.t2, marginBottom: 4, lineHeight: 1.4 }}>
-                          <div>🏦 {rec.bank_summary}</div>
-                          {rec.book_summaries?.map((bs: string, j: number) => (
-                            <div key={j}>📋 {bs}</div>
-                          ))}
-                        </div>
-                        <div style={{ color: '#7c3aed', fontSize: 9, marginBottom: 6 }}>{rec.reasoning}</div>
-                        <div style={{ display: 'flex', gap: 6 }}>
-                          <button onClick={() => acceptAiRec(rec)}
-                            style={{ flex: 1, padding: '4px 0', border: 'none', borderRadius: 6, background: '#059669', color: '#fff', fontSize: 10, fontWeight: 600, cursor: 'pointer' }}>✓ 采纳</button>
-                          <button onClick={() => rejectAiRec(rec)}
-                            style={{ flex: 1, padding: '4px 0', border: '1px solid #e5e7eb', borderRadius: 6, background: '#fff', color: T.t2, fontSize: 10, cursor: 'pointer' }}>✗ 拒绝</button>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-                {aiResult.stats?.still_unmatched_book > 0 && (
-                  <div style={{ padding: '6px 12px', fontSize: 9, color: T.t3, background: '#faf5ff' }}>
-                    仍未匹配: 企业{aiResult.stats.still_unmatched_book}条 / 银行{aiResult.stats.still_unmatched_bank}条
-                  </div>
-                )}
-              </div>
-            )}
-            {aiResult && aiResult.recommendations?.length === 0 && !aiError && (
-              <div style={{ padding: 8, textAlign: 'center', fontSize: 10, color: T.t3, background: '#f5f3ff', borderRadius: 8 }}>
-                🤖 AI未找到新的匹配推荐
-              </div>
-            )}
+            <button onClick={runCloud} disabled={loading || cloudBusy || bankPreviewBusy || !!bankPreviewError || !fileA || !fileB} style={{ ...S.btn, background: '#6D28D9', color: '#fff' }}>{cloudBusy ? '云端分析处理中…' : '从原文件全量重新分析'}</button>
+            {cloud && <div style={{ fontSize: 11, color: T.t2 }}>云端任务请在左侧分析面板确认或撤销；重新分析会重新读取原文件并生成新任务。</div>}
 
             {/* Diagnosis — dual tables with manual matching */}
-            {(selectedGroup || selectedAlert) && (
+            {!cloud && !cloudBusy && !loading && (selectedGroup || selectedAlert) && (
               <div style={{ border: '1px solid #fcd34d', borderRadius: 8, background: '#fffbeb', display: 'flex', flexDirection: 'column', position: 'relative', zIndex: 20, pointerEvents: 'auto', maxHeight: 500 }}>
                 {/* 标题栏 — 固定 */}
                 <div style={{ background: '#fef3c7', padding: '6px 10px', fontWeight: 600, fontSize: 11, display: 'flex', justifyContent: 'space-between', flexShrink: 0 }}>
@@ -743,7 +770,7 @@ export default function App() {
                     }
                     setFixedItems(newFixed)
                     setBookChecked(new Set()); setBankChecked(new Set())
-                    setAiError('')
+                    setCloudError('')
                     setResult((prev: any) => { const n = structuredClone(prev); n.summary.matched_count += matched; return n })
                     // Mark ALL selected book items
                     for (const bidx of bIdxs) {
@@ -760,7 +787,7 @@ export default function App() {
                     }
                     setFixedItems(newFixed)
                     setBookChecked(new Set()); setBankChecked(new Set())
-                    setAiError('')
+                    setCloudError('')
                     setResult((prev: any) => { const n = structuredClone(prev); n.summary.matched_count += matched; return n })
                     const allBookFixed = bookItems.length === 0 || (bookItems as any[]).every((it: any) => newFixed.has(itemKey(it)))
                     const allBankFixed = bankItems.length === 0 || (bankItems as any[]).every((it: any) => newFixed.has(itemKey(it)))
@@ -856,9 +883,9 @@ export default function App() {
             <div style={{ flex: 1 }} />
             {(result?.matched?.length ?? 0) > 0 && (
               <div style={{ border: '1px solid #e5e7eb', borderRadius: 8, overflow: 'hidden', marginTop: 'auto' }}>
-                <div style={{ background: '#f8fafc', padding: '5px 10px', fontWeight: 600, fontSize: 10 }}>已匹配明细 ({result.matched.length})</div>
+                <div style={{ background: '#f8fafc', padding: '5px 10px', fontWeight: 600, fontSize: 10 }}>已匹配明细 ({result.matched.length}组，预览前50组)</div>
                 <div style={{ padding: '4px 8px', fontSize: 8, maxHeight: 120, overflowY: 'auto' }}>
-                  {result.matched.slice(0, 50).map((m: any, i: number) => (
+                  {[...result.matched].sort((a: any, b: any) => Number(b.match_type === 'cloud') - Number(a.match_type === 'cloud')).slice(0, 50).map((m: any, i: number) => (
                     <div key={i} style={{ padding: '2px 0', fontSize: 8, borderBottom: '1px solid #f1f5f9' }}>
                       <div style={{ display:'flex', justifyContent:'space-between' }}>
                         <span>{m.details} ¥{fmt(m.book_amount)}</span>

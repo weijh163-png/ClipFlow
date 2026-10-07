@@ -2,6 +2,8 @@ use calamine::{open_workbook_auto, Reader};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[path="source_workbook.rs"]
+pub(crate) mod source_workbook;
 
 // ═══════════════════════════════════════════════════════
 //  文件加载 — open_workbook_auto + CSV/TSV + GBK
@@ -39,17 +41,27 @@ fn load_text(fp: &str) -> Result<Vec<Vec<String>>, String> {
     let bytes = std::fs::read(fp).map_err(|e| format!("读文件:{}", e))?;
     let text = decode_to_string(&bytes);
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-    let delim = if text.chars().filter(|&c| c == '\t').count() > text.lines().count() { b'\t' } else { b',' };
+    // Count delimiters outside quotes; ICBC embeds tabs inside quoted CSV cells.
+    let mut quoted=false;let mut counts=[0usize;3];
+    for c in text.lines().take(100).collect::<Vec<_>>().join("\n").chars() {
+        if c=='"' {quoted=!quoted;} else if !quoted {match c {','=>counts[0]+=1,'\t'=>counts[1]+=1,';'=>counts[2]+=1,_=>{}}}
+    }
+    let delim=[b',',b'\t',b';'][counts.iter().enumerate().max_by_key(|(_,v)|*v).map(|(i,_)|i).unwrap_or(0)];
     let mut rdr = csv::ReaderBuilder::new().has_headers(false).flexible(true).delimiter(delim).from_reader(text.as_bytes());
     let mut rows = Vec::new();
     for rec in rdr.records() {
-        let row: Vec<String> = rec.map_err(|e| format!("CSV:{}", e))?.iter().map(|s| s.trim().to_string()).collect();
-        if row.iter().any(|v| !v.is_empty()) { rows.push(row); }
+        let rec = rec.map_err(|e| format!("CSV:{}", e))?;
+        let line = rec.position().map(|p|p.line() as usize).unwrap_or(rows.len()+1);
+        if line > 100_000 { return Err("文本流水超过100000行，请分批导入".into()); }
+        while rows.len()+1 < line { rows.push(vec![]); }
+        rows.push(rec.iter().map(str::to_string).collect());
     }
     Ok(rows)
 }
 
 fn decode_to_string(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff,0xfe]) {return encoding_rs::UTF_16LE.decode(&bytes[2..]).0.into_owned()}
+    if bytes.starts_with(&[0xfe,0xff]) {return encoding_rs::UTF_16BE.decode(&bytes[2..]).0.into_owned()}
     if let Ok(s) = std::str::from_utf8(bytes) { return s.to_string(); }
     let (cow, _, had_err) = encoding_rs::GB18030.decode(bytes);
     if !had_err { return cow.into_owned(); }
@@ -205,7 +217,62 @@ fn days_diff(a: &str, b: &str) -> i64 {
         let y = p[0].parse::<i32>().ok()?; let m = p.get(1).and_then(|x| x.parse().ok())?; let d = p.get(2).and_then(|x| x.split_whitespace().next().unwrap_or("").parse().ok())?;
         chrono::NaiveDate::from_ymd_opt(y,m,d).map(|dt| dt.and_hms_opt(0,0,0).unwrap().and_utc().timestamp_millis())
     };
-    match (parse(a), parse(b)) { (Some(ta), Some(tb)) => (ta - tb).abs() / 86400000, _ => 999 }
+    match (parse(a), parse(b)) { (Some(ta), Some(tb)) => (ta - tb).abs() / 86400000, _ => i64::MAX }
+}
+
+pub(crate) fn within_date_tolerance(a: &str, b: &str, tolerance: i64) -> bool {
+    let diff = days_diff(a, b);
+    diff != i64::MAX && diff <= tolerance
+}
+
+fn date_part(s: &str) -> Option<u32> {
+    let value = s.trim().parse::<f64>().ok()?;
+    if !value.is_finite() || value.fract() != 0.0 || value < 1.0 || value > 31.0 { return None; }
+    Some(value as u32)
+}
+
+fn split_date(year: i32, month: &str, day: &str) -> Option<String> {
+    chrono::NaiveDate::from_ymd_opt(year, date_part(month)?, date_part(day)?)
+        .map(|date| date.format("%Y-%m-%d").to_string())
+}
+
+fn source_year(fp: &str, title_rows: &[Vec<String>]) -> i32 {
+    let re = regex::Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})(?:[年./\-]|$)").unwrap();
+    let filename = std::path::Path::new(fp).file_name().unwrap_or_default().to_string_lossy();
+    title_rows.iter().flatten().map(String::as_str).chain(std::iter::once(filename.as_ref()))
+        .find_map(|text| re.captures(text).and_then(|c| c[1].parse().ok()))
+        .unwrap_or_else(|| { use chrono::Datelike; chrono::Local::now().year() })
+}
+
+// Only infer the known unlabeled month/day layout after checking every monetary row.
+fn infer_split_date_columns(rows: &[Vec<String>], hdr_idx: usize, dc: usize, cc: usize, year: i32) -> bool {
+    let hdr = &rows[hdr_idx];
+    if hdr.len() < 2 || !hdr[0].is_empty() || !hdr[1].is_empty() || dc < 2 || cc < 2 { return false; }
+    let mut count = 0;
+    for row in rows.iter().skip(hdr_idx + 1).filter(|row| !is_noise(row)) {
+        if ![dc, cc].iter().any(|&c| row.get(c).and_then(|s| parse_amt(s)).map_or(false, |a| a > 0.001)) { continue; }
+        if row.len() < 2 || split_date(year, &row[0], &row[1]).is_none() { return false; }
+        count += 1;
+    }
+    count >= 2
+}
+
+pub(crate) fn normalized_date(s: &str) -> Option<String> {
+    for format in ["%Y%m%d%H%M%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s.trim(), format) {
+            return Some(dt.date().format("%Y-%m-%d").to_string());
+        }
+    }
+    let date = fix_date(s);
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d") {
+        return Some(date.format("%Y-%m-%d").to_string());
+    }
+    // Excel serial dates (1900 date system); do not treat arbitrary identifiers as dates.
+    let serial = s.trim().parse::<f64>().ok()?;
+    if !serial.is_finite() || !(36526.0..=73050.0).contains(&serial) { return None; }
+    chrono::NaiveDate::from_ymd_opt(1899, 12, 30)?
+        .checked_add_signed(chrono::Duration::days(serial.floor() as i64))
+        .map(|date| date.format("%Y-%m-%d").to_string())
 }
 
 // ═══════════════════════════════════════════════════════
@@ -213,14 +280,16 @@ fn days_diff(a: &str, b: &str) -> i64 {
 // ═══════════════════════════════════════════════════════
 
 #[derive(Debug, Clone)]
-pub struct Rec { pub date: String, pub amount: f64, pub direction: String, pub summary: String, pub voucher_no: String, pub counterparty: String, pub raw: Vec<String> }
+pub struct Rec { pub date: String, pub amount: f64, pub direction: String, pub summary: String, pub voucher_no: String, pub counterparty: String, pub raw: Vec<String>, pub source: Option<source_workbook::RowEvidence> }
 
 // ═══════════════════════════════════════════════════════
 //  企业明细解析（借方/贷方 + 动态表头）
 // ═══════════════════════════════════════════════════════
 
 fn parse_enterprise(fp: &str) -> Result<Vec<Rec>, String> {
-    let rows = load_rows(fp)?;
+    let snapshot = source_workbook::read(fp)?;
+    let sheet = snapshot.sheets.first().ok_or("企业明细无工作表")?;
+    let rows:Vec<Vec<String>> = sheet.rows.iter().map(|r|r.iter().map(|c|c.trim().to_string()).collect()).collect();
     // 用友 + 通用格式：多组关键词覆盖
     let kw_sets: &[&[&str]] = &[
         &["借方","贷方"],                       // 通用明细账
@@ -233,10 +302,11 @@ fn parse_enterprise(fp: &str) -> Result<Vec<Rec>, String> {
     let hdr_idx = kw_sets.iter().find_map(|kw| find_header(&rows, kw, 1))
         .ok_or("企业明细:未找到借方/贷方列。支持格式:用友科目余额表、明细账、通用ERP导出".to_string())?;
     let hdr = &rows[hdr_idx];
-    let mut year: i32 = 2026;
-    for r in rows.iter().take(hdr_idx) { for c in r { if let Some(pos) = c.find(|ch: char| ch=='.'||ch=='-'||ch=='年') { if let Ok(y) = c[..pos].parse() { if (2020..=2030).contains(&y) { year = y; } } } } }
+    let year = source_year(fp, &rows[..hdr_idx]);
     let mc = |cand: &[&str]| col_idx(hdr, cand);
-    let month_c = mc(&["月"]); let day_c = mc(&["日"]); let date_c = mc(&["日期","记账日期","凭证日期"]);
+    let mut month_c = hdr.iter().position(|h| ["月", "月份"].contains(&h.as_str())).unwrap_or(usize::MAX);
+    let mut day_c = hdr.iter().position(|h| ["日", "日份"].contains(&h.as_str())).unwrap_or(usize::MAX);
+    let date_c = mc(&["记账日期","凭证日期","日期"]);
     let vc = mc(&["凭证号","凭证编号","编号","凭证"]);
     let sc = mc(&["摘要","用途","说明","备注","科目名称"]);
     // 表头匹配失败 → 数据推断
@@ -246,29 +316,39 @@ fn parse_enterprise(fp: &str) -> Result<Vec<Rec>, String> {
     let dc = mc(&["本期发生额借方","发生额借方","借方发生额","借方金额","借方","借"]);
     // 贷方列同理
     let cc = mc(&["本期发生额贷方","发生额贷方","贷方发生额","贷方金额","贷方","贷"]);
-    let has_split = month_c < usize::MAX && day_c < usize::MAX;
+    if date_c == usize::MAX && (month_c == usize::MAX || day_c == usize::MAX)
+        && infer_split_date_columns(&rows, hdr_idx, dc, cc, year) {
+        month_c = 0; day_c = 1;
+    }
+    let has_split = date_c == usize::MAX && month_c < usize::MAX && day_c < usize::MAX;
+    if !has_split && date_c == usize::MAX { return Err("企业明细:未能识别日期列，请为日期列添加“日期”表头，或为月、日列添加“月”“日”表头后重新导入".into()); }
+    if dc == usize::MAX || cc == usize::MAX || dc == cc { return Err("企业明细必须分别识别借方和贷方金额列".into()); }
+    let pc = mc(&["对方户名","付款人名称","客户名称","往来单位","对方名称"]);
     let cols = [month_c, day_c, date_c, vc, sc, dc, cc];
     let mx = cols.iter().filter(|&&c| c < usize::MAX).max().copied().unwrap_or(0);
 
     let mut recs = Vec::new();
-    for row in rows.iter().skip(hdr_idx + 1) {
-        if row.len() <= mx || is_noise(row) { continue; }
+    for (row_idx, row) in rows.iter().enumerate().skip(hdr_idx + 1) {
+        if row.iter().all(|c|c.trim().is_empty()) { continue; }
         let g = |c: usize| if c < row.len() { row[c].trim().to_string() } else { String::new() };
-        let (amt, mut dir) = match (parse_amt(&g(dc)), parse_amt(&g(cc))) {
-            (Some(d), _) if d > 0.001 => (d, "in"), (_, Some(c)) if c > 0.001 => (c, "out"), _ => continue,
-        };
-        // Direction keyword override: summary text can disambiguate
+        let parsed_date = if has_split { split_date(year, &g(month_c), &g(day_c)) } else { normalized_date(&g(date_c)) };
+        if parsed_date.is_none() && is_noise(row) { continue; }
+        if row == hdr { continue; }
+        let debit = bank_formats::money_value(&g(dc)).map_err(|e|format!("企业第{}行借方：{e}", sheet.row_start+row_idx))?;
+        let credit = bank_formats::money_value(&g(cc)).map_err(|e|format!("企业第{}行贷方：{e}", sheet.row_start+row_idx))?;
+        if debit < 0.0 || credit < 0.0 || (debit > 0.0 && credit > 0.0) { return Err(format!("企业第{}行借贷金额冲突或负数，需核实原表", sheet.row_start+row_idx)); }
+        let (amt, dir) = if debit > 0.0 {(debit,"in")} else if credit > 0.0 {(credit,"out")} else {continue};
+        if row.len() <= mx { return Err(format!("企业第{}行字段缺失", sheet.row_start+row_idx)); }
+        // Structured debit/credit columns are authoritative. Names and refund text
+        // describe the transaction, but must never reverse its cash-flow direction.
         let summary_text = g(sc);
-        if dir == "out" && (summary_text.contains("收到") || summary_text.contains("收") || summary_text.contains("来账") || summary_text.contains("入账")) {
-            dir = "in";
-        } else if dir == "in" && (summary_text.contains("支付") || summary_text.contains("付") || summary_text.contains("退款") || summary_text.contains("退回")) {
-            dir = "out";
-        }
         let date = if has_split {
-            let pn = |s: &str| -> u32 { s.split('.').next().unwrap_or(s).parse().unwrap_or(1) };
-            format!("{}-{:02}-{:02}", year, pn(&g(month_c)).min(12).max(1), pn(&g(day_c)).min(31).max(1))
-        } else { fix_date(&g(date_c)) };
-        recs.push(Rec { date, amount: amt, direction: dir.to_string(), summary: summary_text, voucher_no: g(vc), counterparty: String::new(), raw: vec![] });
+            split_date(year, &g(month_c), &g(day_c))
+        } else { normalized_date(&g(date_c)) }
+        .ok_or_else(|| format!("企业明细:第{}行日期无效，请检查后重新导入", row_idx + 1))?;
+        recs.push(Rec { date, amount: amt, direction: dir.to_string(), summary: summary_text, voucher_no: g(vc), counterparty: g(pc), raw: row.clone(), source: Some(source_workbook::RowEvidence {
+            sheet:sheet.name.clone(),row:sheet.row_start+row_idx,column_start:sheet.column_start,headers:sheet.rows[hdr_idx].clone(),cells:sheet.rows[row_idx].clone(),direction_basis:"企业银行科目：借方=收入，贷方=支出".into()
+        }) });
     }
     if recs.is_empty() { return Err("企业明细:表头已识别但无有效数据行。请确认借方/贷方列为数字金额".into()); }
     Ok(recs)
@@ -286,42 +366,14 @@ pub fn parse_bank_statement(fp: &str) -> Result<Vec<Rec>, String> {
 //  银行对账单解析
 // ═══════════════════════════════════════════════════════
 
-fn parse_bank(fp: &str) -> Result<Vec<Rec>, String> {
-    let rows = load_rows(fp)?;
-    let hdr_idx = find_header(&rows, &["交易金额","交易日期","交易类型"], 2)
-        .or_else(|| find_header(&rows, &["Trade Amount","交易金额"], 1))
-        .or_else(|| find_header(&rows, &["金额","日期","对方"], 1))
-        .ok_or("银行流水:未找到交易金额表头行".to_string())?;
-    let hdr = &rows[hdr_idx];
-    let mc = |cand: &[&str]| col_idx(hdr, cand);
-    let dc = mc(&["交易日期","日期"]); let tc = mc(&["交易类型","类型"]); let ac = mc(&["交易金额","金额"]);
-    let pc = mc(&["付款人名称","付款人","付款方","对方户名"]); let rec_c = mc(&["收款人名称","收款人","收款方"]); let rmc = mc(&["附言","Remark","备注","用途"]);
-    let cols = [dc, tc, ac, pc, rec_c, rmc];
-    let mx = cols.iter().filter(|&&c| c < usize::MAX).max().copied().unwrap_or(0);
+#[path="bank_formats.rs"]
+mod bank_formats;
 
-    let mut recs = Vec::new();
-    for row in rows.iter().skip(hdr_idx + 1) {
-        if row.len() <= mx || is_noise(row) { continue; }
-        let g = |c: usize| if c < row.len() { row[c].trim().to_string() } else { String::new() };
-        let raw_date = g(dc); if raw_date.is_empty() { continue; }
-        // 金额：支持正负号 — 正=收，负=支
-        let raw_amt = parse_amt(&g(ac)).unwrap_or(0.0);
-        if raw_amt == 0.0 { continue; }
-        // 方向优先用金额正负号判定（同列正负格式），其次看交易类型
-        let dir = if raw_amt > 0.0 { "in" }
-        else if raw_amt < 0.0 { "out" }
-        else {
-            let t = g(tc);
-            if t.contains("来账")||t.contains("入账")||t.contains("存入") {"in"}
-            else {"out"}
-        };
-        let tokens = cn_tokens(&g(rmc)); let summary = tokens.join(" ");
-        let raw_cp = if dir == "in" { g(pc) } else { g(rec_c) };
-        let cp = if raw_cp.chars().all(|c| c.is_ascii_digit() || c == '-' || c == ' ') { cn_tokens(&g(rmc)).first().cloned().unwrap_or(raw_cp) } else { raw_cp };
-        recs.push(Rec { date: fix_date(&raw_date), amount: raw_amt.abs(), direction: dir.to_string(), summary: summary, voucher_no: String::new(), counterparty: cp, raw: vec![] });
-    }
-    if recs.is_empty() { return Err("银行流水:未提取到有效数据行".into()); }
-    Ok(recs)
+fn parse_bank(fp: &str) -> Result<Vec<Rec>, String> { bank_formats::read(fp).map(|(records,_)|records) }
+
+#[tauri::command]
+pub async fn inspect_bank_file(file: String) -> Result<bank_formats::ImportPreview,String> {
+    tauri::async_runtime::spawn_blocking(move || bank_formats::read(&file).map(|(_,report)|report)).await.map_err(|e|e.to_string())?
 }
 
 // ═══════════════════════════════════════════════════════
@@ -360,22 +412,57 @@ fn extract_month_from_summary(summary: &str) -> Option<u32> {
 //  Types (保持UI兼容)
 // ═══════════════════════════════════════════════════════
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct ReconOptions { pub key_col: Option<usize>, pub amount_col: Option<usize>, pub date_col: Option<usize>, pub tolerance: Option<f64>, pub date_tolerance: Option<i64> }
-#[derive(Debug, Serialize, Clone)]
-pub struct MatchResult { pub summary: MatchSummary, pub matched: Vec<MatchRecord>, pub unmatched_book: Vec<UnmatchedItem>, pub unmatched_bank: Vec<UnmatchedItem>, pub same_amount_groups: Vec<SameAmountGroup>, pub refund_alerts: Vec<RefundAlert>, pub cross_period_alerts: Vec<CrossPeriodAlert> }
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct MatchResult { pub engine_version: u32, pub summary: MatchSummary, pub matched: Vec<MatchRecord>, pub unmatched_book: Vec<UnmatchedItem>, pub unmatched_bank: Vec<UnmatchedItem>, pub same_amount_groups: Vec<SameAmountGroup>, pub refund_alerts: Vec<RefundAlert>, pub cross_period_alerts: Vec<CrossPeriodAlert>, pub split_candidates: Vec<SplitCandidate> }
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MatchSummary { pub total_book: usize, pub total_bank: usize, pub matched_count: usize, pub unmatched_book: usize, pub unmatched_bank: usize, pub match_rate: f64 }
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MatchRecord { pub confidence: f64, pub match_type: String, pub details: String, pub book_amount: f64, pub bank_amount: f64, pub diff: f64, pub book_row: Vec<String>, pub bank_row: Vec<String>, pub evidence: String, pub score: i32 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UnmatchedItem { pub date: String, pub voucher_no: String, pub summary: String, pub amount: f64, pub counterparty: String, pub extracted_remark: String, pub warn_label: String, pub direction: String, pub raw: Vec<String>, pub business_tags: Vec<String>, pub normalized_summary: String }
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SameAmountGroup { pub amount: f64, pub book_items: Vec<UnmatchedItem>, pub bank_items: Vec<UnmatchedItem>, pub diagnosis: String, pub cause: String, pub suggestion: String, pub exception_type: String, pub book_count: usize, pub bank_count: usize, pub reason_label: String, pub direction: String, pub suggested_pairs: Vec<(usize, usize)> }
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RefundAlert { pub book_items: Vec<UnmatchedItem>, pub bank_items: Vec<UnmatchedItem>, pub diagnosis: String }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SplitCandidate { pub book_item: UnmatchedItem, pub bank_items: Vec<UnmatchedItem> }
+
+// Suggestions only: never consume records or alter the reconciliation totals.
+pub(crate) fn find_split_candidates(book: &[UnmatchedItem], bank: &[UnmatchedItem], dtol: i64) -> Vec<SplitCandidate> {
+    if book.len() > 500 || bank.len() > 500 { return vec![]; }
+    let mut candidates = Vec::new();
+    for be in book {
+        let target = to_cents(be.amount);
+        let mut previous: HashMap<i64, Vec<&UnmatchedItem>> = HashMap::new();
+        for bk in bank.iter().filter(|bk| bk.direction == be.direction
+            && within_date_tolerance(&be.date, &bk.date, dtol)
+            && to_cents(bk.amount) > 0 && to_cents(bk.amount) < target) {
+            let amount = to_cents(bk.amount);
+            if let Some(others) = previous.get(&(target - amount)) {
+                for other in others {
+                    if other.date != bk.date { continue; }
+                    candidates.push(SplitCandidate { book_item: be.clone(), bank_items: vec![(*other).clone(), bk.clone()] });
+                    if candidates.len() >= 100 { return candidates; }
+                }
+            }
+            previous.entry(amount).or_default().push(bk);
+        }
+    }
+    candidates
+}
+
+fn record_trace(r: &Rec) -> Vec<String> {
+    vec![r.date.clone(), r.voucher_no.clone(), r.summary.clone(), format!("{:.2}", r.amount), r.direction.clone(), r.counterparty.clone()]
+}
+
+fn unmatched_trace(r: &UnmatchedItem) -> Vec<String> {
+    vec![r.date.clone(), r.voucher_no.clone(), r.summary.clone(), format!("{:.2}", r.amount), r.direction.clone(), r.counterparty.clone()]
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CrossPeriodAlert { pub item: UnmatchedItem, pub summary_month: u32, pub current_month: u32, pub hint: String }
 
 // ═══════════════════════════════════════════════════════
@@ -410,8 +497,46 @@ fn recognize(ct: &str, sm: &str) -> Vec<String> {
     tags.into_iter().map(|(t, _)| t).collect()
 }
 
+fn decode_bank_summary(summary: &str) -> String {
+    let s = summary.trim();
+    if s.contains("OBSS") || s.contains("GIRO") || s.contains("跨行") {
+        return "网上支付跨行清算".to_string();
+    }
+    if s.contains("BEPS") || s.contains("小额支付") {
+        return "小额支付".to_string();
+    }
+    if s.contains("收钱吧") || s.contains("拉卡拉") || s.contains("富友") || s.contains("随行付") || s.contains("通联") {
+        return "聚合支付到账".to_string();
+    }
+    if s.contains("来账") || s.contains("往账") || (s.contains("转账") && s.split('|').count() >= 3) {
+        return "银行转账".to_string();
+    }
+    if s.contains("快捷支付") || s.contains("QuickPay") {
+        return "快捷支付".to_string();
+    }
+    s.to_string()
+}
+
 fn normalize_summary(counterparty: &str, summary: &str, tags: &[String]) -> String {
     if summary.is_empty() && counterparty.is_empty() { return String::new(); }
+
+    // 银行摘要解码：交易编码 → 业务语义
+    let bank_decoded = decode_bank_summary(summary);
+    if bank_decoded != summary && !bank_decoded.is_empty() {
+        // 聚合支付归一化
+        let pay_kws = ["拉卡拉","富友","环迅","随行付","收钱吧","银联","通联","汇付","易宝","钱宝","盛付通","新生","迅付","得仕","畅捷"];
+        for pk in &pay_kws {
+            if counterparty.contains(pk) || summary.contains(pk) {
+                return format!("第三方聚合支付到账({})", pk);
+            }
+        }
+        // 如果解码结果是跨行清算/转账，保留原始 counterparty 中的客户信息
+        let ct_tokens = cn_tokens(counterparty);
+        if !ct_tokens.is_empty() {
+            return format!("{}-{}", bank_decoded, ct_tokens.join(" "));
+        }
+        return bank_decoded;
+    }
 
     // 聚合支付归一化
     let pay_kws = ["拉卡拉","富友","环迅","随行付","收钱吧","银联","通联","汇付","易宝","钱宝","盛付通","新生","迅付","得仕","畅捷"];
@@ -728,6 +853,11 @@ fn compute_entity_score(book_sm: &str, bank_sm: &str, bank_ct: &str, db: &Entity
 // ═══════════════════════════════════════════════════════
 
 fn infer_exception_reason(dir: &str, ent_n: usize, bank_n: usize) -> (String, String, String, String, String) {
+    if ent_n == bank_n {
+        return ("needs_review".into(), "待核实".into(),
+            format!("企业{}笔 vs 银行{}笔，金额相同但未满足匹配条件", ent_n, bank_n),
+            "可能日期超出匹配范围或交易信息不一致".into(), "核对交易日期、往来单位及凭证，确认属于同一交易后再核销".into());
+    }
     if ent_n > bank_n {
         if dir == "in" {
             ("ent_has_bank_missing".into(), "收款未达".into(),
@@ -789,10 +919,15 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
         }
     }
     save_entity_db(&entity_db);
+    reconcile_records(&book, &bank, opts, &entity_db)
+}
+
+pub(crate) fn reconcile_records(book: &[Rec], bank: &[Rec], opts: &ReconOptions, entity_db: &EntityDB) -> Result<MatchResult, String> {
     let fast_mode = book.len() > 20000 || bank.len() > 20000;
     let tol = opts.tolerance.unwrap_or(0.5);
+    if !tol.is_finite() || tol < 0.0 { return Err("金额容差必须为非负有限数字".into()); }
     let tol_cents = (tol * 100.0).round() as i64;
-    let _dtol = opts.date_tolerance.unwrap_or(3);
+    let dtol = opts.date_tolerance.unwrap_or(3).max(0);
     let mut ub = HashSet::new(); let mut ubk = HashSet::new();
     let mut matched = Vec::new();
 
@@ -801,6 +936,7 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
         for (bki, bke) in bank.iter().enumerate() {
             if ub.contains(&bi) || ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
+            if !within_date_tolerance(&be.date, &bke.date, dtol) { continue; }
             if to_cents(be.amount) != to_cents(bke.amount) { continue; }
             
             let tokens = cn_tokens(&be.summary);
@@ -809,59 +945,106 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
                 if hit < 0.3 { continue; }
             }
             let (sc, ev) = compute_match_score(&recognize("",&be.summary), &recognize(&bke.counterparty,&bke.summary), "", &bke.counterparty, &be.summary, &bke.summary, &entity_db);
-            matched.push(MatchRecord { confidence: 1.0, match_type: "exact".into(), details: "精确匹配".into(), book_amount: be.amount, bank_amount: bke.amount, diff: 0.0, book_row: vec![], bank_row: vec![], evidence: ev, score: sc });
+            matched.push(MatchRecord { confidence: 1.0, match_type: "exact".into(), details: "精确匹配".into(), book_amount: be.amount, bank_amount: bke.amount, diff: 0.0, book_row: record_trace(be), bank_row: record_trace(bke), evidence: ev, score: sc });
             ub.insert(bi); ubk.insert(bki); break;
         }
     }
 
-    // R2: tolerance ±tol, date ±7d
+    // Exact amount fallback runs before tolerance so a nearby amount cannot consume an exact pair.
+    for (bi, be) in book.iter().enumerate().take(if fast_mode { 5000 } else { usize::MAX }) {
+        if ub.contains(&bi) { continue; }
+        for (bki, bke) in bank.iter().enumerate() {
+            if ubk.contains(&bki) { continue; }
+            if be.direction != bke.direction { continue; }
+            if !within_date_tolerance(&be.date, &bke.date, dtol) { continue; }
+            if to_cents(be.amount) != to_cents(bke.amount) { continue; }
+
+            let diff = be.amount - bke.amount;
+            matched.push(MatchRecord { confidence: 0.65, match_type: "summary".into(), details: "金额匹配".into(), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: record_trace(be), bank_row: record_trace(bke), evidence: "金额一致且日期在范围内，请核对交易主体".into(), score: 55 });
+            ub.insert(bi); ubk.insert(bki); break;
+        }
+    }
+
+    // R2: tolerance ±tol with summary evidence, within configured date window
     for (bi, be) in book.iter().enumerate().take(if fast_mode { 5000 } else { usize::MAX }) {
         if ub.contains(&bi) { continue; }
         let mut best: Option<(usize, f64)> = None;
         for (bki, bke) in bank.iter().enumerate() {
             if ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
+            if !within_date_tolerance(&be.date, &bke.date, dtol) { continue; }
             if (to_cents(be.amount) - to_cents(bke.amount)).abs() > tol_cents { continue; }
 
             let tokens = cn_tokens(&be.summary);
-            let sim = if tokens.is_empty() { 0.5 } else { tokens.iter().filter(|t| bke.summary.contains(t.as_str())).count() as f64 / tokens.len() as f64 };
+            if tokens.is_empty() { continue; }
+            let sim = tokens.iter().filter(|t| bke.summary.contains(t.as_str())).count() as f64 / tokens.len() as f64;
             if sim >= 0.2 && (best.is_none() || sim > best.unwrap().1) { best = Some((bki, sim)); }
         }
         if let Some((bki, _)) = best {
             let bke = &bank[bki]; let diff = be.amount - bke.amount;
-            matched.push(MatchRecord { confidence: 0.90, match_type: "tolerance".into(), details: format!("容差¥{:.2}", diff.abs()), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: vec![], bank_row: vec![], evidence: "金额容差匹配".into(), score: 70 });
+            matched.push(MatchRecord { confidence: 0.90, match_type: "tolerance".into(), details: format!("容差¥{:.2}", diff.abs()), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: record_trace(be), bank_row: record_trace(bke), evidence: "金额容差匹配".into(), score: 70 });
             ub.insert(bi); ubk.insert(bki);
         }
     }
 
-    // R3: cross-period 90d
+    // R3: relaxed summary evidence, within configured date window
     for (bi, be) in book.iter().enumerate().take(if fast_mode { 5000 } else { usize::MAX }) {
         if ub.contains(&bi) { continue; }
         for (bki, bke) in bank.iter().enumerate() {
             if ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
+            if !within_date_tolerance(&be.date, &bke.date, dtol) { continue; }
             if (to_cents(be.amount) - to_cents(bke.amount)).abs() > tol_cents { continue; }
-            let _d = 0;
-            
             let tokens = cn_tokens(&be.summary);
-            if !tokens.is_empty() && (tokens.iter().filter(|t| bke.summary.contains(t.as_str())).count() as f64 / tokens.len() as f64) < 0.1 { continue; }
+            if tokens.is_empty() || (tokens.iter().filter(|t| bke.summary.contains(t.as_str())).count() as f64 / tokens.len() as f64) < 0.1 { continue; }
             let diff = be.amount - bke.amount;
-            matched.push(MatchRecord { confidence: 0.78, match_type: "cross-period".into(), details: format!("宽松匹配"), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: vec![], bank_row: vec![], evidence: "跨期宽松匹配".into(), score: 65 });
+            matched.push(MatchRecord { confidence: 0.78, match_type: "cross-period".into(), details: format!("宽松匹配"), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: record_trace(be), bank_row: record_trace(bke), evidence: "跨期宽松匹配".into(), score: 65 });
             ub.insert(bi); ubk.insert(bki); break;
         }
     }
 
-    // R4: loose (direction + amount + 60d)
+    // L0: 金额+语义本地匹配，仍遵守用户设置的日期范围。
     for (bi, be) in book.iter().enumerate().take(if fast_mode { 5000 } else { usize::MAX }) {
         if ub.contains(&bi) { continue; }
+        let be_tags = recognize("", &be.summary);
+        let be_norm = normalize_summary("", &be.summary, &be_tags);
+        let be_tokens = cn_tokens(&be_norm);
+        let mut best: Option<(usize, f64, String)> = None;
         for (bki, bke) in bank.iter().enumerate() {
             if ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
-            if (to_cents(be.amount) - to_cents(bke.amount)).abs() > tol_cents { continue; }
-
-            let diff = be.amount - bke.amount;
-            matched.push(MatchRecord { confidence: 0.65, match_type: "summary".into(), details: "金额匹配".into(), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: vec![], bank_row: vec![], evidence: "仅金额匹配".into(), score: 55 });
-            ub.insert(bi); ubk.insert(bki); break;
+            if to_cents(be.amount) != to_cents(bke.amount) { continue; }
+            if !within_date_tolerance(&be.date, &bke.date, dtol) { continue; }
+            let bke_tags = recognize(&bke.counterparty, &bke.summary);
+            let bke_norm = normalize_summary(&bke.counterparty, &bke.summary, &bke_tags);
+            let bke_tokens = cn_tokens(&bke_norm);
+            let mut overlap = 0usize;
+            for bt in &be_tokens {
+                if bke_tokens.iter().any(|bk_t| bk_t.contains(bt.as_str()) || bt.contains(bk_t.as_str())) { overlap += 1; }
+            }
+            let token_sim = if be_tokens.is_empty() && bke_tokens.is_empty() { 0.0 } else { overlap as f64 / be_tokens.len().max(bke_tokens.len()).max(1) as f64 };
+            let shared_tags: Vec<_> = be_tags.iter().filter(|t| bke_tags.contains(*t)).collect();
+            let tag_score = shared_tags.len() as f64 * 0.15;
+            let score = token_sim + tag_score;
+            if best.is_none() || score > best.as_ref().unwrap().1 {
+                let ev = if !shared_tags.is_empty() {
+                    format!("✓ 同属\"{}\" | 词元重叠{:.0}%", shared_tags.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、"), token_sim * 100.0)
+                } else if token_sim > 0.0 {
+                    format!("△ 词元重叠{:.0}%", token_sim * 100.0)
+                } else {
+                    "○ 仅金额一致".to_string()
+                };
+                best = Some((bki, score, ev));
+            }
+        }
+        if let Some((bki, score, ev)) = best {
+            if score >= 0.05 {  // 至少5%语义关联即匹配（低门槛，高覆盖）
+                let bke = &bank[bki];
+                let diff = be.amount - bke.amount;
+                let confidence = 0.55 + score.min(0.30);
+                matched.push(MatchRecord { confidence, match_type: "l0_semantic".into(), details: format!("金额语义匹配(得分:{:.0}%)", score * 100.0), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: record_trace(be), bank_row: record_trace(bke), evidence: format!("金额一致，日期在设置范围内 | {}", ev), score: (score * 100.0) as i32 });
+                ub.insert(bi); ubk.insert(bki);
+            }
         }
     }
 
@@ -887,8 +1070,9 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
             if let Some(bki) = bank_by_amt.get(amt_k) {
                 if bki.len() != 1 { continue; }
                 let be = &ub_items[bi[0]]; let bke = &ubk_items[bki[0]];
+                if !within_date_tolerance(&be.date, &bke.date, dtol) { continue; }
                 let (sc, ev) = compute_match_score(&be.business_tags, &bke.business_tags, "", &bke.counterparty, &be.summary, &bke.summary, &entity_db);
-                matched.push(MatchRecord { confidence: 0.85, match_type: "auto".into(), details: "唯一金额自动匹配".into(), book_amount: be.amount, bank_amount: bke.amount, diff: 0.0, book_row: vec![], bank_row: vec![], evidence: ev, score: sc });
+                matched.push(MatchRecord { confidence: 0.85, match_type: "auto".into(), details: "唯一金额自动匹配".into(), book_amount: be.amount, bank_amount: bke.amount, diff: 0.0, book_row: unmatched_trace(be), bank_row: unmatched_trace(bke), evidence: ev, score: sc });
                 r5_book_rm.insert(bi[0]); r5_bank_rm.insert(bki[0]);
             }
         }
@@ -907,7 +1091,6 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
             let bi = ent_by_amt.get(amt_k); let bki = bank_by_amt.get(amt_k);
             let n = bi.map(|v| v.len()).unwrap_or(0); let m = bki.map(|v| v.len()).unwrap_or(0);
             if n == 0 && m == 0 { continue; }
-            if n == m { continue; }
             let (exception_type, reason_label, diag, cause, sugg) = infer_exception_reason(d, n, m);
             // Build group items from unmatched indices only (prevents detail panel showing already-matched items)
             let mut bis: Vec<_> = bi.map(|indices| indices.iter().filter_map(|&i| ub_items.get(i).cloned()).map(|mut it| { it.warn_label = reason_label.clone(); it }).collect()).unwrap_or_default();
@@ -958,11 +1141,12 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
         }
     }
 
-    save_entity_db(&entity_db);
+    let split_candidates = find_split_candidates(&ub_items, &ubk_items, dtol);
     let total = matched.len() + ub_items.len();
     Ok(MatchResult {
+        engine_version: 2,
         summary: MatchSummary { total_book: book.len(), total_bank: bank.len(), matched_count: matched.len(), unmatched_book: ub_items.len(), unmatched_bank: ubk_items.len(), match_rate: if total > 0 { (matched.len() as f64 / total as f64 * 1000.0).round() / 10.0 } else { 0.0 } },
-        matched, unmatched_book: ub_items, unmatched_bank: ubk_items, same_amount_groups: groups, refund_alerts: refunds, cross_period_alerts: cross_alerts,
+        matched, unmatched_book: ub_items, unmatched_bank: ubk_items, same_amount_groups: groups, refund_alerts: refunds, cross_period_alerts: cross_alerts, split_candidates,
     })
 }
 
@@ -973,6 +1157,10 @@ pub async fn run_recon(file_book: String, file_bank: String, opts: ReconOptions)
         .await
         .map_err(|e| format!("对账任务异常: {}", e))?
 }
+
+#[cfg(test)]
+#[path = "reconciliation_tests.rs"]
+mod regression;
 
 #[cfg(test)]
 mod perf {
