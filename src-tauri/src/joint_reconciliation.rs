@@ -172,6 +172,23 @@ fn context(memo: &str) -> (String, String, String) {
         period,
     )
 }
+fn source_label(side: &str) -> &str {
+    match side {"invoice"=>"发票", "income"=>"收入", "tax"=>"销项税额", _=>"账套"}
+}
+fn comparison_report(w:&WorkbookSnapshot)->bool {
+    // Inspect structure, never the filename: users may rename raw workbooks.
+    // Result reports repeat ledger rows for 1:N and invoice rows for N:1 and
+    // omit matched project pools, so they are not complete source ledgers.
+    w.sheets.iter().any(|s|s.rows.iter().any(|r|{
+        col(r,&["组号"]).is_some() && col(r,&["匹配类型"]).is_some()
+            && col(r,&["账侧金额","账侧税额"]).is_some()
+            && col(r,&["票侧金额","票侧税额"]).is_some()
+    })) || w.sheets.iter().any(|s|s.rows.iter().any(|r|{
+        col(r,&["方向"]).is_some() && col(r,&["凭证号"]).is_some()
+            && col(r,&["发票号码"]).is_some() && col(r,&["分类"]).is_some()
+            && col(r,&["金额/税额"]).is_some()
+    }))
+}
 fn parse(w: &WorkbookSnapshot, side: &str) -> Result<(Vec<Entry>, FileInfo), String> {
     let mut entries = vec![];
     let mut company = String::new();
@@ -396,7 +413,11 @@ fn parse(w: &WorkbookSnapshot, side: &str) -> Result<(Vec<Entry>, FileInfo), Str
         }
     }
     if entries.is_empty() {
-        return Err(format!("{} 未识别到{}有效明细", w.filename, side));
+        if comparison_report(w) {
+            let source=if side=="invoice"{"税务局或开票系统导出的原始发票明细"}else if side=="tax"{"用友导出的“销项税额明细.xls”，或从账套直接复制的“销项税额明细.xlsx”"}else{"用友导出的收入明细，或从账套直接复制的收入明细"};
+            return Err(format!("已识别为差异比对报告，不能作为{}原始明细导入。报告中的匹配行可能重复展开，也不包含完整的原始借贷发生额；直接导入会漏算或重复计算。请在此入口选择{}。这份差异报告可用于参考核查。",source_label(side),source));
+        }
+        return Err(format!("未识别到{}有效明细。请确认所选文件是{}。",source_label(side),if side=="invoice"{"包含发票号码、金额、税额和价税合计的原始发票表"}else{"包含凭证号、摘要、借方和贷方发生额的账套原始明细（支持用友导出或直接复制格式）"}));
     }
     // Same-number lines may be item-level or repeated invoice totals. Never guess/double-count.
     if side == "invoice" {

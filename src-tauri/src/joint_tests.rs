@@ -56,6 +56,43 @@ fn exact_signed_money() {
     assert!(money("1e6").is_err());
     assert!(money("--100").is_err());
 }
+fn comparison_fixture() -> WorkbookSnapshot {
+    WorkbookSnapshot{filename:"普通文件.xlsx".into(),sha256:"0123456789abcdef0123".into(),sheets:vec![source_workbook::SheetSnapshot{name:"结果".into(),row_start:1,column_start:1,rows:vec![vec!["组号","匹配类型","账行凭证号","账侧摘要","账侧税额","票侧发票号","票侧购方","票侧税额"].into_iter().map(str::to_string).collect(),vec!["1","1:N","记-1","税额","100","12345","甲方","40"].into_iter().map(str::to_string).collect(),vec!["1","1:N","记-1","税额","100","67890","乙方","60"].into_iter().map(str::to_string).collect()]}]}
+}
+#[test]
+fn comparison_result_is_not_treated_as_repeated_source_ledger() {
+    let w=comparison_fixture();
+    for side in ["tax","income","invoice"] {
+        let error=parse(&w,side).unwrap_err();
+        assert!(error.contains("差异比对报告")&&error.contains("原始明细"));
+        assert!(error.contains(source_label(side)));
+        assert!(!error.contains(&format!("{side}有效明细")));
+    }
+}
+#[test]
+fn raw_tax_sheet_is_accepted_even_when_filename_or_other_sheets_are_reports() {
+    let mut w=comparison_fixture();w.filename="销项税额差异比对表.xlsx".into();
+    let mut rows=vec![vec![String::new();17];4];
+    rows[0][0]="22210101/应交税费/销项税额 2026.09-2026.09".into();
+    rows[1][4]="期初".into();rows[1][14]="平".into();rows[1][15]="0".into();
+    for (i,v) in [(0,"09"),(1,"01"),(2,"记-1"),(4,"测试销项税额"),(11,"600"),(14,"贷"),(15,"600")] {rows[2][i]=v.into();}
+    rows[3][4]="本月合计".into();rows[3][11]="600".into();
+    w.sheets.push(source_workbook::SheetSnapshot{name:"原始账套".into(),row_start:1,column_start:1,rows});
+    let (entries,info)=parse(&w,"tax").unwrap();assert_eq!(entries.len(),1);assert_eq!(info.count,1);assert_eq!(info.cents,60000);assert_eq!(entries[0].credit,60000);assert_eq!(entries[0].debit,0);
+}
+#[test]
+#[ignore = "explicit local private Excel format verification; no network or database"]
+fn real_tax_source_formats_and_comparison_report() {
+    for variable in ["JOINT_TAX_TEMPLATE","JOINT_TAX_PASTED"] {
+        let path=std::env::var(variable).unwrap();let workbook=source_workbook::read(&path).unwrap();
+        let (entries,info)=parse(&workbook,"tax").unwrap();assert_eq!(info.count,119);assert_eq!(info.cents,39733615);
+        assert!(entries.iter().all(|e|e.cents==e.credit-e.debit));
+        println!("{variable}: parsed={} cents={}",info.count,info.cents);
+    }
+    let workbook=source_workbook::read(&std::env::var("JOINT_TAX_REPORT").unwrap()).unwrap();
+    let error=parse(&workbook,"tax").unwrap_err();assert!(error.contains("差异比对报告"));assert!(error.contains("销项税额明细.xls"));assert!(!error.contains("tax"));
+    println!("Comparison report: correctly distinguished from raw tax ledger");
+}
 #[test]
 fn all_four_cardinalities_and_lag() {
     for (iv, bk) in [
