@@ -130,7 +130,8 @@ fn alias_requires_two_independent_confirmations_replays_and_undo_disables() {
     save_session(&c, &resaved).unwrap();
     update_decision(&mut c, "resaved", "C0001", "confirm").unwrap();
     assert_eq!(rules(&c).unwrap()[0].replay_passes, 1);
-    let b = alias_session("b", "month2");
+    let mut b = alias_session("b", "month2");
+    b.book[0].date = "2026-11-01".into();
     save_session(&c, &b).unwrap();
     update_decision(&mut c, "b", "C0001", "confirm").unwrap();
     let r = rules(&c).unwrap();
@@ -195,7 +196,8 @@ fn fabricated_alias_and_summary_only_name_are_rejected() {
 }
 #[test]
 fn tools_compute_splits_and_cannot_mutate_or_read_external_files() {
-    let s = session();
+    let mut s = session();
+    s.book[0].date = "2026-11-01".into();
     let before = serde_json::to_string(&s).unwrap();
     let result = review_tools::run(
         &s,
@@ -242,6 +244,17 @@ fn add_originals(s: &mut Session) {
             }],
         })
         .collect();
+}
+#[test]
+fn row_findings_do_not_flag_unrelated_local_matches() {
+    let mut s=session();add_originals(&mut s);
+    s.book[0].source=Some(RowEvidence{sheet:"流水".into(),row:4,column_start:2,headers:vec![],cells:vec![],direction_basis:"贷方".into()});
+    s.local_pairs=vec![LocalPair{id:"L1".into(),book_ids:vec!["B1".into()],bank_ids:vec!["K1".into(),"K2".into()]},LocalPair{id:"L2".into(),book_ids:vec!["B2".into(),"B3".into()],bank_ids:vec!["K3".into()]}];
+    let mut r=response(&s,vec![]);
+    r.parse_findings.push(ParseFinding{side:"book".into(),sheet:"流水".into(),row:4,reason:"该行待核实".into()});
+    apply_response(&mut s,r).unwrap();assert_eq!(s.flagged_local,vec!["L1"]);
+    s.parser_errors.push("全表解析失败".into());
+    let r=response(&s,vec![]);apply_response(&mut s,r).unwrap();assert_eq!(s.flagged_local,vec!["L1","L2"]);
 }
 #[test]
 fn raw_coordinates_and_parse_findings_block_confirmation() {
@@ -455,7 +468,10 @@ fn parser_failure_still_keeps_originals_for_ai_review() {
     std::fs::remove_dir(root).unwrap();
 }
 #[tokio::test]
-async fn mock_provider_exercises_real_tool_roundtrip_and_returns_ui_evidence() {
+async fn mock_provider_exercises_real_tool_roundtrip_and_returns_ui_evidence() { mock_budget_provider(false).await; }
+#[tokio::test]
+async fn repeated_bank_queries_trigger_early_finalization() { mock_budget_provider(true).await; }
+async fn mock_budget_provider(stalled: bool) {
     use serde_json::json;
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -467,7 +483,7 @@ async fn mock_provider_exercises_real_tool_roundtrip_and_returns_ui_evidence() {
     p.aliases = vec![alias()];
     let final_result = serde_json::to_string(&response(&s, vec![p])).unwrap();
     let server = std::thread::spawn(move || {
-        for round in 0..2 {
+        for round in 0..if stalled {6} else {24} {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(15)))
@@ -499,12 +515,19 @@ async fn mock_provider_exercises_real_tool_roundtrip_and_returns_ui_evidence() {
             let request: serde_json::Value =
                 serde_json::from_slice(&bytes[end..end + length]).unwrap();
             assert_eq!(request["tools"].as_array().unwrap().len(), 4);
+            assert_eq!(request["tool_choice"],if round>=if stalled {5} else {22} {"none"} else {"auto"});
             let body=if round==0 {
                 let mut calls=vec![];for (i,side) in ["book","bank"].iter().enumerate(){calls.push(json!({"id":format!("call{i}"),"type":"function","function":{"name":"read_source_rows","arguments":json!({"side":side,"sheet":"流水","start_row":3,"count":2}).to_string()}}));}
                 calls.push(json!({"id":"check","type":"function","function":{"name":"check_match","arguments":json!({"book_ids":["B1"],"bank_ids":["K1","K2"]}).to_string()}}));
                 json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":calls}}]})
+            }else if round<if stalled {5} else {22} {
+                json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":format!("search-{round}"),"type":"function","function":{"name":"search_transactions","arguments":json!({"query":format!("核实-{}",if stalled {1} else {round})}).to_string()}}]}}]})
+            }else if !stalled && round==22 {
+                let mut invalid:serde_json::Value=serde_json::from_str(&final_result).unwrap();
+                invalid["parse_findings"]=json!([{"side":"book","sheet":"不存在的工作表","row":0,"reason":"必须纠正的无效坐标"}]);
+                json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":invalid.to_string()}}]})
             }else{
-                let messages=request["messages"].as_array().unwrap();assert_eq!(messages.iter().filter(|m|m["role"]=="tool").count(),3);
+                let messages=request["messages"].as_array().unwrap();assert_eq!(messages.iter().filter(|m|m["role"]=="tool").count(),if stalled {7} else {24});
                 json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":final_result}}]})
             }.to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
@@ -521,20 +544,48 @@ async fn mock_provider_exercises_real_tool_roundtrip_and_returns_ui_evidence() {
         .await
         .unwrap();
     server.join().unwrap();
-    assert_eq!(s.tool_audit.len(), 3);
+    assert_eq!(s.tool_audit.iter().filter(|a|a["name"]!="rejected_final").count(), if stalled {7} else {24});
     apply_response(&mut s, result).unwrap();
     assert!(envelope(&s).cloud.decisions[0].equation.contains("100.00"));
 }
 
 #[test]
+fn invalid_final_retries_are_bounded_and_audited() {
+    let mut s=session();let mut b=crate::ai_review_budget::Budget::default();let mut count=0;
+    for round in 0..3 {
+        let result=review_tools::rejected_final(&mut s,&mut b,round,&mut count,"协议字段错误",&serde_json::json!({"message":{"content":"bad"}}));
+        assert_eq!(result.is_err(),round==2);
+    }
+    assert!(b.finalize(3));assert_eq!(s.tool_audit.len(),3);assert!(s.decisions.is_empty());
+    assert_eq!(s.tool_audit[2]["round_progress"]["status"],"stalled");
+}
+#[test]
 fn full_payload_keeps_every_record_and_original_fields() {
     let mut s = session();
     s.book = (0..65).map(|i| source(&format!("B{i}"), 100 + i)).collect();
     s.book[64].summary = "收退款 payment 20260922（摘要不能改变贷方）".into();
+    s.book[64].source = Some(RowEvidence { sheet:"明细表".into(),row:70,column_start:2,headers:vec![],cells:vec![],direction_basis:"原表贷方列".into() });
+    s.local_pairs.push(LocalPair{id:"L1".into(),book_ids:vec!["B0".into()],bank_ids:vec!["K1".into()]});
     let payload = build_payload(&s, &[]);
     assert_eq!(payload["book"].as_array().unwrap().len(), 65);
     assert_eq!(payload["book"][64][3], "out");
-    assert_eq!(payload["book"][64][4], s.book[64].summary);
+    assert_eq!(payload["text_dictionary"][payload["book"][64][4].as_u64().unwrap() as usize], s.book[64].summary);
+    for (side,records) in [("book",&s.book),("bank",&s.bank)] {
+        for (encoded,record) in payload[side].as_array().unwrap().iter().zip(records) {
+            assert_eq!(encoded[0],record.id);
+            assert_eq!(encoded[2],record.cents);
+            assert_eq!(encoded[3],record.direction);
+            for (col,text) in [(1,&record.date),(4,&record.summary),(5,&record.voucher),(6,&record.counterparty)] {
+                assert_eq!(payload["text_dictionary"][encoded[col].as_u64().unwrap() as usize],*text);
+            }
+            if let Some(origin)=&record.source {
+                assert_eq!(encoded[7],origin.sheet);
+                assert_eq!(encoded[8],origin.row);
+                assert_eq!(payload["direction_basis_dictionary"][encoded[9].as_u64().unwrap() as usize],origin.direction_basis);
+            } else { assert!(encoded[7].is_null() && encoded[8].is_null() && encoded[9].is_null()); }
+        }
+    }
+    assert_eq!(payload["local_matches"][0],serde_json::json!(["L1",["B0"],["K1"]]));
 }
 #[test]
 fn one_to_many_and_many_to_one_consume_all_legs_once() {
@@ -576,7 +627,7 @@ fn direction_amount_date_and_duplicate_id_guards() {
     assert!(validate(&s, &p).is_err());
     let mut s = session();
     s.bank[0].date = "2025-09-22".into();
-    assert!(validate(&s, &p).is_err());
+    assert!(validate(&s, &p).is_ok());
     let mut s = session();
     s.bank[0].date = "".into();
     assert!(validate(&s, &p).is_err());
@@ -815,4 +866,27 @@ async fn live_full_september_cloud() {
         !e.cloud.decisions.is_empty(),
         "cloud should propose the known residual splits"
     );
+}
+#[tokio::test]
+#[ignore = "explicitly authorized full pasted Yonyou cloud test, no user database writes"]
+async fn live_full_pasted_yonyou_cloud() {
+    assert_eq!(std::env::var("RECON_LIVE_CLOUD").as_deref(),Ok("1"));
+    let config=deepseek_client::load_ai_config();
+    let opts=ReconOptions{key_col:None,amount_col:None,date_col:None,tolerance:Some(0.5),date_tolerance:Some(30)};
+    let mut s=prepare(&std::env::var("RECON_BOOK_FILE").unwrap(),&std::env::var("RECON_BANK_FILE").unwrap(),&opts,&config).unwrap();
+    assert!(s.parser_errors.is_empty());assert_eq!(s.book.len(),1543);assert_eq!(s.bank.len(),1545);
+    let payload=build_payload(&s,&[]);
+    println!("PASTED BANK CLOUD book={} bank={} bytes={}",s.book.len(),s.bank.len(),serde_json::to_vec(&payload).unwrap().len());
+    if std::env::var("RECON_PAYLOAD_ONLY").as_deref()==Ok("1") {
+        for (key,value) in payload.as_object().unwrap(){println!("FIELD {} bytes={}",key,value.to_string().len());}
+        std::fs::write(std::env::var("RECON_CLOUD_RESULT").unwrap(),serde_json::to_vec(&payload).unwrap()).unwrap();return;
+    }
+    let response=tokio::time::timeout(std::time::Duration::from_secs(600),review_tools::request(&config,&mut s,payload,|m|println!("{m}"))).await.unwrap();
+    if let Err(ref e)=response {if let Ok(path)=std::env::var("RECON_CLOUD_RESULT"){std::fs::write(path,serde_json::to_vec_pretty(&serde_json::json!({"error":e,"tool_audit":s.tool_audit})).unwrap()).unwrap();}}
+    let response=response.unwrap();
+    s.sent_book=s.book.len();s.sent_bank=s.bank.len();
+    apply_response(&mut s,response).unwrap();let result=envelope(&s);
+    println!("PASTED BANK CLOUD completed applied={} pending={} flagged={} parse_findings={} tools={}",result.cloud.applied_groups,result.cloud.pending_groups,result.cloud.flagged_local_groups,s.parse_findings.len(),s.tool_audit.len());
+    if let Ok(path)=std::env::var("RECON_CLOUD_RESULT"){std::fs::write(&path,serde_json::to_vec_pretty(&result).unwrap()).unwrap();std::fs::write(format!("{path}.session.json"),serde_json::to_vec(&s).unwrap()).unwrap();}
+    assert!(!s.decisions.is_empty());
 }

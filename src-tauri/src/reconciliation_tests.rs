@@ -121,8 +121,8 @@ fn bank_dates_are_validated_and_signed_amounts_are_preserved() {
 }
 
 #[test]
-fn every_matching_round_obeys_date_window_including_unique_amount_fallback() {
-    for (summary, bank_summary, amount) in [("货款","货款",100.0), ("货款","货款",100.3), ("不同摘要","另一摘要",100.0), ("","",100.0)] {
+fn amount_only_matching_obeys_date_window() {
+    for (summary, bank_summary, amount) in [("货款","货款",100.3), ("甲乙丙","丁戊己",100.0), ("","",100.0)] {
         let book = [rec("2026-09-01", 100.0, "in", summary)];
         let bank = [rec("2026-09-05", amount, "in", bank_summary)];
         let result = reconcile(&book, &bank, 3);
@@ -203,4 +203,13 @@ fn september_source_workbooks() {
     if let Ok(path) = std::env::var("RECON_RESULT_FILE") {
         std::fs::write(path, serde_json::to_string_pretty(&result).unwrap()).unwrap();
     }
+}
+
+#[test]
+fn semantic_exact_matching_allows_booking_lag_without_changing_dates() {
+    let result = reconcile(&[rec("2026-10-01",100.0,"in","安徽工业大学食堂服务款")], &[rec("2026-08-01",100.0,"in","安徽工业大学食堂服务款")],3);
+    assert_eq!(result.summary.matched_count,1);
+    assert_eq!(result.matched[0].match_type,"l0_semantic");
+    assert_eq!(result.matched[0].book_row[0],"2026-10-01");
+    assert_eq!(result.matched[0].bank_row[0],"2026-08-01");
 }

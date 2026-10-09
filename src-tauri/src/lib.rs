@@ -15,6 +15,10 @@ use base64::Engine;
 mod clipboard_win;
 mod reconciliation;
 mod invoice_db;
+mod joint_reconciliation;
+mod yonyou_paste;
+mod ai_review_budget;
+mod ai_provider;
 mod focus_guard;
 mod mouse_hook;
 mod edge_auto_hide;
@@ -639,6 +643,12 @@ pub fn run() {
         .manage(Arc::new(Mutex::new(SlideState::default())))
         .manage(Arc::new(Mutex::new(edge_auto_hide::EdgeAutoHideState::default())))
         .invoke_handler(tauri::generate_handler![
+            joint_reconciliation::joint_review_create,
+            joint_reconciliation::joint_rerun_local,
+            joint_reconciliation::joint_review_load,
+            joint_reconciliation::joint_review_decide,
+            joint_reconciliation::joint_review_manual,
+            joint_reconciliation::ai::joint_review_ai,
             schedule_shutdown, cancel_shutdown,
             show_main_window, hide_main_window, toggle_main_window,
             set_window_opacity, open_bank_recon, open_invoice_recon, open_knowledge_graph,
@@ -710,6 +720,7 @@ pub fn run() {
             ai_match_engine::ai_confirm_match,
             ai_match_engine::ai_reject_match,
             ai_match_engine::ai_load_config,
+            ai_match_engine::ai_load_provider_config,
             ai_match_engine::ai_save_config,
             ai_match_engine::ai_get_stats,
             ai_match_engine::ai_test_connection,

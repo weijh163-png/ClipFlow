@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import InvoiceJointReview from './components/invoice-joint-review'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   PieChart, Pie, Cell, Legend
@@ -210,10 +211,10 @@ function DataTable({ columns, data, rowKey, maxH }: {
 
 // ═══════════════════════════════════════════ Main App ═══
 
-type Tab = 'import-inv' | 'import-bank' | 'receipts' | 'recon' | 'project' | 'tax' | 'batches' | 'stats' | 'ar'
+type Tab = 'joint' | 'import-inv' | 'import-bank' | 'receipts' | 'recon' | 'project' | 'tax' | 'batches' | 'stats' | 'ar'
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>('import-inv')
+  const [tab, setTab] = useState<Tab>('joint')
   const [fileA, setFileA] = useState('')
   const [fileB, setFileB] = useState('')
   const [loading, setLoading] = useState(false)
@@ -1022,6 +1023,7 @@ export default function App() {
   // ═══════════════════════════ RENDER ═══════════════════
 
   const tabDefs: { key: Tab; label: string; icon: string }[] = [
+    { key: 'joint', label: '收入 / 销项税金额核对', icon: '🔎' },
     { key: 'import-inv', label: '发票导入', icon: '📄' },
     { key: 'import-bank', label: '银行导入', icon: '🏦' },
     { key: 'receipts', label: '到账总表', icon: '📋' },
@@ -1045,7 +1047,7 @@ export default function App() {
           </div>
         </div>
         <div style={{ flex: 1 }} />
-        {reconSummary && (
+        {tab !== 'joint' && reconSummary && (
           <div style={{ display: 'flex', gap: 12, fontSize: 11, color: T.t2 }}>
             <span>发票：<b style={{ color: T.t1 }}>{reconSummary.total_invoices}</b> 笔</span>
             <span>流水：<b style={{ color: T.t1 }}>{reconSummary.total_bank_txns}</b> 笔</span>
@@ -1057,7 +1059,7 @@ export default function App() {
 
       {/* ── Tabs ── */}
       <div style={{ display: receiptPrintMode ? 'none' : 'flex', gap: 0, background: T.card, borderBottom: `1px solid ${T.border}`, padding: '0 20px', flexShrink: 0, overflowX: 'auto' }}>
-        {tabDefs.map(t => (
+        {tabDefs.filter(t=>tab!=='joint'||t.key==='joint').map(t => (
           <button key={t.key} onClick={() => setTab(t.key)} style={{
             ...S.btnSm, background: 'transparent', borderRadius: 0, padding: '10px 16px',
             color: tab === t.key ? T.brand : T.t2, fontWeight: tab === t.key ? 600 : 400,
@@ -1065,8 +1067,9 @@ export default function App() {
             cursor: 'pointer', fontSize: 12, flexShrink: 0
           }}>{t.icon} {t.label}</button>
         ))}
+        {tab==='joint'&&<details style={{padding:'10px 16px',fontSize:12,color:T.t3}}><summary style={{cursor:'pointer'}}>其他发票工具</summary><div style={{display:'flex',flexWrap:'wrap',gap:6,padding:'12px 0'}}>{tabDefs.filter(t=>t.key!=='joint').map(t=><button key={t.key} style={S.btnSm} onClick={()=>setTab(t.key)}>{t.label}</button>)}</div></details>}
         <div style={{ flex: 1 }} />
-        <button onClick={clearAll} style={{ ...S.btnSm, background: 'transparent', color: T.red, fontSize: 11, marginLeft: 'auto' }}>🗑 清空数据</button>
+        {tab !== 'joint' && <button onClick={clearAll} style={{ ...S.btnSm, background: 'transparent', color: T.red, fontSize: 11, marginLeft: 'auto' }}>🗑 清空数据</button>}
       </div>
 
       {/* ── Content ── */}
@@ -1079,6 +1082,7 @@ export default function App() {
         </div>}
 
         {/* ═══ TAB: 发票导入 ═══ */}
+        {tab === 'joint' && <InvoiceJointReview />}
         {tab === 'import-inv' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end' }}>

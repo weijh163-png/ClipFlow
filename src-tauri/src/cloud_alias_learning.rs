@@ -216,10 +216,7 @@ pub fn candidates(s: &Session, learned: &[LearnedRule]) -> serde_json::Value {
                     || ((norm(&b.counterparty) == rule.full_name
                         || norm(&b.summary).contains(&rule.full_name))
                         && norm(&k.summary).contains(&rule.alias));
-                if linked
-                    && b.cents == k.cents
-                    && recon::within_date_tolerance(&b.date, &k.date, s.date_tolerance)
-                {
+                if linked && b.cents == k.cents {
                     if found.len() >= 200 {
                         return serde_json::json!({"candidates":found,"limited":true,"note":"仅前200条关系候选；全量交易仍在输入中，候选不是已核销结果"});
                     }

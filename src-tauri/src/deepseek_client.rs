@@ -15,12 +15,7 @@ pub struct AIConfig {
 
 impl Default for AIConfig {
     fn default() -> Self {
-        Self {
-            provider: "deepseek".into(),
-            api_key: String::new(),
-            base_url: "https://api.deepseek.com".into(),
-            model: "deepseek-chat".into(),
-        }
+        crate::ai_provider::preset("openrouter").expect("built-in provider")
     }
 }
 
@@ -78,25 +73,27 @@ fn config_path() -> PathBuf {
 }
 
 pub fn load_ai_config() -> AIConfig {
-    let path = config_path();
-    if path.exists() {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    } else {
-        AIConfig::default()
-    }
+    let mut config:AIConfig=std::fs::read_to_string(config_path()).ok().and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_default();
+    // Legacy DeepSeek settings are restricted to Flash as well.
+    if config.provider=="deepseek" { config.model="deepseek-flash".into();config.base_url="https://api.deepseek.com".into(); }
+    if config.provider=="openrouter" {config.model=crate::ai_provider::DEFAULT_FREE_MODEL.into();config.base_url="https://openrouter.ai/api/v1".into();}
+    config
+}
+
+pub fn load_provider_config(provider:&str)->Result<AIConfig,String> {
+    let mut config=crate::ai_provider::preset(provider)?;
+    let path=config_path().with_file_name(format!("ai_profile_{provider}.json"));
+    if let Some(saved)=std::fs::read_to_string(path).ok().and_then(|s|serde_json::from_str::<AIConfig>(&s).ok()) {config.api_key=saved.api_key;}
+    Ok(config)
 }
 
 pub fn save_ai_config(config: &AIConfig) -> Result<(), String> {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
-    }
-    let json =
-        serde_json::to_string_pretty(config).map_err(|e| format!("序列化配置失败: {}", e))?;
-    std::fs::write(&path, json).map_err(|e| format!("写入配置文件失败: {}", e))?;
+    crate::ai_provider::validate(config)?;
+    let path=config_path();
+    if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|_|"创建AI配置目录失败")?;}
+    let data=serde_json::to_vec_pretty(config).map_err(|_|"AI配置序列化失败")?;
+    std::fs::write(path.with_file_name(format!("ai_profile_{}.json",config.provider)),&data).map_err(|_|"保存服务配置失败")?;
+    std::fs::write(path,&data).map_err(|_|"保存默认AI服务失败")?;
     Ok(())
 }
 
@@ -111,7 +108,7 @@ pub async fn deepseek_match(
     bank_items: &[BankItemBrief],
 ) -> Result<Vec<SemanticMatchResult>, String> {
     if config.api_key.is_empty() {
-        return Err("DeepSeek API Key 未配置".into());
+        return Err("AI API Key 未配置".into());
     }
 
     let prompt = build_prompt(book_items, bank_items);
@@ -223,8 +220,6 @@ format!(
 async fn call_api(config: &AIConfig, prompt: &str) -> Result<String, String> {
     crate::ai_db::log("INFO", "deepseek", &format!("prompt_chars={}, prompt_tokens_est={}", prompt.len(), prompt.len() / 2));
 
-    let client = reqwest::Client::new();
-    let url = format!("{}/v1/chat/completions", config.base_url);
 
     let body = serde_json::json!({
         "model": config.model,
@@ -243,15 +238,7 @@ async fn call_api(config: &AIConfig, prompt: &str) -> Result<String, String> {
         "response_format": { "type": "json_object" }
     });
 
-    let response = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", config.api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| format!("DeepSeek API 请求失败: {}", e))?;
+    let response = crate::ai_provider::send_chat(config,body,90).await?;
 
     let status = response.status();
     crate::ai_db::log("INFO", "deepseek", &format!("status={}", status));
@@ -385,8 +372,6 @@ pub async fn test_connection(config: &AIConfig) -> TestConnectionResult {
         };
     }
 
-    let client = reqwest::Client::new();
-    let url = format!("{}/v1/chat/completions", config.base_url);
 
     let body = serde_json::json!({
         "model": config.model,
@@ -394,19 +379,11 @@ pub async fn test_connection(config: &AIConfig) -> TestConnectionResult {
             { "role": "user", "content": "你好" }
         ],
         "temperature": 0.1,
-        "max_tokens": 10
+        "max_tokens": 256
     });
 
     let start = std::time::Instant::now();
-    let response = match client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", config.api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-    {
+    let response = match crate::ai_provider::send_chat(config,body,90).await {
         Ok(r) => r,
         Err(e) => {
             return TestConnectionResult {
@@ -492,8 +469,6 @@ pub async fn extract_entities_relations(config: &AIConfig, text: &str) -> Result
 只返回 JSON，不要其他内容。"#
     );
 
-    let client = reqwest::Client::new();
-    let url = format!("{}/v1/chat/completions", config.base_url);
     let body = serde_json::json!({
         "model": config.model,
         "messages": [{"role": "user", "content": prompt}],
@@ -501,18 +476,13 @@ pub async fn extract_entities_relations(config: &AIConfig, text: &str) -> Result
         "max_tokens": 4096,
         "response_format": { "type": "json_object" }
     });
-    let response = client.post(&url)
-        .header("Authorization", format!("Bearer {}", config.api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(60))
-        .send().await
-        .map_err(|e| format!("抽取请求失败: {}", e))?;
+    let response = crate::ai_provider::send_chat(config,body,90).await?;
     if !response.status().is_success() {
         let t = response.text().await.unwrap_or_default();
         return Err(format!("抽取 API 错误: {}", &t[..t.len().min(300)]));
     }
-    let resp_text = response.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+    let envelope:ChatResponse=response.json().await.map_err(|_|"实体抽取响应无效")?;
+    let resp_text=envelope.choices.first().ok_or("实体抽取无结果")?.message.content.clone();
     let trimmed = resp_text.trim();
     let json_str = if let Some(s) = trimmed.find("```json") {
         let inner = &trimmed[s + 7..];

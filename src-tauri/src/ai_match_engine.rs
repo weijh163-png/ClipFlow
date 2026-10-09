@@ -1106,3 +1106,8 @@ pub async fn ai_match_tax(
     ai_db::log("INFO", "ai_match", &format!("ai_match_tax: book={}, bank={}", book_items.len(), bank_items.len()));
     run_ai_match(book_items, bank_items, session_id).await
 }
+
+#[tauri::command]
+pub async fn ai_load_provider_config(provider:String)->Result<deepseek_client::AIConfig,String> {
+    deepseek_client::load_provider_config(&provider)
+}

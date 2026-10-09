@@ -22,7 +22,9 @@ interface AISettingsPanelProps {
 }
 
 export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
-  const [config, setConfig] = useState<AIConfig>({ provider: 'deepseek', api_key: '', base_url: 'https://api.deepseek.com', model: 'deepseek-chat' })
+  const [config, setConfig] = useState<AIConfig>({ provider: 'openrouter', api_key: '', base_url: 'https://openrouter.ai/api/v1', model: 'inclusionai/ling-3.1-flash' })
+  const [profiles, setProfiles] = useState<Record<string, AIConfig>>({})
+  const [switching, setSwitching] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<TestResult | null>(null)
@@ -31,6 +33,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   useEffect(() => {
     if (open) {
       invoke<AIConfig>('ai_load_config').then(c => setConfig(c)).catch(() => {})
+      setProfiles({})
       setTestResult(null)
       setSaved(false)
     }
@@ -43,7 +46,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
       await invoke('ai_write_log', { level: 'INFO', module: 'settings', message: 'AI配置已保存' })
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
-    } catch (e) { console.error('[AI设置] 保存失败:', e) }
+    } catch (e) { setTestResult({ success: false, error: String(e) }) }
     setSaving(false)
   }
 
@@ -56,6 +59,16 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
       setTestResult(r)
     } catch (e) { setTestResult({ success: false, error: String(e) }) }
     setTesting(false)
+  }
+
+  const switchProvider = async (provider: string) => {
+    setSwitching(true); setTestResult(null); setSaved(false)
+    try {
+      setProfiles(prev => ({ ...prev, [config.provider]: config }))
+      const next = profiles[provider] ?? await invoke<AIConfig>('ai_load_provider_config', { provider })
+      setConfig(next)
+    } catch (e) { setTestResult({ success: false, error: String(e) }) }
+    finally { setSwitching(false) }
   }
 
   if (!open) return null
@@ -76,9 +89,16 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
         </div>
         {/* 表单 */}
         <div style={{ padding: '16px 20px' }}>
+          <label style={{ display: 'block', fontSize: 14, marginBottom: 8 }}>全软件默认 AI 服务</label>
+          <select aria-label="AI 服务商" value={config.provider} disabled={switching || testing || saving} onChange={e => switchProvider(e.target.value)} style={{ width: '100%', padding: 10, fontSize: 14, marginBottom: 12 }}>
+            <option value="openrouter">OpenRouter · Ling 3.1 Flash 零价格（默认）</option>
+            <option value="deepseek">DeepSeek Flash · 收费备用</option>
+          </select>
+          <p style={{ fontSize: 13, lineHeight: 1.6, color: '#4B5563', marginBottom: 14 }}>
+            {config.provider === 'openrouter' ? '固定 Ling 3.1 Flash（当前零价格），启用推理；每次校验价格为零和完整数据容量。限流或下架时明确报错，不随机换模型或自动收费。免费服务的长期可用性由供应商决定。' : '仅使用 deepseek-flash，按 DeepSeek 官方价格收费。保存后所有 AI 功能使用此备用服务。'}
+          </p>
           {[
-            { label: 'AI 服务商', key: 'provider', placeholder: 'deepseek' },
-            { label: '模型名称', key: 'model', placeholder: 'deepseek-chat' },
+            { label: '模型名称', key: 'model', placeholder: 'inclusionai/ling-3.1-flash' },
             { label: 'API 地址', key: 'base_url', placeholder: 'https://api.deepseek.com' },
             { label: 'API Key', key: 'api_key', placeholder: 'sk-...', type: 'password' },
           ].map(field => (
@@ -86,6 +106,8 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>{field.label}</label>
               <input
                 type={(field as any).type || 'text'}
+                readOnly={field.key !== 'api_key'}
+                disabled={switching || testing || saving}
                 value={(config as any)[field.key] || ''}
                 onChange={e => setConfig(prev => ({ ...prev, [field.key]: e.target.value }))}
                 placeholder={field.placeholder}
@@ -117,12 +139,12 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
         </div>
         {/* 底部按钮 */}
         <div style={{ padding: '12px 20px', borderTop: '1px solid #f3f4f6', display: 'flex', gap: 8 }}>
-          <button onClick={handleTest} disabled={testing}
+          <button onClick={handleTest} disabled={testing || saving || switching}
             style={{ flex: 1, padding: '8px 0', border: '1px solid #E5E7EB', borderRadius: 8, background: '#fff', fontSize: 12, fontWeight: 600, cursor: testing ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, color: '#374151' }}>
             {testing ? <Loader2 size={14} className="animate-spin" /> : <TestTube size={14} />}
             测试连接
           </button>
-          <button onClick={handleSave} disabled={saving}
+          <button onClick={handleSave} disabled={saving || testing || switching}
             style={{ flex: 1, padding: '8px 0', border: 'none', borderRadius: 8, background: '#6366f1', color: '#fff', fontSize: 12, fontWeight: 600, cursor: saving ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
             {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
             保存

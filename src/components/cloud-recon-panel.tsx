@@ -89,7 +89,7 @@ export function CloudReconPanel({ report, busy, progress, error, rules, onDecisi
       <LocalLearning key={report.session_id} sessionId={report.session_id} busy={busy} blocked={!!report.parser_errors?.length || !!report.parse_findings?.length} onDecision={onDecision} onSave={onLearnAlias} />
     </>}
     <details style={{ marginTop: 12 }}><summary>已学习规则（{rules.length}）</summary>
-      <p>学习单位全称与简称/项目名的关系，按企业/账户隔离。两组独立已确认交易支持且无冲突才启用；金额、方向、日期和占用约束始终有效。</p>
+      <p>学习单位全称与简称/项目名的关系，按企业/账户隔离。两组独立已确认交易支持且无冲突才启用；金额、方向和防重复核销约束始终有效；日期保留原值，做账与到账滞后仅作提示。</p>
       {rules.length === 0 && <p>尚无规则。信息不足的摘要不会生成泛化规则。</p>}
       {rules.map((r: any) => <div key={r.id} style={{ padding: '8px 0', borderTop: '1px solid #E2E8F0' }}><label><input type="checkbox" checked={r.enabled} disabled={busy || (!r.enabled && (!r.full_name || r.replay_passes < 2 || r.replay_conflicts > 0))} onChange={e => onToggleRule(r.id, e.target.checked)} />启用规则 · v{r.version}</label><div>{r.scope} · {r.direction === 'in' ? '收入' : '支出'}<br />{r.full_name ? `${r.full_name} ↔ ${r.alias}（${r.kind === 'project' ? '项目关系' : '单位简称'}）` : `${r.book_summary} → ${(r.bank_parties || []).join(' + ')}`}<br />{r.replay_status || '旧规则待验证'} · 支持 {r.replay_passes || 0} 组 · 冲突 {r.replay_conflicts || 0} 组{r.user_disabled && ' · 已手动停用'}</div></div>)}
     </details>

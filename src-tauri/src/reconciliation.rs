@@ -288,6 +288,22 @@ pub struct Rec { pub date: String, pub amount: f64, pub direction: String, pub s
 
 fn parse_enterprise(fp: &str) -> Result<Vec<Rec>, String> {
     let snapshot = source_workbook::read(fp)?;
+    let mut copied=Vec::new();let mut copied_sheets=0;
+    for sheet in &snapshot.sheets {
+        if let Some(ledger)=crate::yonyou_paste::parse(sheet)? {
+            copied_sheets+=1;
+            for row in ledger.rows {
+                if row.debit<0 || row.credit<0 || (row.debit!=0 && row.credit!=0) {return Err(format!("{}第{}行借贷金额冲突或负数，请核实原始银行科目，不根据摘要更改方向",sheet.name,sheet.row_start+row.index));}
+                let (cents,direction)=if row.debit>0 {(row.debit,"in")}else if row.credit>0 {(row.credit,"out")}else {continue};
+                copied.push(Rec{date:row.date,amount:cents as f64/100.0,direction:direction.into(),summary:row.summary,voucher_no:row.voucher,counterparty:String::new(),raw:sheet.rows[row.index].clone(),source:Some(source_workbook::RowEvidence{sheet:sheet.name.clone(),row:sheet.row_start+row.index,column_start:sheet.column_start,headers:ledger.headers.clone(),cells:sheet.rows[row.index].clone(),direction_basis:"用友双层表头本币列：借方=收入，贷方=支出；方向列只表示余额方向，摘要不改变发生额方向".into()})});
+            }
+        }
+    }
+    if copied_sheets>0 {
+        if snapshot.sheets.iter().filter(|s|s.rows.iter().flatten().any(|v|!v.trim().is_empty())).count()!=copied_sheets {return Err("工作簿混有未识别工作表，请分别导入，避免遗漏".into());}
+        if copied.is_empty(){return Err("用友复制表没有非零银行发生额".into());}
+        return Ok(copied);
+    }
     let sheet = snapshot.sheets.first().ok_or("企业明细无工作表")?;
     let rows:Vec<Vec<String>> = sheet.rows.iter().map(|r|r.iter().map(|c|c.trim().to_string()).collect()).collect();
     // 用友 + 通用格式：多组关键词覆盖
@@ -1003,7 +1019,7 @@ pub(crate) fn reconcile_records(book: &[Rec], bank: &[Rec], opts: &ReconOptions,
         }
     }
 
-    // L0: 金额+语义本地匹配，仍遵守用户设置的日期范围。
+    // L0: 金额+语义本地匹配，允许做账与到账日期滞后，保留原始日期。
     for (bi, be) in book.iter().enumerate().take(if fast_mode { 5000 } else { usize::MAX }) {
         if ub.contains(&bi) { continue; }
         let be_tags = recognize("", &be.summary);
@@ -1014,7 +1030,7 @@ pub(crate) fn reconcile_records(book: &[Rec], bank: &[Rec], opts: &ReconOptions,
             if ubk.contains(&bki) { continue; }
             if be.direction != bke.direction { continue; }
             if to_cents(be.amount) != to_cents(bke.amount) { continue; }
-            if !within_date_tolerance(&be.date, &bke.date, dtol) { continue; }
+            if normalized_date(&be.date).is_none() || normalized_date(&bke.date).is_none() { continue; }
             let bke_tags = recognize(&bke.counterparty, &bke.summary);
             let bke_norm = normalize_summary(&bke.counterparty, &bke.summary, &bke_tags);
             let bke_tokens = cn_tokens(&bke_norm);
@@ -1042,7 +1058,7 @@ pub(crate) fn reconcile_records(book: &[Rec], bank: &[Rec], opts: &ReconOptions,
                 let bke = &bank[bki];
                 let diff = be.amount - bke.amount;
                 let confidence = 0.55 + score.min(0.30);
-                matched.push(MatchRecord { confidence, match_type: "l0_semantic".into(), details: format!("金额语义匹配(得分:{:.0}%)", score * 100.0), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: record_trace(be), bank_row: record_trace(bke), evidence: format!("金额一致，日期在设置范围内 | {}", ev), score: (score * 100.0) as i32 });
+                matched.push(MatchRecord { confidence, match_type: "l0_semantic".into(), details: format!("金额语义匹配(得分:{:.0}%)", score * 100.0), book_amount: be.amount, bank_amount: bke.amount, diff, book_row: record_trace(be), bank_row: record_trace(bke), evidence: format!("金额一致，日期差异仅作提示 | {}", ev), score: (score * 100.0) as i32 });
                 ub.insert(bi); ubk.insert(bki);
             }
         }

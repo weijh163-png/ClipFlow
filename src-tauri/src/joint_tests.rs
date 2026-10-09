@@ -1,0 +1,331 @@
+use super::*;
+pub(super) fn e(id: &str, side: &str, cents: i64, tax: i64) -> Entry {
+    Entry {
+        id: id.into(),
+        side: side.into(),
+        file: "test".into(),
+        sheet: "sheet".into(),
+        row: 1,
+        cells: vec![],
+        date: "2026-09-01".into(),
+        voucher: id.into(),
+        party: "测试大学".into(),
+        project: "食堂".into(),
+        period: "2026-09".into(),
+        summary: "测试大学食堂款".into(),
+        cents,
+        tax,
+        gross: cents + tax,
+        debit: 0,
+        credit: cents,
+        account: String::new(),
+        red_ref: String::new(),
+        excluded: String::new(),
+    }
+}
+pub(super) fn session(entries: Vec<Entry>) -> Review {
+    Review {
+        id: "test".into(),
+        created: String::new(),
+        entries,
+        files: vec![],
+        groups: vec![],
+        notices: vec![],
+        originals: vec![],
+        ai_audit: vec![],
+        subjects: vec![],
+    }
+}
+fn group(dim: &str, ii: &[&str], bb: &[&str]) -> Group {
+    Group {
+        id: "g".into(),
+        dimension: dim.into(),
+        invoice_ids: ii.iter().map(|s| s.to_string()).collect(),
+        ledger_ids: bb.iter().map(|s| s.to_string()).collect(),
+        reason: "已核实同一业务".into(),
+        status: "suggested".into(),
+        origin: "test".into(),
+    }
+}
+#[test]
+fn exact_signed_money() {
+    assert_eq!(money("- 4,000.00").unwrap(), -400000);
+    assert_eq!(money("100.0100").unwrap(), 10001);
+    assert!(money("1.001").is_err());
+    assert!(money("NaN").is_err());
+    assert!(money("1e6").is_err());
+    assert!(money("--100").is_err());
+}
+#[test]
+fn all_four_cardinalities_and_lag() {
+    for (iv, bk) in [
+        (vec![100], vec![100]),
+        (vec![100], vec![60, 40]),
+        (vec![60, 40], vec![100]),
+        (vec![70, 30], vec![60, 40]),
+    ] {
+        let mut rows = vec![];
+        for (i, n) in iv.iter().enumerate() {
+            rows.push(e(&format!("i{i}"), "invoice", *n, 0));
+        }
+        for (i, n) in bk.iter().enumerate() {
+            let mut r = e(&format!("b{i}"), "income", *n, 0);
+            r.date = "2025-01-01".into();
+            rows.push(r);
+        }
+        let mut s = session(rows);
+        local_rules::apply(&mut s);
+        assert!(s
+            .groups
+            .iter()
+            .any(|g| g.invoice_ids.len() == iv.len() && g.ledger_ids.len() == bk.len()));
+        assert!(s.groups.iter().all(|g| g.status == "confirmed"));
+    }
+}
+#[test]
+fn dimension_occupancy_and_undo() {
+    let mut s = session(vec![
+        e("i", "invoice", 100, 6),
+        e("b", "income", 100, 0),
+        e("t", "tax", 6, 0),
+    ]);
+    let mut g = group("income", &["i"], &["b"]);
+    assert!(check(&s, &g).is_ok());
+    g.status = "confirmed".into();
+    s.groups.push(g);
+    let mut other = group("income", &["i"], &["b"]);
+    other.id = "other".into();
+    assert!(check(&s, &other).is_err());
+    assert!(check(&s, &group("tax", &["i"], &["t"])).is_ok());
+    s.groups[0].status = "suggested".into();
+    assert!(check(&s, &other).is_ok());
+}
+#[test]
+fn invalid_ids_sides_amounts_and_exclusions_rejected() {
+    let mut s = session(vec![e("i", "invoice", 100, 0), e("b", "income", 99, 0)]);
+    assert!(check(&s, &group("income", &["i"], &["b"])).is_err());
+    s.entries[1].cents = 100;
+    assert!(check(&s, &group("income", &["i", "i"], &["b"])).is_err());
+    assert!(check(&s, &group("income", &["missing"], &["b"])).is_err());
+    assert!(check(&s, &group("tax", &["i"], &["b"])).is_err());
+    s.entries[1].excluded = "结转".into();
+    assert!(check(&s, &group("income", &["i"], &["b"])).is_err());
+}
+#[test]
+fn different_party_same_amount_is_automatically_passed() {
+    let mut b = e("b", "income", 100, 0);
+    b.party = "另一家公司".into();
+    b.summary = "另一家公司".into();
+    let mut s = session(vec![e("i", "invoice", 100, 0), b]);
+    local_rules::apply(&mut s);
+    assert_eq!(s.groups.len(),1);
+    assert_eq!(s.groups[0].status,"confirmed");
+}
+#[test]
+fn negative_credit_and_same_amount_are_allocated_once() {
+    let mut s = session(vec![
+        e("i", "invoice", -100, -6),
+        e("b1", "income", -100, 0),
+        e("b2", "income", -100, 0),
+    ]);
+    local_rules::apply(&mut s);
+    assert_eq!(
+        s.groups
+            .iter()
+            .filter(|g| g.invoice_ids == vec!["i"] && g.ledger_ids.len() == 1)
+            .count(),
+        1
+    );
+    assert!(s.groups.iter().all(|g| g.status == "confirmed"));
+}
+#[test]
+#[ignore = "local private fixture, only run explicitly"]
+fn real_four_workbooks() {
+    let invoice = std::env::var("JOINT_INVOICE").unwrap();
+    let income = vec![
+        std::env::var("JOINT_INCOME1").unwrap(),
+        std::env::var("JOINT_INCOME2").unwrap(),
+    ];
+    let tax = vec![std::env::var("JOINT_TAX").unwrap()];
+    let s = prepare(invoice, income, tax).unwrap();
+    for (side, count, sum) in [
+        ("invoice", 404, 1653174292i64),
+        ("income", 405, 1648750396),
+        ("tax", 119, 39733615),
+    ] {
+        let r: Vec<_> = s
+            .entries
+            .iter()
+            .filter(|e| e.side == side && e.excluded.is_empty())
+            .collect();
+        assert_eq!(r.len(), count);
+        assert_eq!(r.iter().map(|e| e.cents).sum::<i64>(), sum);
+    }
+    assert_eq!(
+        s.entries.iter().filter(|e| !e.excluded.is_empty()).count(),
+        100
+    );
+    let invoice = s
+        .entries
+        .iter()
+        .find(|e| e.voucher == std::env::var("JOINT_BATCH_INVOICE").expect("private fixture invoice number"))
+        .unwrap();
+    for dim in ["income", "tax"] {
+        assert!(s.groups.iter().any(|g| g.dimension == dim
+            && g.invoice_ids == vec![invoice.id.clone()]
+            && g.ledger_ids.len() == 2
+            && g.ledger_ids.iter().all(|id| s
+                .entries
+                .iter()
+                .find(|e| e.id == *id)
+                .unwrap()
+                .voucher
+                == "记-0494")));
+    }
+    assert!(s.notices.iter().any(|n| n.contains("记-2029")));
+    println!(
+        "records={} groups={} notices={}",
+        s.entries.len(),
+        s.groups.len(),
+        s.notices.len()
+    );
+    if let Ok(path) = std::env::var("JOINT_REPORT") {
+        std::fs::write(path, serde_json::to_vec(&s).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn template_sign_and_balance_regressions() {
+    let rows = vec![
+        vec![
+            "科目：",
+            "",
+            "600102/主营业务收入/餐饮收入",
+            "2026.09-2026.09",
+        ],
+        vec![
+            "", "", "", "", "期初", "", "", "", "", "", "", "", "", "", "平", "", "",
+        ],
+        vec![
+            "09",
+            "01",
+            "记-1",
+            "记-1",
+            "应收测试大学-食堂",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "100.00",
+            "",
+            "",
+            "贷",
+            "100.00",
+            "100.00",
+        ],
+        vec![
+            "09",
+            "02",
+            "记-2",
+            "记-2",
+            "应收测试大学-食堂红冲",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "- 20.00",
+            "",
+            "",
+            "贷",
+            "80.00",
+            "80.00",
+        ],
+        vec![
+            "09",
+            "03",
+            "记-3",
+            "记-3",
+            "应收测试大学-冲减收入",
+            "",
+            "",
+            "10.00",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "贷",
+            "70.00",
+            "70.00",
+        ],
+        vec![
+            "",
+            "",
+            "",
+            "",
+            "本月合计",
+            "",
+            "",
+            "10.00",
+            "",
+            "",
+            "",
+            "80.00",
+        ],
+    ];
+    let mut w = WorkbookSnapshot {
+        filename: "fixture.xls".into(),
+        sha256: "0123456789abcdef0123".into(),
+        sheets: vec![source_workbook::SheetSnapshot {
+            name: "明细".into(),
+            row_start: 1,
+            column_start: 1,
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().map(str::to_string).collect())
+                .collect(),
+        }],
+    };
+    let (rows, info) = parse(&w, "income").unwrap();
+    assert_eq!(info.cents, 7000);
+    assert_eq!(
+        rows.iter().map(|e| e.cents).collect::<Vec<_>>(),
+        vec![10000, -2000, -1000]
+    );
+    w.sheets[0].rows[3][15] = "81".into();
+    assert!(parse(&w, "income").unwrap_err().contains("余额"));
+}
+#[test]
+fn zero_vat_and_tax_only_cannot_claim_revenue() {
+    let s = session(vec![e("i", "invoice", 100, 0), e("t", "tax", 0, 0)]);
+    assert!(check(&s, &group("tax", &["i"], &["t"])).is_err());
+}
+#[test]
+fn explicit_red_reference_preserves_source_rows() {
+    let mut red = e("r", "invoice", -100, -6);
+    red.red_ref = "i".into();
+    let mut s = session(vec![e("i", "invoice", 100, 6), red]);
+    local_rules::apply(&mut s);
+    assert_eq!(s.entries.len(), 2);
+    assert_eq!(s.groups.len(),2);
+    assert!(s.groups.iter().all(|g|g.origin=="invoice_offset" && g.ledger_ids.is_empty()));
+}
+
+#[test]
+fn local_rerun_preserves_manual_confirmation_and_source_facts() {
+    let mut s=session(vec![e("i1","invoice",100,6),e("i2","invoice",200,12),e("b1","income",100,0),e("b2","income",200,0)]);
+    let mut manual=group("income",&["i1"],&["b1"]);manual.status="confirmed".into();manual.origin="manual".into();manual.id="manual-kept".into();s.groups.push(manual);
+    let before=serde_json::to_value(&s.entries).unwrap();
+    rerun_local(&mut s);
+    assert_eq!(s.groups.iter().filter(|g|g.id=="manual-kept").count(),1);
+    assert_eq!(s.groups.iter().filter(|g|g.status=="confirmed").count(),2);
+    assert_eq!(serde_json::to_value(&s.entries).unwrap(),before);
+    rerun_local(&mut s);
+    assert_eq!(s.groups.len(),2);
+    assert_eq!(s.groups.iter().flat_map(|g|&g.invoice_ids).collect::<HashSet<_>>().len(),2);
+}
