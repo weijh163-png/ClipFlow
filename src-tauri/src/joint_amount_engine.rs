@@ -17,7 +17,12 @@ fn affinity(a:&str,b:&str)->i32 {
     }0
 }
 fn score(s:&Review,a:&Unit,b:&Unit)->i32 {
-    a.rows.iter().map(|i| b.rows.iter().map(|j| {let x=&s.entries[*i];let y=&s.entries[*j];affinity(&x.party,&y.party).max(if !x.party.is_empty() && name(&y.summary).contains(&name(&x.party)){2}else{0})}).max().unwrap_or(0)).sum()
+    a.rows.iter().map(|i| b.rows.iter().map(|j| {let x=&s.entries[*i];let y=&s.entries[*j];let rank=affinity(&x.party,&y.party).max(if !x.party.is_empty() && name(&y.summary).contains(&name(&x.party)){2}else{0});
+        let invoice=if x.side=="invoice"{x}else{y};
+        // Prefer the red invoice whose original blue is outside this import;
+        // an in-file red/blue pair can still explain itself without a ledger row.
+        rank*2+i32::from(invoice.side=="invoice"&&invoice.cents<0&&!invoice.red_ref.is_empty()&&!s.entries.iter().any(|e|e.side=="invoice"&&e.voucher==invoice.red_ref))
+    }).max().unwrap_or(0)).sum()
 }
 // Project hints rank exact amount candidates; they never gate the later amount-only pass.
 fn project(e:&Entry)->String { name(e.project.split(['（','(']).next().unwrap_or("")).trim_end_matches("餐厅").trim_end_matches("食堂").to_string() }
@@ -100,6 +105,30 @@ fn one_many(s:&mut Review,d:&str,iv:&[Unit],bk:&[Unit],reverse:bool,budget:&mut 
         if let Some(u)=found {if reverse{admit(s,d,t,&u,stage);}else{admit(s,d,&u,t,stage);}}
     }
 }
+// Resolve equally valid amount equations using business evidence before the
+// unrestricted pass. A longer coherent batch must beat a shorter cross-project
+// coincidence. This preference never prevents the final amount-only search.
+fn coherent(s:&Review,a:&Unit,b:&Unit)->bool {
+    a.rows.iter().all(|i|b.rows.iter().any(|j|{
+        let x=&s.entries[*i];let y=&s.entries[*j];
+        affinity(&x.party,&y.party)>0 || (!project(y).is_empty()&&memo(x).contains(&project(y)))
+            || (!project(x).is_empty()&&memo(y).contains(&project(x)))
+    }))
+}
+fn coherent_combinations(s:&mut Review,d:&str,iv:&[Unit],bk:&[Unit],budget:&mut Search)->bool {
+    let mut limited=false;
+    for reverse in [false,true] {
+        let (targets,source)=if reverse{(iv,bk)}else{(bk,iv)};
+        for t in targets {if !free(s,t,d)||t.cents==0{continue;}
+            let pool:Vec<_>=source.iter().filter(|u|free(s,u,d)&&u.cents.signum()==t.cents.signum()&&coherent(s,u,t)).cloned().collect();
+            let mut local=Search{left:budget.left.min(40_000),limited:false};let allowance=local.left;
+            let mut found=subset(s,&pool,t,&mut local);budget.left-=allowance-local.left;budget.limited|=local.limited;
+            if found.is_none(){let (result,hit)=large_subset(s,&pool,t);found=result;limited|=hit;}
+            if let Some(u)=found {if reverse{admit(s,d,t,&u,"同客商或项目的多凭证金额组合");}else{admit(s,d,&u,t,"整凭证同客商或项目金额组合");}}
+        }
+    }
+    limited
+}
 // Larger one-voucher invoice batches use sparse exact subset sums. Same-sign
 // amounts avoid padding a group with unrelated cancelling red/blue pairs.
 fn large_subset(s:&Review,pool:&[Unit],target:&Unit)->(Option<Unit>,bool) {
@@ -159,39 +188,60 @@ fn pairs(s:&mut Review,d:&str,iv:&[Unit],bk:&[Unit],budget:&mut Search,stage:&st
     }}}
     candidates.sort();for (_,a,b,i,j) in candidates {admit(s,d,&join(&iv,&[i,j]),&join(&bk,&[a,b]),stage);}
 }
+fn ledger_units(s:&Review,dim:&str)->Vec<Unit>{
+        let mut map:BTreeMap<String,Vec<usize>>=BTreeMap::new();for (i,e) in s.entries.iter().enumerate().filter(|(_,e)|e.side==dim && e.excluded.is_empty()){
+            if free(s,&Unit{rows:vec![i],cents:e.cents},dim){map.entry(voucher(e)).or_default().push(i);}
+        }
+        let mut bk:Vec<_>=map.into_values().map(|rows|Unit{cents:rows.iter().map(|i|s.entries[*i].cents).sum(),rows}).collect();bk.sort_by_key(|u|u.rows[0]);bk
+}
 pub(super) fn apply(s:&mut Review) {
     let before=s.groups.len();let mut limited=false;
+    // A recorded negative voucher must get a chance to match its red invoice
+    // before either side is cancelled away. Otherwise a zero monthly net can
+    // hide unrelated positive entries left behind by the cancellation.
+    for dim in ["income","tax"] {
+        offset_ledger_pairs(s,dim,true);
+        let iv:Vec<_>=s.entries.iter().enumerate().filter(|(_,e)|e.side=="invoice"&&e.excluded.is_empty()&&value(e,dim)<0).map(|(i,e)|Unit{rows:vec![i],cents:value(e,dim)}).collect();
+        let bk:Vec<_>=ledger_units(s,dim).into_iter().filter(|u|u.cents<0).collect();
+        let mut budget=Search{left:200_000,limited:false};
+        limited|=coherent_combinations(s,dim,&iv,&bk,&mut budget);
+        singles(s,dim,&iv,&bk,"负数凭证对应红字发票");limited|=budget.limited;
+    }
     offset_invoices(s);
     for dim in ["income","tax"] {
-        offset_ledger_pairs(s,dim);
         let iv:Vec<_>=s.entries.iter().enumerate().filter(|(_,e)|e.side=="invoice" && e.excluded.is_empty() && (dim!="tax"||e.tax!=0)).map(|(i,e)|Unit{rows:vec![i],cents:value(e,dim)}).collect();
-        let mut map:BTreeMap<String,Vec<usize>>=BTreeMap::new();for (i,e) in s.entries.iter().enumerate().filter(|(_,e)|e.side==dim && e.excluded.is_empty()){map.entry(voucher(e)).or_default().push(i);}
-        let mut bk:Vec<_>=map.into_values().map(|rows|Unit{cents:rows.iter().map(|i|s.entries[*i].cents).sum(),rows}).collect();bk.sort_by_key(|u|u.rows[0]);
+        let bk=ledger_units(s,dim);
         let mut budget=Search{left:3_000_000,limited:false};
         if dim=="tax"{reuse_income_for_tax(s,&iv,&bk);}
         limited|=project_batches(s,dim,&iv,&bk);
+        limited|=coherent_combinations(s,dim,&iv,&bk,&mut budget);
         singles(s,dim,&iv,&bk,"整凭证对单票");one_many(s,dim,&iv,&bk,false,&mut budget,"整凭证对多票");limited|=large_vouchers(s,dim,&iv,&bk);one_many(s,dim,&iv,&bk,true,&mut budget,"多凭证对单票");pairs(s,dim,&iv,&bk,&mut budget,"多凭证对多票");
         for whole in &bk {
             let rows:Vec<_>=whole.rows.iter().map(|i|Unit{rows:vec![*i],cents:s.entries[*i].cents}).filter(|u|free(s,u,dim)).collect();if rows.is_empty(){continue;}
             limited|=project_batches(s,dim,&iv,&rows);
+            limited|=coherent_combinations(s,dim,&iv,&rows,&mut budget);
             singles(s,dim,&iv,&rows,"凭证剩余分录对单票");one_many(s,dim,&iv,&rows,false,&mut budget,"凭证剩余分录对多票");limited|=large_vouchers(s,dim,&iv,&rows);one_many(s,dim,&iv,&rows,true,&mut budget,"同凭证剩余分录组合");pairs(s,dim,&iv,&rows,&mut budget,"同凭证剩余分录对多票");
         }
         for whole in &bk {if whole.cents==0 && whole.rows.len()>1 && free(s,whole,dim) {
             let g=Group{id:uuid::Uuid::new_v4().to_string(),dimension:dim.into(),invoice_ids:vec![],ledger_ids:whole.rows.iter().map(|i|s.entries[*i].id.clone()).collect(),status:"confirmed".into(),origin:"ledger_offset".into(),reason:"同月同凭证全部有效分录正负合计为零，账内冲销，无需另外开票；原始行完整保留。".into()};if check_ledger_offset(s,&g).is_ok(){s.groups.push(g);}
-        }}limited|=budget.limited;
+        }}
+        // Cross-voucher reversals are a fallback: signed red/blue invoices may
+        // already explain both ledger entries and must get the first chance.
+        offset_ledger_pairs(s,dim,false);limited|=budget.limited;
     }
-    s.notices.push(format!("本地金额规则：新增自动通过{}组；整凭证优先，等额候选全名/简称对应优先，其余来源顺序分配。名称和日期不阻断金额匹配，可撤销。",s.groups.len()-before));
+    net_remaining_invoices(s);
+    s.notices.push(format!("本地金额规则：新增自动通过{}组；整凭证优先，同客商或项目的完整组合优先于跨项目凑数；先对应负数凭证与红字票，再处理剩余正负抵销。名称和日期不阻断后续金额匹配，可撤销。",s.groups.len()-before));
     if limited{s.notices.push("本地组合搜索达到部分预算：小组合4至6项，整凭证批量同号发票最多96张/80万搜索节点，多对多搜索2个单元对2个单元；单凭证可含多行。未找到的记录完整保留，未将全月总额相同当作逐笔匹配。".into());}
 }
 fn reversal_pair(a:&Entry,b:&Entry)->bool {
     a.cents!=0 && a.cents.checked_add(b.cents)==Some(0) && a.side==b.side && a.excluded.is_empty()&&b.excluded.is_empty()
     && a.account==b.account && (voucher(a)==voucher(b) || (!a.party.is_empty()&&affinity(&a.party,&b.party)>0&&!a.project.is_empty()&&name(&a.project)==name(&b.project)))
 }
-fn offset_ledger_pairs(s:&mut Review,d:&str){
+fn offset_ledger_pairs(s:&mut Review,d:&str,same_voucher_only:bool){
     let mut choices=vec![];
     for (a,x) in s.entries.iter().enumerate().filter(|(_,e)|e.side==d&&e.cents>0&&e.excluded.is_empty()) {
         for (b,y) in s.entries.iter().enumerate().filter(|(_,e)|e.side==d&&e.cents<0&&e.excluded.is_empty()) {
-            if reversal_pair(x,y){choices.push((voucher(x)!=voucher(y),std::cmp::Reverse(affinity(&x.party,&y.party)),a,b));}
+            if reversal_pair(x,y)&&(!same_voucher_only||voucher(x)==voucher(y)){choices.push((voucher(x)!=voucher(y),std::cmp::Reverse(affinity(&x.party,&y.party)),a,b));}
         }
     }
     choices.sort();for (_,_,a,b) in choices {
@@ -219,6 +269,16 @@ pub(super) fn check_offset(s:&Review,g:&Group)->Result<(),String> {
         if s.groups.iter().any(|h|h.id!=g.id&&h.dimension==g.dimension&&h.status=="confirmed"&&h.invoice_ids.contains(id)){return Err("发票已被使用".into());}rows.push(e);
     }
     let blue:Vec<_>=rows.iter().filter(|e|e.cents>0).collect();
+    if g.origin=="invoice_netting" {
+        if rows.len()!=2||blue.len()!=1||rows.iter().map(|e|e.cents).sum::<i64>()!=0||rows.iter().map(|e|e.tax).sum::<i64>()!=0{return Err("剩余票内抵销须两张正负发票金额和税额分别相抵".into());}
+        // The fallback is unambiguous within the unused amount/tax pair. It is
+        // an amount reconciliation, never a fabricated original-invoice link.
+        for row in &rows {
+            let candidates=s.entries.iter().filter(|e|e.side=="invoice"&&e.excluded.is_empty()&&e.cents==row.cents&&e.tax==row.tax&&!s.groups.iter().any(|h|h.id!=g.id&&h.dimension==g.dimension&&h.status=="confirmed"&&h.invoice_ids.contains(&e.id))).count();
+            if candidates!=1{return Err("剩余正负发票存在多个同额候选，保留待核实".into());}
+        }
+        return Ok(());
+    }
     if blue.len()!=1||rows.iter().any(|e|e.cents<=0&&(e.cents==0||e.red_ref!=blue[0].voucher))||rows.iter().map(|e|e.cents).sum::<i64>()!=0||rows.iter().map(|e|e.tax).sum::<i64>()!=0{return Err("缺少明确原票号及价税全额冲销等式".into());}
     Ok(())
 }
@@ -228,6 +288,17 @@ fn offset_invoices(s:&mut Review) {
         let mut ids=vec![blue.id.clone()];ids.extend(entries.iter().filter(|e|e.side=="invoice"&&e.excluded.is_empty()&&e.cents<0&&e.red_ref==blue.voucher).map(|e|e.id.clone()));
         if ids.len()<2{continue;}
         for dim in ["income","tax"] {let g=Group{id:uuid::Uuid::new_v4().to_string(),dimension:dim.into(),invoice_ids:ids.clone(),ledger_ids:vec![],status:"confirmed".into(),origin:"invoice_offset".into(),reason:"原票号明确对应，红蓝发票不含税金额及税额均全额冲销为零；原行保留，无需重复对应账套收入。".into()};if check_offset(s,&g).is_ok(){s.groups.push(g);}}
+    }
+}
+fn net_remaining_invoices(s:&mut Review){
+    let rows=s.entries.clone();
+    for blue in rows.iter().filter(|e|e.side=="invoice"&&e.cents>0&&e.excluded.is_empty()) {
+        for red in rows.iter().filter(|e|e.side=="invoice"&&e.cents==-blue.cents&&e.tax==-blue.tax&&e.excluded.is_empty()) {
+            for d in ["income","tax"] {
+                let g=Group{id:uuid::Uuid::new_v4().to_string(),dimension:d.into(),invoice_ids:vec![blue.id.clone(),red.id.clone()],ledger_ids:vec![],status:"confirmed".into(),origin:"invoice_netting".into(),reason:"本期剩余发票仅有这一对正负同额候选，不含税金额、税额分别相抵为零，按金额口径通过。此组为票内金额抵销，不认定两票存在直接红冲关系；原蓝票号码、购方和原始行完整保留。".into()};
+                if check_offset(s,&g).is_ok(){s.groups.push(g);}
+            }
+        }
     }
 }
 #[derive(Clone,Debug,Serialize,Deserialize,Default)]
@@ -261,7 +332,7 @@ mod tests {
         let mut b=e("b","income",100,0);b.party.clear();let mut s=session(vec![e("i","invoice",100,0),b]);apply(&mut s);assert_eq!(s.groups.len(),1);
     }
     #[test] fn signed_red_blue_and_zero_net_voucher_keep_source_facts(){
-        let mut i=e("i","invoice",100,6);i.cells.push("全额冲红".into());let red=e("r","invoice",-100,-6);let mut a=e("a","income",100,0);a.voucher="v".into();let mut b=e("b","income",-100,0);b.voucher="v".into();let mut s=session(vec![i,red,a,b]);let before=serde_json::to_value(&s.entries).unwrap();apply(&mut s);assert_eq!(s.groups.len(),1);assert_eq!(s.groups[0].origin,"ledger_offset");assert_eq!(s.groups[0].ledger_ids.len(),2);assert_eq!(before,serde_json::to_value(&s.entries).unwrap());
+        let mut i=e("i","invoice",100,6);i.cells.push("全额冲红".into());let red=e("r","invoice",-100,-6);let mut a=e("a","income",100,0);a.voucher="v".into();let mut b=e("b","income",-100,0);b.voucher="v".into();let mut s=session(vec![i,red,a,b]);let before=serde_json::to_value(&s.entries).unwrap();apply(&mut s);assert_eq!(s.groups[0].origin,"ledger_offset");assert_eq!(s.groups[0].ledger_ids.len(),2);assert_eq!(s.groups.iter().filter(|g|g.origin=="invoice_netting").count(),2);assert!(!s.groups.iter().any(|g|g.origin=="invoice_offset"));assert_eq!(before,serde_json::to_value(&s.entries).unwrap());
     }
     #[test] fn voucher_scope_and_bounded_search(){
         let mut a=e("a","income",60,0);a.voucher="v".into();let mut b=a.clone();b.id="b".into();b.date="2026-08-01".into();assert_ne!(voucher(&a),voucher(&b));let s=session(vec![e("i","invoice",100,0)]);let u=Unit{rows:vec![0],cents:100};let mut budget=Search{left:0,limited:false};assert!(subset(&s,&[u.clone()],&u,&mut budget).is_none());assert!(budget.limited);
@@ -300,5 +371,31 @@ mod tests {
         let before=serde_json::to_value(&s.entries).unwrap();let result=search_invoices(&s,"income",&["b".into()],&["i1".into(),"i2".into()]).unwrap();
         assert_eq!(result["invoice_cents"],100);assert_eq!(result["invoice_ids"].as_array().unwrap().len(),2);assert_eq!(before,serde_json::to_value(&s.entries).unwrap());assert!(s.groups.is_empty());
         assert!(search_invoices(&s,"income",&["i1".into()],&[]).is_err());apply(&mut s);assert!(search_invoices(&s,"income",&["b".into()],&[]).is_err());
+    }
+    #[test] fn longer_coherent_voucher_batch_beats_shorter_foreign_amount_equation(){
+        let mut rows=vec![];
+        for (id,amount,party) in [("x1",1300,"甲大学"),("x2",310,"甲大学"),("x3",200,"甲大学"),("x4",310,"甲大学"),("trap",1500,"乙大学"),("b",2120,"甲大学"),("other",1500,"乙大学")] {
+            let mut r=e(id,if id=="b"||id=="other"{"income"}else{"invoice"},amount,0);r.party=party.into();r.project.clear();rows.push(r);
+        }
+        let mut s=session(rows);apply(&mut s);
+        let batch=s.groups.iter().find(|g|g.ledger_ids==vec!["b"]).unwrap();assert_eq!(batch.invoice_ids.len(),4);assert!(!batch.invoice_ids.contains(&"trap".into()));
+        assert!(s.groups.iter().any(|g|g.ledger_ids==vec!["other"]&&g.invoice_ids==vec!["trap"]));
+    }
+    #[test] fn negative_vouchers_match_red_invoice_before_unrelated_positive_padding(){
+        let mut rows=vec![e("red","invoice",-1475,0),e("other-invoice","invoice",250,0),e("b1","income",-1225,0),e("b2","income",-250,0),e("other-book","income",250,0)];
+        for r in &mut rows {if r.id.starts_with("other"){r.party="别的大学".into();r.project="别处食堂".into();}}
+        let mut s=session(rows);apply(&mut s);let g=s.groups.iter().find(|g|g.invoice_ids==vec!["red"]).unwrap();assert_eq!(g.ledger_ids.len(),2);assert!(!g.invoice_ids.contains(&"other-invoice".into()));
+    }
+    #[test] fn signed_invoice_matches_come_before_cross_voucher_ledger_offsets(){
+        let mut red=e("red","invoice",-2700,-162);red.red_ref="outside-month".into();
+        let mut s=session(vec![e("blue","invoice",2700,162),red,e("plus","income",2700,0),e("minus","income",-2700,0)]);apply(&mut s);
+        assert!(s.groups.iter().any(|g|g.invoice_ids==vec!["red"]&&g.ledger_ids==vec!["minus"]));assert!(s.groups.iter().any(|g|g.invoice_ids==vec!["blue"]&&g.ledger_ids==vec!["plus"]));
+        assert!(!s.groups.iter().any(|g|g.origin=="ledger_offset"));
+    }
+    #[test] fn residual_invoice_netting_requires_unique_amount_and_tax_and_keeps_red_reference(){
+        let mut red=e("red","invoice",-500,-30);red.red_ref="prior-month".into();red.party="购方甲".into();let mut blue=e("blue","invoice",500,30);blue.party="购方乙".into();
+        let mut s=session(vec![blue.clone(),red.clone()]);let before=serde_json::to_value(&s.entries).unwrap();apply(&mut s);assert_eq!(s.groups.len(),2);assert!(s.groups.iter().all(|g|g.origin=="invoice_netting"));assert_eq!(before,serde_json::to_value(&s.entries).unwrap());
+        let mut other=blue.clone();other.id="duplicate".into();let mut duplicate=session(vec![blue.clone(),red.clone(),other]);apply(&mut duplicate);assert!(duplicate.groups.is_empty());
+        blue.tax=29;let mut unequal=session(vec![blue,red]);apply(&mut unequal);assert!(unequal.groups.is_empty());
     }
 }

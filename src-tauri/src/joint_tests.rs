@@ -182,7 +182,12 @@ fn real_four_workbooks() {
                 .voucher
                 == "记-0494")));
     }
-    assert!(s.notices.iter().any(|n| n.contains("记-2029")));
+    // This export omits one revenue account row present in the pasted version.
+    // Assert the actual residual, not incidental wording in an import notice.
+    let unused:Vec<_>=s.entries.iter().filter(|e|e.excluded.is_empty()&&(e.side=="invoice"||e.side=="income")&&!s.groups.iter().any(|g|g.dimension=="income"&&g.status=="confirmed"&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id)))).collect();
+    assert_eq!(unused.len(),1);
+    assert_eq!(unused[0].side,"invoice");
+    assert_eq!(unused[0].cents,4423896);
     println!(
         "records={} groups={} notices={}",
         s.entries.len(),

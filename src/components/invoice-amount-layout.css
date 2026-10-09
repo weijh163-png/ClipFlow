@@ -3,3 +3,5 @@
 @media(max-width:1000px){.amount-pending-grid{grid-template-columns:1fr}.amount-scroll{max-height:450px}.amount-heading h1{font-size:21px}.amount-review{padding:12px}}@media(max-width:650px){.amount-stats,.amount-file-grid{grid-template-columns:1fr}.amount-toolbar,.amount-section-heading{align-items:flex-start;flex-direction:column}.amount-section-heading input{width:100%;box-sizing:border-box}}
 .amount-import:not([open]){padding:3px 0;background:transparent;border:0;margin:0 0 6px}.amount-heading{margin-bottom:10px}.amount-section-heading{margin-top:16px}.amount-review{font-size:15px}.amount-review.joint-review-large{font-size:17px}
 .amount-pending-grid.amount-single{grid-template-columns:1fr}
+
+.amount-scope{font-size:.82em;color:#728299;margin:10px 2px 0;font-variant-numeric:tabular-nums}

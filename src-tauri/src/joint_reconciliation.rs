@@ -506,7 +506,7 @@ pub(super) fn prepare(
     Ok(s)
 }
 pub(super) fn check(s: &Review, g: &Group) -> Result<(), String> {
-    if g.origin=="invoice_offset" {return local_rules::check_offset(s,g);}
+    if matches!(g.origin.as_str(),"invoice_offset"|"invoice_netting") {return local_rules::check_offset(s,g);}
     if g.origin=="ledger_offset" {return local_rules::check_ledger_offset(s,g);}
     if !matches!(g.dimension.as_str(), "income" | "tax")
         || g.invoice_ids.is_empty()
@@ -592,7 +592,7 @@ fn load(c: &Connection, id: &str) -> Result<Review, String> {
     serde_json::from_str(&body).map_err(|e| e.to_string())
 }
 fn rerun_local(s:&mut Review) {
-    s.groups.retain(|g|g.status=="confirmed" && !matches!(g.origin.as_str(),"local_auto"|"local"|"invoice_offset"|"ledger_offset"));
+    s.groups.retain(|g|g.status=="confirmed" && !matches!(g.origin.as_str(),"local_auto"|"local"|"invoice_offset"|"invoice_netting"|"ledger_offset"));
     s.subjects.clear();
     s.notices.retain(|n|!n.starts_with("本地凭证规则") && !n.starts_with("本地金额规则") && !n.starts_with("本地组合搜索"));
     local_rules::apply(s);

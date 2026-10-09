@@ -92,7 +92,10 @@ async fn request_compact(
     if config.api_key.trim().is_empty() {
         return Err("请先在软件AI设置中配置支持工具调用的模型".into());
     }
-    let payload=compact_payload(s);
+    let mut payload=compact_payload(s);
+    // Keep one decoded copy at the end of the full evidence, where the model
+    // can act on it directly. Original cells and all normalized rows remain.
+    let remaining=payload.as_object_mut().unwrap().remove("remaining_records").unwrap();
     let mut messages = vec![
         json!({"role":"system","content":format!("{SYSTEM}\nentry_text_columns指定的列使用original_excel.cell_dictionary零起始索引，必须先查字典还原完整原文；其他列保持原值。同一字典也用于原表单元格，无损保留全部数据。日期、凭证号、借贷原列等已完整保留在原表中，按来源行读取；read_rows可返回完整规范字段。entries和groups使用二维数组，分别按entry_columns、group_columns解释每一列；所有金额是整数分，file_index对应files。original_excel包含全部工作表的所有原始行，rows中整数是cell_dictionary的零起始索引，解码后为原始单元格值。row_start和column_start是一开始的原表坐标。原始单元格也可通过read_rows按记录ID读取，每次最多20条。复核可疑解析与匹配时调用；不得声称检查了未读取的原表单元格。最终issues说明复核范围及不确定项。重要：输入groups已由本地按整数分计算且通过金额校验，不要对已有候选重复调用check_group。你的任务是按凭证优先和金额口径复核，选择互不占用、记录数较少的等额组合，不要枚举把无关红冲零额对添加到其他业务的组合。只有status=suggested的候选调用review_candidates；confirmed组不得返回G编号。已核实候选优先调用review_candidates批量返回G编号及待核实编号；也可用最终accepted_group_ids数组返回G编号，既不用重写IDs，也不用逐条调用工具。不要机械接受所有候选。只对新发现的组合调用工具或返回groups。最终格式必须是{{\"complete\":true,\"accepted_group_ids\":[\"G0001\"],\"deferred_group_ids\":[],\"groups\":[],\"issues\":[]}}。同额多解按固定来源顺序选取一组即可，不要因客商不同或日期滞后而搁置等额组合。输入每一个suggested候选都必须在accepted_group_ids或deferred_group_ids中出现一次，后者表示错误/重复/证据不足暂不采纳；全部候选应覆盖收入和税额两个维度。不得只返回前几笔示例后宣称完成。")}),
         json!({"role":"user","content":payload.to_string()}),
@@ -100,7 +103,7 @@ async fn request_compact(
     let mut submitted:Vec<Proposed> = Vec::new();
     messages.push(json!({"role":"user","content":"remaining_records 已解码展示各维度的全部剩余行，完整原表仍在 original_excel。先按项目备注辨认同一凭证对应的整批发票，允许不同购方。调用 search_combinations 让程序搜索和精确计算多票组合，可用 invoice_ids 限定有项目依据的发票池，再用 submit_groups 提交返回的真实记录 ID。绝不可用合计数字替代记录 ID；不得虚构、修改或重复使用记录。"}));
     let candidates:Vec<_>=s.groups.iter().filter(|g|g.status=="suggested").map(|g|&g.id).collect();
-    messages.push(json!({"role":"user","content":json!({"task":"这是本轮需要实际解决的剩余记录，按表内真实ID调用计算工具。已confirmed组不用返回。最终每条未核对的账套记录应匹配或在issues中写明其ID及具体未匹配原因，不能遗漏后返回complete=true。","reviewable_candidate_ids":candidates,"remaining_records":payload["remaining_records"]}).to_string()}));
+    messages.push(json!({"role":"user","content":json!({"task":"这是本轮需要实际解决的剩余记录。先调用search_combinations核算剩余账套与同项目发票，不要心算或复述已通过组。已confirmed组不用返回。最终每条未核对的账套记录应匹配或在issues中写明其ID及具体未匹配原因，不能遗漏后返回complete=true。工具提交成功的组无需重写，最终issues只写差异与复核范围，保持简短。","reviewable_candidate_ids":candidates,"remaining_records":remaining}).to_string()}));
     let mut accepted_candidates=HashSet::<String>::new();
     let mut deferred_candidates=HashSet::<String>::new();
     let mut format_repairs=0;
@@ -114,7 +117,7 @@ async fn request_compact(
         {
             return Err("完整上下文超过2.5MB，请分主体导入；未静默截断".into());
         }
-        let mut body = json!({"model":config.model,"temperature":0,"max_tokens":8192,"response_format":{"type":"json_object"},"messages":messages,"tools":[{"type":"function","function":{"name":"check_group","description":"精确计算并校验收入或税额组合。仅检查，不核销。","parameters":{"type":"object","properties":{"dimension":{"type":"string","enum":["income","tax"]},"invoice_ids":{"type":"array","items":{"type":"string"}},"ledger_ids":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}},"required":["dimension","invoice_ids","ledger_ids","reason"]}}},{"type":"function","function":{"name":"read_rows","description":"按原始ID读取交易原始单元格，每次最多20条，不读外部路径。","parameters":{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"},"maxItems":20}},"required":["ids"]}}}],"tool_choice":"auto"});
+        let mut body = json!({"model":config.model,"temperature":0,"max_tokens":16384,"response_format":{"type":"json_object"},"messages":messages,"tools":[{"type":"function","function":{"name":"check_group","description":"精确计算并校验收入或税额组合。仅检查，不核销。","parameters":{"type":"object","properties":{"dimension":{"type":"string","enum":["income","tax"]},"invoice_ids":{"type":"array","items":{"type":"string"}},"ledger_ids":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}},"required":["dimension","invoice_ids","ledger_ids","reason"]}}},{"type":"function","function":{"name":"read_rows","description":"按原始ID读取交易原始单元格，每次最多20条，不读外部路径。","parameters":{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"},"maxItems":20}},"required":["ids"]}}}],"tool_choice":"auto"});
         body["tools"].as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"read_original","description":"读取原工作簿任意连续行，供表头、漏行和结转复核，最多20行。","parameters":{"type":"object","properties":{"workbook":{"type":"integer"},"sheet":{"type":"string"},"start_row":{"type":"integer"},"count":{"type":"integer"}},"required":["workbook","sheet","start_row","count"]}}}));
         body["tools"].as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"search_combinations","description":"以整数分搜索指定账套行对应的一张或多张发票；可给发票候选池，不会修改或核销记录。","parameters":{"type":"object","properties":{"dimension":{"type":"string","enum":["income","tax"]},"ledger_ids":{"type":"array","items":{"type":"string"},"maxItems":200},"invoice_ids":{"type":"array","items":{"type":"string"},"maxItems":200}},"required":["dimension","ledger_ids","invoice_ids"]}}}));
         body["tools"].as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"read_groups","description":"读取已有分组的完整计算理由、记录ID及状态，每次最多20组。","parameters":{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"},"maxItems":20}},"required":["ids"]}}}));
