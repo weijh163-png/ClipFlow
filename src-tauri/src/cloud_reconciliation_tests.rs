@@ -1,5 +1,32 @@
 use super::*;
 
+#[tokio::test] async fn bank_chunks_preserve_cross_boundary_match_and_partial_completion(){
+    use crate::ai_batch::test_http;
+    for fail_later in [false,true]{
+        let mut s=session();s.book=vec![source("B1",10000)];s.bank=(0..610).map(|i|source(&format!("F{i}"),777777)).collect();
+        let mut last=source("KLAST",10000);last.date="2026-06-01".into();s.bank.push(last);
+        let before=serde_json::to_value((&s.book,&s.bank)).unwrap();
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();listener.set_nonblocking(true).unwrap();let address=listener.local_addr().unwrap();
+        let done=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let stop=done.clone();
+        let server=std::thread::spawn(move||{let mut requests=0;let mut coverage=HashSet::new();while !stop.load(std::sync::atomic::Ordering::Relaxed){
+            let (mut stream,_)=match listener.accept(){Ok(s)=>s,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{std::thread::sleep(std::time::Duration::from_millis(5));continue;},Err(e)=>panic!("{e}")};
+            let body=test_http::read(&mut stream);let p:serde_json::Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert!(p.to_string().len()<=160000);assert!(p["scope_ids"].as_array().unwrap().len()<=500);
+            for id in p["scope_ids"].as_array().unwrap(){coverage.insert(id.as_str().unwrap().to_string());}
+            if requests==0{assert!(!p["scope_ids"].as_array().unwrap().contains(&serde_json::json!("KLAST")));}
+            let response=if fail_later&&requests>0{serde_json::json!({"error":{"message":"simulated unavailable"}})}else{
+                serde_json::json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":serde_json::json!({"dataset_id":"fingerprint","book_count":1,"bank_count":611,"matches":[{"book_ids":["B1"],"bank_ids":["KLAST"],"confidence":0.99,"reason":"相同项目跨片跨月精确相等"}],"flagged_local_match_ids":[],"parse_findings":[],"issues":[]}).to_string()}}]})
+            };requests+=1;test_http::write(&mut stream,response);
+        }coverage});
+        let config=deepseek_client::AIConfig{provider:"mock".into(),api_key:format!("synthetic-{fail_later}"),base_url:format!("http://{address}"),model:"mock".into()};
+        let p=build_payload(&s,&[]);let result=review_tools::request(&config,&mut s,p,|_|{}).await;
+        done.store(true,std::sync::atomic::Ordering::Relaxed);let coverage=server.join().unwrap();let r=result.unwrap();assert_eq!(r.matches.len(),1);assert_eq!(r.matches[0].bank_ids,vec!["KLAST"]);
+        assert_eq!(s.tool_audit.last().unwrap()["complete"],!fail_later);
+        if fail_later{assert!(s.sent_book+s.sent_bank<612);}else{assert_eq!(s.sent_book+s.sent_bank,612);assert_eq!(coverage.len(),612);}
+        assert_eq!(before,serde_json::to_value((&s.book,&s.bank)).unwrap());
+    }
+}
+
 fn source(id: &str, cents: i64) -> SourceRecord {
     SourceRecord {
         id: id.into(),
@@ -544,7 +571,7 @@ async fn mock_budget_provider(stalled: bool) {
         .await
         .unwrap();
     server.join().unwrap();
-    assert_eq!(s.tool_audit.iter().filter(|a|a["name"]!="rejected_final").count(), if stalled {7} else {24});
+    assert_eq!(s.tool_audit.iter().filter(|a|a.get("name").is_some()&&a["name"]!="rejected_final").count(), if stalled {7} else {24});
     apply_response(&mut s, result).unwrap();
     assert!(envelope(&s).cloud.decisions[0].equation.contains("100.00"));
 }
@@ -881,12 +908,12 @@ async fn live_full_pasted_yonyou_cloud() {
         for (key,value) in payload.as_object().unwrap(){println!("FIELD {} bytes={}",key,value.to_string().len());}
         std::fs::write(std::env::var("RECON_CLOUD_RESULT").unwrap(),serde_json::to_vec(&payload).unwrap()).unwrap();return;
     }
-    let response=tokio::time::timeout(std::time::Duration::from_secs(600),review_tools::request(&config,&mut s,payload,|m|println!("{m}"))).await.unwrap();
+    let response=tokio::time::timeout(std::time::Duration::from_secs(3600),review_tools::request(&config,&mut s,payload,|m|println!("{m}"))).await.unwrap();
     if let Err(ref e)=response {if let Ok(path)=std::env::var("RECON_CLOUD_RESULT"){std::fs::write(path,serde_json::to_vec_pretty(&serde_json::json!({"error":e,"tool_audit":s.tool_audit})).unwrap()).unwrap();}}
     let response=response.unwrap();
-    s.sent_book=s.book.len();s.sent_bank=s.bank.len();
     apply_response(&mut s,response).unwrap();let result=envelope(&s);
     println!("PASTED BANK CLOUD completed applied={} pending={} flagged={} parse_findings={} tools={}",result.cloud.applied_groups,result.cloud.pending_groups,result.cloud.flagged_local_groups,s.parse_findings.len(),s.tool_audit.len());
     if let Ok(path)=std::env::var("RECON_CLOUD_RESULT"){std::fs::write(&path,serde_json::to_vec_pretty(&result).unwrap()).unwrap();std::fs::write(format!("{path}.session.json"),serde_json::to_vec(&s).unwrap()).unwrap();}
+    assert_eq!(s.sent_book,s.book.len());assert_eq!(s.sent_bank,s.bank.len());
     assert!(!s.decisions.is_empty());
 }

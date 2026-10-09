@@ -76,14 +76,14 @@ pub fn load_ai_config() -> AIConfig {
     let mut config:AIConfig=std::fs::read_to_string(config_path()).ok().and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_default();
     // Legacy DeepSeek settings are restricted to Flash as well.
     if config.provider=="deepseek" { config.model="deepseek-flash".into();config.base_url="https://api.deepseek.com".into(); }
-    if config.provider=="openrouter" {config.model=crate::ai_provider::DEFAULT_FREE_MODEL.into();config.base_url="https://openrouter.ai/api/v1".into();}
+    if config.provider=="openrouter" {if !crate::ai_provider::valid_selection(&config.model){config.model=crate::ai_provider::DEFAULT_FREE_MODEL.into();}config.base_url="https://openrouter.ai/api/v1".into();}
     config
 }
 
 pub fn load_provider_config(provider:&str)->Result<AIConfig,String> {
     let mut config=crate::ai_provider::preset(provider)?;
     let path=config_path().with_file_name(format!("ai_profile_{provider}.json"));
-    if let Some(saved)=std::fs::read_to_string(path).ok().and_then(|s|serde_json::from_str::<AIConfig>(&s).ok()) {config.api_key=saved.api_key;}
+    if let Some(saved)=std::fs::read_to_string(path).ok().and_then(|s|serde_json::from_str::<AIConfig>(&s).ok()) {config.api_key=saved.api_key;if provider=="openrouter" && crate::ai_provider::valid_selection(&saved.model){config.model=saved.model;}}
     Ok(config)
 }
 
@@ -238,26 +238,8 @@ async fn call_api(config: &AIConfig, prompt: &str) -> Result<String, String> {
         "response_format": { "type": "json_object" }
     });
 
-    let response = crate::ai_provider::send_chat(config,body,90).await?;
-
-    let status = response.status();
-    crate::ai_db::log("INFO", "deepseek", &format!("status={}", status));
-
-    if !status.is_success() {
-        let body_text = response.text().await.unwrap_or_default();
-        crate::ai_db::log("ERROR", "deepseek", &format!("http_error: status={}, body={}", status, &body_text[..body_text.len().min(500)]));
-        return Err(format!("DeepSeek API 返回错误 {}: {}", status, body_text));
-    }
-
-    let resp_text = response.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
-    crate::ai_db::log("INFO", "deepseek", &format!("response_size={}", resp_text.len()));
-
-    let resp: ChatResponse = serde_json::from_str(&resp_text)
-        .map_err(|e| {
-            crate::ai_db::log("ERROR", "deepseek", &format!("serde_error: {}", e));
-            format!("解析 DeepSeek 响应失败: {}", e)
-        })?;
-
+    let envelope=crate::ai_provider::chat(config,body,90).await?;
+    let resp:ChatResponse=serde_json::from_value(envelope).map_err(|_|"AI匹配响应格式无效")?;
     let content = resp.choices
         .first()
         .map(|c| c.message.content.clone())
@@ -383,48 +365,9 @@ pub async fn test_connection(config: &AIConfig) -> TestConnectionResult {
     });
 
     let start = std::time::Instant::now();
-    let response = match crate::ai_provider::send_chat(config,body,90).await {
-        Ok(r) => r,
-        Err(e) => {
-            return TestConnectionResult {
-                success: false,
-                model: None,
-                latency_ms: None,
-                error: Some(format!("请求失败: {}", e)),
-            };
-        }
-    };
-
-    let latency = start.elapsed().as_millis() as u64;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body_text = response.text().await.unwrap_or_default();
-        return TestConnectionResult {
-            success: false,
-            model: None,
-            latency_ms: Some(latency),
-            error: Some(format!("HTTP {}: {}", status, body_text)),
-        };
-    }
-
-let resp: Result<ChatResponse, _> = response.json().await;
-    match resp {
-        Ok(_r) => {
-            let model = config.model.clone();
-            TestConnectionResult {
-                success: true,
-                model: Some(model),
-                latency_ms: Some(latency),
-                error: None,
-            }
-        }
-        Err(e) => TestConnectionResult {
-            success: false,
-            model: None,
-            latency_ms: Some(latency),
-            error: Some(format!("解析响应失败: {}", e)),
-        },
+    match crate::ai_provider::chat(config,body,90).await {
+        Ok(r)=>TestConnectionResult{success:true,model:r["model"].as_str().map(str::to_string),latency_ms:Some(start.elapsed().as_millis() as u64),error:None},
+        Err(error)=>TestConnectionResult{success:false,model:None,latency_ms:Some(start.elapsed().as_millis() as u64),error:Some(error)},
     }
 }
 
@@ -449,7 +392,16 @@ pub fn extract_entities_regex(text: &str) -> Vec<ExtractedEntity> {
     out
 }
 
-pub async fn extract_entities_relations(config: &AIConfig, text: &str) -> Result<ExtractionResult, String> {
+pub async fn extract_entities_relations(config:&AIConfig,text:&str)->Result<ExtractionResult,String>{
+    let mut out=ExtractionResult::default();
+    for chunk in crate::ai_batch::text_chunks(text){
+        let part=extract_entities_chunk(config,chunk).await?;
+        for e in part.entities{if !out.entities.iter().any(|x|x.name==e.name&&x.etype==e.etype){out.entities.push(e);}}
+        for r in part.relations{if !out.relations.iter().any(|x|x.source==r.source&&x.target==r.target&&x.rtype==r.rtype){out.relations.push(r);}}
+    }
+    Ok(out)
+}
+async fn extract_entities_chunk(config: &AIConfig, text: &str) -> Result<ExtractionResult, String> {
     if config.api_key.is_empty() {
         return Ok(ExtractionResult { entities: extract_entities_regex(text), relations: vec![] });
     }
@@ -476,12 +428,8 @@ pub async fn extract_entities_relations(config: &AIConfig, text: &str) -> Result
         "max_tokens": 4096,
         "response_format": { "type": "json_object" }
     });
-    let response = crate::ai_provider::send_chat(config,body,90).await?;
-    if !response.status().is_success() {
-        let t = response.text().await.unwrap_or_default();
-        return Err(format!("抽取 API 错误: {}", &t[..t.len().min(300)]));
-    }
-    let envelope:ChatResponse=response.json().await.map_err(|_|"实体抽取响应无效")?;
+    let value=crate::ai_provider::chat(config,body,90).await?;
+    let envelope:ChatResponse=serde_json::from_value(value).map_err(|_|"实体抽取响应无效")?;
     let resp_text=envelope.choices.first().ok_or("实体抽取无结果")?.message.content.clone();
     let trimmed = resp_text.trim();
     let json_str = if let Some(s) = trimmed.find("```json") {

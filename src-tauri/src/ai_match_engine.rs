@@ -381,55 +381,21 @@ async fn stage_a2_deepseek(
         return (recs, new_used_book, new_used_bank);
     }
 
-    // A2 batch loop: cover large unmatched sets by multiple API calls
-    // (each batch ≤ 100 candidates; at most 3 batches), merging results.
-    let mut combined_book = used_book.clone();
-    let mut combined_bank = used_bank.clone();
-    const MAX_BATCHES: usize = 3;
-    const BATCH_CAP: usize = 100;
-    let mut batch_seq = 0usize;
-    let mut ki = 0usize;
-    let mut valid_total = 0usize;
-    let mut invalid_total = 0usize;
-
-    while batch_seq < MAX_BATCHES && ki < keys.len() {
-        let mut book_limited: Vec<deepseek_client::BookItemBrief> = Vec::new();
-        let mut bank_limited: Vec<deepseek_client::BankItemBrief> = Vec::new();
-        while ki < keys.len() && book_limited.len() < BATCH_CAP && bank_limited.len() < BATCH_CAP {
-            let key = keys[ki];
-            ki += 1;
-            let bpos: Vec<usize> = amount_groups[&key]
-                .iter()
-                .copied()
-                .filter(|&p| !combined_book.contains(&book_filtered[p].0))
-                .take(20)
-                .collect();
-            let kpos: Vec<usize> = bank_groups[&key]
-                .iter()
-                .copied()
-                .filter(|&p| !combined_bank.contains(&bank_filtered[p].0))
-                .take(20)
-                .collect();
-            if bpos.is_empty() || kpos.is_empty() {
-                continue;
-            }
-            for p in bpos {
-                if book_limited.len() < BATCH_CAP {
-                    book_limited.push(book_briefs[p].clone());
-                }
-            }
-            for p in kpos {
-                if bank_limited.len() < BATCH_CAP {
-                    bank_limited.push(bank_briefs[p].clone());
-                }
-            }
-        }
-        if book_limited.is_empty() || bank_limited.is_empty() {
-            break;
-        }
-        batch_seq += 1;
-        ai_db::log("INFO", "a2_match", &format!("deepseek_request: batch={}/{}, book={}, bank={}", batch_seq, MAX_BATCHES, book_limited.len(), bank_limited.len()));
-
+    // All amount-aligned candidates are covered; no three-batch or 20-row truncation.
+    let mut combined_book=used_book.clone();let mut combined_bank=used_bank.clone();
+    let mut batch_seq=0usize;let mut valid_total=0usize;let mut invalid_total=0usize;
+    let mut pairs=Vec::new();
+    for key in keys {
+        let bs=&amount_groups[&key];let ks=&bank_groups[&key];
+        for b in bs.chunks(100){for k in ks.chunks(100){pairs.push((b.to_vec(),k.to_vec()));}}
+    }
+    let count=pairs.len();
+    for (bpos,kpos) in pairs {
+        let book_limited:Vec<_>=bpos.into_iter().filter(|p|!combined_book.contains(&book_filtered[*p].0)).map(|p|book_briefs[p].clone()).collect();
+        let bank_limited:Vec<_>=kpos.into_iter().filter(|p|!combined_bank.contains(&bank_filtered[*p].0)).map(|p|bank_briefs[p].clone()).collect();
+        if book_limited.is_empty()||bank_limited.is_empty(){continue;}
+        batch_seq+=1;
+        ai_db::log("INFO","a2_match",&format!("AI 分片 {batch_seq}/{count}：账套 {}、银行 {}",book_limited.len(),bank_limited.len()));
         let a2_start = std::time::Instant::now();
         match deepseek_client::deepseek_match(&config, &book_limited, &bank_limited).await {
             Ok(results) => {
@@ -442,7 +408,7 @@ async fn stage_a2_deepseek(
                     let book_idx = result.book_index;
 
                     // Validate indices
-                    if bk_idx >= bank.len() || book_idx >= book.len() {
+                    if bk_idx >= bank.len() || book_idx >= book.len() || !bank_limited.iter().any(|r|r.index==bk_idx) || !book_limited.iter().any(|r|r.index==book_idx) {
                         batch_invalid += 1; continue;
                     }
                     if combined_bank.contains(&bk_idx)
@@ -458,7 +424,7 @@ async fn stage_a2_deepseek(
                     if bk.direction != book_item.direction {
                         batch_invalid += 1; continue;
                     }
-                    if (bk.amount - book_item.amount).abs() > 1.0 {
+                    if (bk.amount*100.0).round() as i64 != (book_item.amount*100.0).round() as i64 {
                         batch_invalid += 1; continue;
                     }
 
@@ -467,7 +433,7 @@ async fn stage_a2_deepseek(
                         id,
                         rec_type: "semantic".into(),
                         confidence: result.confidence,
-                        reasoning: format!("DeepSeek: {}", result.reason),
+                        reasoning: format!("AI: {}", result.reason),
                         bank_index: bk_idx,
                         book_indices: vec![book_idx],
                         bank_summary: bk.summary.clone(),

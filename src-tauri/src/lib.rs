@@ -19,6 +19,7 @@ mod joint_reconciliation;
 mod yonyou_paste;
 mod ai_review_budget;
 mod ai_provider;
+mod ai_batch;
 mod focus_guard;
 mod mouse_hook;
 mod edge_auto_hide;

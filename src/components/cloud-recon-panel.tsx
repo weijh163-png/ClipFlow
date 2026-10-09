@@ -57,8 +57,8 @@ export function CloudReconPanel({ report, busy, progress, error, rules, onDecisi
     {busy && <p role="status">{progress || '正在处理，请稍候…'}</p>}
     {error && <p role="alert" style={{ color: '#B91C1C', whiteSpace: 'pre-wrap' }}>{error}</p>}
     {report && <>
-      <p>{report.provider} / {report.model} · {report.status === 'completed' ? '分析完成' : '分析未完成，本地结果保留'}</p>
-      <p>已解析交易：企业 {report.total_book} 条、银行 {report.total_bank} 条；提交交易并收到响应：企业 {report.sent_book} 条、银行 {report.sent_bank} 条。原表读取和计算工具调用 {report.tool_audit?.length || 0} 次。</p>
+      <p>{report.provider} / {report.model} · {report.status === 'completed' ? '分析完成' : report.status === 'partial' ? '部分分片完成，已验证结果保留' : '分析未完成，本地结果保留'}</p>
+      <p>已解析交易：企业 {report.total_book} 条、银行 {report.total_bank} 条；已完成分片覆盖：企业 {report.sent_book} 条、银行 {report.sent_bank} 条。原表读取和计算工具调用 {report.tool_audit?.filter((a: any) => a.name && a.name !== 'rejected_final').length || 0} 次。</p>
       <p>关系适用范围：{report.scope || '旧任务'}。上传包含交易明细及复核读取的原始表格内容。</p>
       {(report.parser_errors?.length > 0 || report.parse_findings?.length > 0) && <div role="alert" style={{ background: '#FEF2F2', color: '#991B1B', padding: 10 }}><b>原表解析待核实：已暂停自动核销及确认，请修复后重新导入。</b>{report.parser_errors?.map((v: string, i: number) => <p key={i}>{v}</p>)}{report.parse_findings?.map((v: any, i: number) => <p key={i}>{v.side === 'book' ? '企业' : '银行'} · {v.sheet} 第{v.row}行：{v.reason}</p>)}</div>}
       <p>已应用 {report.applied_groups} 组 · 待确认 {report.pending_groups} 组 · 原匹配待复核 {report.flagged_local_groups} 组。结果已同步到下方对账统计和未匹配明细。</p>
@@ -85,7 +85,7 @@ export function CloudReconPanel({ report, busy, progress, error, rules, onDecisi
       </details>)}
       {report.issues?.length > 0 && <details style={{ marginTop: 10 }}><summary>云端审阅提示（{report.issues.length}）</summary><ul>{report.issues.map((v: string, i: number) => <li key={i}>{v}</li>)}</ul></details>}
       <details style={{ marginTop: 10 }}><summary>任务追溯</summary><p>任务：{report.session_id}<br />数据指纹：{report.dataset_id}</p></details>
-      {!!report.tool_audit?.length && <details><summary>原表复核与计算记录</summary>{report.tool_audit.map((a: any, i: number) => <p key={i}>{a.name} · {a.success ? '执行成功' : '参数或校验未通过'} · {JSON.stringify(a.arguments)}</p>)}</details>}
+      {!!report.tool_audit?.length && <details><summary>分片、模型与计算记录</summary>{report.tool_audit.map((a: any, i: number) => <p key={i}>{a.event === 'model_response' ? `模型 ${a.model} · 第 ${a.round} 轮` : a.event === 'batch_start' ? `分片 ${a.batch} · ${a.rows} 行 · ${Math.ceil(a.payload_bytes / 1024)} KB` : a.event === 'batch_completed' ? `分片 ${a.batch} 完成 · 累计 ${a.covered} 行` : a.event === 'batch_summary' ? `分片${a.complete ? '全部' : '部分'}完成 · ${a.covered_records}/${a.total_records} 行` : a.event === 'batch_failed' ? `分片 ${a.batch} 未完成：${a.error}` : `${a.name} · ${a.success ? '执行成功' : '参数或校验未通过'} · ${JSON.stringify(a.arguments)}`}</p>)}</details>}
       <LocalLearning key={report.session_id} sessionId={report.session_id} busy={busy} blocked={!!report.parser_errors?.length || !!report.parse_findings?.length} onDecision={onDecision} onSave={onLearnAlias} />
     </>}
     <details style={{ marginTop: 12 }}><summary>已学习规则（{rules.length}）</summary>

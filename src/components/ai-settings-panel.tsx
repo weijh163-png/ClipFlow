@@ -22,7 +22,7 @@ interface AISettingsPanelProps {
 }
 
 export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
-  const [config, setConfig] = useState<AIConfig>({ provider: 'openrouter', api_key: '', base_url: 'https://openrouter.ai/api/v1', model: 'inclusionai/ling-3.1-flash' })
+  const [config, setConfig] = useState<AIConfig>({ provider: 'openrouter', api_key: '', base_url: 'https://openrouter.ai/api/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b:free' })
   const [profiles, setProfiles] = useState<Record<string, AIConfig>>({})
   const [switching, setSwitching] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -91,14 +91,19 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
         <div style={{ padding: '16px 20px' }}>
           <label style={{ display: 'block', fontSize: 14, marginBottom: 8 }}>全软件默认 AI 服务</label>
           <select aria-label="AI 服务商" value={config.provider} disabled={switching || testing || saving} onChange={e => switchProvider(e.target.value)} style={{ width: '100%', padding: 10, fontSize: 14, marginBottom: 12 }}>
-            <option value="openrouter">OpenRouter · Ling 3.1 Flash 零价格（默认）</option>
+            <option value="openrouter">OpenRouter · 免费模型自动切换（默认）</option>
             <option value="deepseek">DeepSeek Flash · 收费备用</option>
           </select>
           <p style={{ fontSize: 13, lineHeight: 1.6, color: '#4B5563', marginBottom: 14 }}>
-            {config.provider === 'openrouter' ? '固定 Ling 3.1 Flash（当前零价格），启用推理；每次校验价格为零和完整数据容量。限流或下架时明确报错，不随机换模型或自动收费。免费服务的长期可用性由供应商决定。' : '仅使用 deepseek-flash，按 DeepSeek 官方价格收费。保存后所有 AI 功能使用此备用服务。'}
+            {config.provider === 'openrouter' ? '优先 Ultra → Lightning → Inkling；不可用时依次切换，最后尝试零价格 Flash。每次核验免费价格并遵循账户隐私设置。仅云端 AI 自动分片，每片最多 500 笔并检查体积；本地核对不分片。' : '仅使用 deepseek-flash，按 DeepSeek 官方价格收费。保存后所有 AI 功能使用此备用服务。'}
           </p>
+          {config.provider === 'openrouter' && <label style={{display:'block',fontSize:13,marginBottom:12}}>模型策略
+            <select aria-label="免费模型策略" value={config.model} disabled={switching || testing || saving} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} style={{width:'100%',padding:10,marginTop:6}}>
+              <option value="nvidia/nemotron-3-ultra-550b-a55b:free">Ultra → Lightning → Inkling → Flash</option>
+              <option value="free-flash-auto">小数据优先 Flash，失败后使用免费队列</option>
+            </select>
+          </label>}
           {[
-            { label: '模型名称', key: 'model', placeholder: 'inclusionai/ling-3.1-flash' },
             { label: 'API 地址', key: 'base_url', placeholder: 'https://api.deepseek.com' },
             { label: 'API Key', key: 'api_key', placeholder: 'sk-...', type: 'password' },
           ].map(field => (
