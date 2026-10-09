@@ -12,6 +12,11 @@ use super::*;
             let (mut stream,_)=match listener.accept(){Ok(s)=>s,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{std::thread::sleep(std::time::Duration::from_millis(5));continue;},Err(e)=>panic!("{e}")};
             let body=test_http::read(&mut stream);let p:serde_json::Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
             assert!(p.to_string().len()<=160000);assert!(p["scope_ids"].as_array().unwrap().len()<=500);
+            assert!(p.get("text_dictionary").is_none());
+            for row in p["book"].as_array().unwrap().iter().chain(p["bank"].as_array().unwrap()) {
+                assert!(row["date"].as_str().unwrap().starts_with("2026-"));
+                assert!(row["original_summary"].is_string());assert!(row["amount_cents"].is_i64());
+            }
             for id in p["scope_ids"].as_array().unwrap(){coverage.insert(id.as_str().unwrap().to_string());}
             if requests==0{assert!(!p["scope_ids"].as_array().unwrap().contains(&serde_json::json!("KLAST")));}
             let response=if fail_later&&requests>0{serde_json::json!({"error":{"message":"simulated unavailable"}})}else{
@@ -916,4 +921,8 @@ async fn live_full_pasted_yonyou_cloud() {
     if let Ok(path)=std::env::var("RECON_CLOUD_RESULT"){std::fs::write(&path,serde_json::to_vec_pretty(&result).unwrap()).unwrap();std::fs::write(format!("{path}.session.json"),serde_json::to_vec(&s).unwrap()).unwrap();}
     assert_eq!(s.sent_book,s.book.len());assert_eq!(s.sent_bank,s.bank.len());
     assert!(!s.decisions.is_empty());
+    assert!(s.parse_findings.is_empty(),"Known-valid source rows must not produce false parsing alarms");
+    for (book,bank) in [(vec!["B000157"],vec!["K000371","K000372"]),(vec!["B000705"],vec!["K001123","K001125"])] {
+        assert!(s.decisions.iter().any(|d|d.status!="invalid"&&d.proposal.book_ids.iter().map(String::as_str).collect::<HashSet<_>>()==book.iter().copied().collect()&&d.proposal.bank_ids.iter().map(String::as_str).collect::<HashSet<_>>()==bank.iter().copied().collect()),"Expected real split missing");
+    }
 }

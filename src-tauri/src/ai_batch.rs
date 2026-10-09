@@ -63,6 +63,7 @@ pub fn text_chunks(text:&str)->Vec<&str> {
     use std::io::{Read,Write};
     use serde_json::Value;
     pub fn read(stream:&mut std::net::TcpStream)->Value{
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
         let mut data=vec![];let mut buf=[0u8;8192];
         loop {let n=stream.read(&mut buf).unwrap();assert!(n>0);data.extend_from_slice(&buf[..n]);if let Some(end)=data.windows(4).position(|b|b==b"\r\n\r\n"){let head=String::from_utf8_lossy(&data[..end]).to_lowercase();let len=head.lines().find_map(|l|l.strip_prefix("content-length:").and_then(|v|v.trim().parse::<usize>().ok())).unwrap();if data.len()>=end+4+len{return serde_json::from_slice(&data[end+4..end+4+len]).unwrap();}}}

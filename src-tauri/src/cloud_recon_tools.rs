@@ -287,6 +287,13 @@ pub async fn request(
         let mut view=working.clone();view.book.retain(|r|scope.contains(&r.id));view.bank.retain(|r|scope.contains(&r.id));
         view.local_pairs.retain(|g|g.book_ids.iter().chain(&g.bank_ids).any(|id|scope.contains(id)));
         let mut part=build_payload(&view,&[]);
+        // Chunking makes literal fields affordable. Numeric dictionary indexes
+        // were mistaken for dates by real providers and produced false findings.
+        for (side,rows) in [("book",&view.book),("bank",&view.bank)] {
+            part[side]=json!(rows.iter().map(|r|json!({"id":r.id,"date":r.date,"amount_cents":r.cents,"direction":r.direction,"original_summary":r.summary,"voucher":r.voucher,"counterparty":r.counterparty,"source_sheet":r.source.as_ref().map(|e|&e.sheet),"source_row":r.source.as_ref().map(|e|e.row)})).collect::<Vec<_>>());
+        }
+        for key in ["text_dictionary","text_columns","text_encoding","columns","direction_basis_dictionary","direction_basis_encoding"]{part.as_object_mut().unwrap().remove(key);}
+        part["record_format"]=json!("book/bank为具名字段对象。日期、摘要、客商、凭证均是完整原文，不含字典索引。amount_cents是整数分，source_row为真实Excel行号；原始单元格及方向依据见source_evidence/source_schemas。");
         part["book_count"]=json!(s.book.len());part["bank_count"]=json!(s.bank.len());
         // A local pair may cross this transport boundary. Validate it against
         // the complete immutable source, never against the subset view.
