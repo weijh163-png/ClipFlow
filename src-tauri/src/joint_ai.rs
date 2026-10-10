@@ -42,11 +42,38 @@ fn original_payload(s: &Review) -> Value {
     }).collect();
     json!({"cell_dictionary":dictionary,"workbooks":books})
 }
+fn remaining_dimensions<'a>(s:&'a Review,e:&Entry)->Vec<&'static str> {
+    if !e.excluded.is_empty(){return vec![];}
+    ["income","tax"].into_iter().filter(|d|
+        s.entries.iter().any(|x|x.side==*d) && (e.side==*d||e.side=="invoice") &&
+        !(*d=="tax"&&e.side=="invoice"&&e.tax==0) &&
+        !s.groups.iter().any(|g|g.status=="confirmed"&&g.dimension==*d&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id)))
+    ).collect()
+}
+fn uncovered_records(s:&Review,scope:&HashSet<String>,accepted:&HashSet<String>,proposed:&[Proposed],issues:&[String])->Vec<String>{
+    s.entries.iter().filter(|e|scope.contains(&e.id)).flat_map(|e|remaining_dimensions(s,e).into_iter().filter(|d|
+        !s.groups.iter().any(|g|g.dimension==*d&&accepted.contains(&g.id)&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id))) &&
+        !proposed.iter().any(|g|g.dimension==*d&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id))) &&
+        !issues.iter().any(|issue|mentions_id(issue,&e.id))
+    ).map(|d|format!("{} ({d})",e.id)).collect::<Vec<_>>()).collect()
+}
+fn mentions_id(text:&str,id:&str)->bool {
+    if id.is_empty(){return false;}
+    let word=|c:char|c.is_alphanumeric()||c=='_';
+    text.match_indices(id).any(|(start,_)|!text[..start].chars().next_back().is_some_and(word)&&!text[start+id.len()..].chars().next().is_some_and(word))
+}
+fn source_label(e:&Entry)->String {format!("{}{}（{}第{}行）",if e.side=="invoice"{"发票号 "}else{"凭证号 "},if e.voucher.is_empty(){"原表未提供"}else{&e.voucher},e.sheet,e.row)}
 fn chunk_payload(s:&Review,scope:&HashSet<String>)->Value {
     let mut view=s.clone();view.originals.clear();view.notices.clear();view.ai_audit.clear();
     view.entries.retain(|e|scope.contains(&e.id));
     view.groups.retain(|g|g.invoice_ids.iter().chain(&g.ledger_ids).any(|id|scope.contains(id)));
     let mut p=compact_payload(&view);
+    // Determine enabled dimensions against the complete dataset, even when a
+    // transport part contains only invoices and no ledger rows.
+    p["remaining_records"]=json!(view.entries.iter().filter_map(|e|{
+        let dimensions=remaining_dimensions(s,e);
+        if dimensions.is_empty(){None}else{Some(json!({"id":e.id,"side":e.side,"dimensions":dimensions,"voucher":e.voucher,"party":e.party,"project":e.project,"summary":e.summary,"cents":e.cents,"tax":e.tax,"date":e.date}))}
+    }).collect::<Vec<_>>());
     p["source_manifest"]=json!(s.originals.iter().enumerate().map(|(i,w)|json!({"workbook":i,"filename":w.filename,"sheets":w.sheets.iter().map(|t|json!({"name":t.name,"start_row":t.row_start,"row_count":t.rows.len(),"column_start":t.column_start,"headers":t.rows.iter().take(6).collect::<Vec<_>>()})).collect::<Vec<_>>()})).collect::<Vec<_>>());
     p["source_evidence"]=json!(view.entries.iter().map(|e|json!({"id":e.id,"file":e.file,"sheet":e.sheet,"row":e.row,"cells":e.cells})).collect::<Vec<_>>());
     p["scope_ids"]=json!(view.entries.iter().map(|e|&e.id).collect::<Vec<_>>());
@@ -61,7 +88,8 @@ fn chunk_payload(s:&Review,scope:&HashSet<String>)->Value {
             if let Ok(v)=local_rules::search_invoices(s,&e.side,&ids,&[]){if v["found"]==true{hints.push(v);}}
         }}
     }
-    p["task_focus"]=json!({"ledger_ids":pending.iter().map(|e|&e.id).collect::<Vec<_>>(),"calculated_cross_chunk_candidates":hints,"instruction":if pending.is_empty(){"本片没有未匹配账套行，复核来源与已确认组，有问题列issues；无异常可直接返回complete=true和空数组，不必重复读取相同原行。"}else{"优先复核这些本地整数分计算候选；允许不同购方、跨片与跨日期。同额优先同凭证及同项目。核实原文后可直接submit_groups，不要对同一候选反复读取或重算。无依据的候选留待核实。"}});
+    let pending_invoices:Vec<_>=view.entries.iter().filter(|e|e.side=="invoice"&&!remaining_dimensions(s,e).is_empty()).collect();
+    p["task_focus"]=json!({"invoice_ids":pending_invoices.iter().map(|e|&e.id).collect::<Vec<_>>(),"ledger_ids":pending.iter().map(|e|&e.id).collect::<Vec<_>>(),"calculated_cross_chunk_candidates":hints,"instruction":if pending.is_empty()&&pending_invoices.is_empty(){"本片两侧均无剩余记录，复核来源与已确认组；无异常可返回complete=true和空数组。"}else if pending.is_empty(){"账套没有剩余行，但发票侧仍有未对应记录！必须逐张检查invoice_ids，不能把groups为空当作无差异。查阅原行，issues用中文逐条列ID、收入或税额维度、真实发票号及未对应原因。只能说本次导入账套未找到对应，疑似漏记或账套范围不全，不可无证据断定已漏记。客商不同、日期滞后不是排除理由；不得挪用已确认组或与另一张不等额发票相互比较来代替账票核对。"}else{"优先复核这些本地整数分计算候选；允许不同购方、跨片与跨日期。同额优先同凭证及同项目。核实原文后可直接submit_groups，不要对同一候选反复读取或重算。无依据的候选留待核实。"}});
     p["scope_policy"]=json!("这是本片的完整记录与原始单元格，不是全表。完整原表只保留本地。工具search_records/search_combinations可跨全部分片查找，日期不设硬门槛。先核对scope_ids，允许与其他片未占用记录成组；已有confirmed含前片临时占用，不得重复核销。发现本地已确认分组错误写入issues。");
     if scope.len()==s.entries.len(){p["scope_policy"]=json!("本次整表提交全部规范记录和对应原始单元格；source_manifest保留来源表头目录。工具可读取本地完整原表补充证据，核对全部scope_ids；金额方向不可改，记录不得重复占用。");}
     p
@@ -144,6 +172,16 @@ async fn request_progress(
     let mut seen=HashSet::new();
     answer.groups.retain_mut(|g| { g.invoice_ids.sort();g.ledger_ids.sort();seen.insert((g.dimension.clone(),g.invoice_ids.clone(),g.ledger_ids.clone())) });
     for g in &mut answer.groups{for id in g.invoice_ids.iter_mut().chain(&mut g.ledger_ids){*id=reverse.get(id).ok_or("AI返回未知记录ID，未应用结果")?.clone();}}
+    for issue in &mut answer.issues {
+        let referenced:Vec<_>=s.entries.iter().filter(|e|mentions_id(issue,&ids[&e.id])).collect();
+        let mut display=issue.clone();
+        for e in &referenced {
+            let pattern=regex::Regex::new(&format!(r"\b{}\b",regex::escape(&ids[&e.id]))).unwrap();
+            display=pattern.replace_all(&display,regex::NoExpand(&source_label(e))).into_owned();
+        }
+        if !referenced.is_empty(){s.ai_audit.push(json!({"event":"record_findings","entry_ids":referenced.iter().map(|e|&e.id).collect::<Vec<_>>(),"reason":display}));}
+        *issue=display;
+    }
     Ok(answer)
 }
 fn compact_payload(s: &Review) -> Value {
@@ -157,7 +195,7 @@ fn compact_payload(s: &Review) -> Value {
     let groups:Vec<_>=s.groups.iter().map(|g|json!([g.id,g.dimension,g.invoice_ids,g.ledger_ids,g.status,g.origin])).collect();
     original["cell_dictionary"]=json!(dictionary);
     let remaining:Vec<_>=s.entries.iter().filter(|e|e.excluded.is_empty()).filter_map(|e|{
-        let dimensions:Vec<_>=["income","tax"].into_iter().filter(|d|(e.side==*d||e.side=="invoice")&&(*d!="tax"||e.side!="invoice"||e.tax!=0)&&!s.groups.iter().any(|g|g.dimension==*d&&g.status=="confirmed"&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id)))).collect();
+        let dimensions:Vec<_>=["income","tax"].into_iter().filter(|d|s.entries.iter().any(|x|x.side==*d)&&(e.side==*d||e.side=="invoice")&&(*d!="tax"||e.side!="invoice"||e.tax!=0)&&!s.groups.iter().any(|g|g.dimension==*d&&g.status=="confirmed"&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id)))).collect();
         if dimensions.is_empty(){None}else{Some(json!({"id":e.id,"side":e.side,"dimensions":dimensions,"voucher":e.voucher,"party":e.party,"project":e.project,"summary":e.summary,"cents":e.cents,"tax":e.tax,"date":e.date}))}
     }).collect();
     json!({"files":s.files,"notices":s.notices,"remaining_records":remaining,
@@ -186,7 +224,7 @@ async fn request_compact(
     let mut submitted:Vec<Proposed> = Vec::new();
     messages.push(json!({"role":"user","content":"remaining_records 已解码展示各维度的全部剩余行，完整原表留在本地，可用read_original读取。先按项目备注辨认同一凭证对应的整批发票，允许不同购方。调用 search_combinations 让程序搜索和精确计算多票组合，可用 invoice_ids 限定有项目依据的发票池，再用 submit_groups 提交返回的真实记录 ID。绝不可用合计数字替代记录 ID；不得虚构、修改或重复使用记录。"}));
     let candidates:Vec<_>=s.groups.iter().filter(|g|g.status=="suggested"&&g.invoice_ids.iter().chain(&g.ledger_ids).any(|id|scope.contains(id))).map(|g|&g.id).collect();
-    messages.push(json!({"role":"user","content":json!({"task":"这是本轮需要实际解决的剩余记录。先调用search_combinations核算剩余账套与同项目发票，不要心算或复述已通过组。已confirmed组不用返回。最终每条未核对的账套记录应匹配或在issues中写明其ID及具体未匹配原因，不能遗漏后返回complete=true。工具提交成功的组无需重写，最终issues只写差异与复核范围，保持简短。","reviewable_candidate_ids":candidates,"remaining_records":remaining}).to_string()}));
+    messages.push(json!({"role":"user","content":json!({"task":"这是本轮需要实际解决的剩余记录。先调用search_combinations核算剩余账套与同项目发票，不要心算或复述已通过组。已confirmed组不用返回。最终账套与发票两侧每条剩余记录都应匹配或在issues中用中文写明ID、维度、真实凭证/发票号及具体未匹配原因；未提供某维度账套则不核对该维度，零税发票不做税额核对。0个新组合不等于0条差异；客商不同和日期滞后不能单独作为未匹配理由，不能遗漏后返回complete=true。工具提交成功的组无需重写，最终issues只写差异与复核范围，保持简短。","reviewable_candidate_ids":candidates,"remaining_records":remaining}).to_string()}));
     messages.push(json!({"role":"user","content":focus.to_string()}));
     let mut accepted_candidates=HashSet::<String>::new();
     let mut deferred_candidates=HashSet::<String>::new();
@@ -391,13 +429,15 @@ async fn request_compact(
         };
         if !answer.complete { return Err("云端未完成全量核对，原核对结果保持不变".into()); }
         let invalid_ids:Vec<_>=answer.accepted_group_ids.iter().chain(&answer.deferred_group_ids).filter(|id|!s.groups.iter().any(|g|g.id==**id&&g.status=="suggested")).cloned().collect();
-        let unresolved:Vec<_>=s.entries.iter().filter(|e|scope.contains(&e.id)&&matches!(e.side.as_str(),"income"|"tax")&&e.excluded.is_empty()&&!s.groups.iter().any(|g|(g.status=="confirmed"||g.status=="suggested"&&(answer.accepted_group_ids.contains(&g.id)||accepted_candidates.contains(&g.id)))&&g.dimension==e.side&&g.ledger_ids.contains(&e.id))&&!submitted.iter().chain(&answer.groups).any(|g|g.dimension==e.side&&g.ledger_ids.contains(&e.id))&&!answer.issues.iter().any(|issue|issue.contains(&e.id))).map(|e|e.id.clone()).collect();
+        let mut all_accepted=accepted_candidates.clone();all_accepted.extend(answer.accepted_group_ids.iter().cloned());
+        let proposals:Vec<_>=submitted.iter().chain(&answer.groups).cloned().collect();
+        let unresolved=uncovered_records(s,scope,&all_accepted,&proposals,&answer.issues);
         if !invalid_ids.is_empty()||!unresolved.is_empty(){
             s.ai_audit.push(json!({"invalid_final_response":answer_to_value(&answer),"invalid_candidate_ids":invalid_ids,"unresolved_ledger_ids":unresolved}));
-            if coverage_repairs>=2{return Err("AI遗漏剩余账套记录或返回无效候选编号，未应用不完整结果".into());}
+            if coverage_repairs>=2{return Err("AI遗漏账套或发票剩余记录，或返回无效候选编号，未应用不完整结果".into());}
             crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&value));
             coverage_repairs+=1;messages.push(msg.clone());
-            messages.push(json!({"role":"user","content":format!("不能宣称已完成：无效候选编号{}；遗漏的账套行{}。accepted/deferred只能使用reviewable_candidate_ids。请输出真实匹配groups或在issues逐条列明剩余账套ID及不能匹配的原因。完整remaining_records已提供。",json!(invalid_ids),json!(unresolved))}));continue;
+            messages.push(json!({"role":"user","content":format!("不能宣称已完成：无效候选编号{}；遗漏的账套/发票行及维度{}。accepted/deferred只能使用reviewable_candidate_ids。请输出真实匹配groups或在issues用中文逐条列明剩余账套/发票ID、维度、凭证/发票号及不能匹配的原因（不得仅因客商不同或日期滞后排除）。完整remaining_records已提供。",json!(invalid_ids),json!(unresolved))}));continue;
         }
         accepted_candidates.extend(answer.accepted_group_ids.drain(..));
         deferred_candidates.extend(answer.deferred_group_ids.drain(..));
@@ -492,7 +532,16 @@ fn merge_answer(current:&mut Review,answer:Answer)->Result<(),String> {
     }
     if conflicts>0 {current.notices.push(format!("程序发现{conflicts}个云端候选存在同维度记录重叠，已标明互斥；金额相等不代表业务对应正确，不能同时核销。"));}
     let covered=current.ai_audit.iter().rev().find(|a|a["event"]=="batch_summary").and_then(|a|a["covered_records"].as_u64()).unwrap_or(0);
-    current.notices.push(format!("AI分片复核{}：已复核 {covered}/{} 条记录；云端返回{returned}组，校验后展示{accepted}组。跨片按全表索引计算；原始金额、方向不变。",if answer.complete{"完成"}else{"部分完成（尚有分片失败）"},current.entries.len()));
+    let mut residuals=vec![];
+    for e in &current.entries {for d in remaining_dimensions(current,e) {
+        if !current.groups.iter().any(|g|g.status=="suggested"&&g.dimension==d&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id))) {
+            residuals.push(json!({"entry_id":e.id,"dimension":d,"side":e.side,"voucher":e.voucher,"cents":if d=="tax"&&e.side=="invoice"{e.tax}else{e.cents},"sheet":e.sheet,"row":e.row}));
+        }
+    }}
+    current.ai_audit.push(json!({"event":"residual_summary","complete":answer.complete,"records":residuals}));
+    current.notices.retain(|n|!n.starts_with("AI分片复核")&&!n.starts_with("AI待核实："));
+    let counts=|d:&str,side:&str|residuals.iter().filter(|r|r["dimension"]==d&&r["side"]==side).count();
+    current.notices.push(format!("AI分片复核{}：已复核 {covered}/{} 条；新增匹配建议 {accepted} 组（云端返回 {returned} 组）。收入剩余：账套 {} 笔、发票 {} 张；税额剩余：账套 {} 笔、发票 {} 张。新增匹配为0不代表没有差异，剩余明细见AI结果区。",if answer.complete{"完成"}else{"部分完成"},current.entries.len(),counts("income","income"),counts("income","invoice"),counts("tax","tax"),counts("tax","invoice")));
 
     current
         .notices
@@ -504,6 +553,57 @@ fn merge_answer(current:&mut Review,answer:Answer)->Result<(),String> {
 mod tests {
     use super::*;
     use super::super::tests::{e,session};
+    #[test] fn invoice_only_remainder_cannot_be_silently_completed(){
+        let mut s=session(vec![e("book","income",100,0),e("paid","invoice",100,0),e("J0199","invoice",2056862,0),e("J0229","invoice",4423896,0)]);
+        s.groups.push(Group{id:"done".into(),dimension:"income".into(),invoice_ids:vec!["paid".into()],ledger_ids:vec!["book".into()],reason:"精确匹配".into(),status:"confirmed".into(),origin:"local_auto".into()});
+        let scope=s.entries.iter().map(|e|e.id.clone()).collect();
+        assert_eq!(uncovered_records(&s,&scope,&HashSet::new(),&[],&[]),vec!["J0199 (income)","J0229 (income)"]);
+        let p=chunk_payload(&s,&scope);assert_eq!(p["task_focus"]["invoice_ids"],json!(["J0199","J0229"]));
+        assert!(p["task_focus"]["instruction"].as_str().unwrap().contains("发票侧仍有"));
+        assert_eq!(uncovered_records(&s,&scope,&HashSet::new(),&[],&["J0199 income 未对应".into()]),vec!["J0229 (income)"]);
+        assert!(!mentions_id("J01990 未对应","J0199"));
+        let before=serde_json::to_value(&s.entries).unwrap();
+        merge_answer(&mut s,Answer{complete:true,accepted_group_ids:vec![],deferred_group_ids:vec![],groups:vec![],issues:vec!["J0199 income 未对应".into(),"J0229 income 未对应".into()]}).unwrap();
+        assert_eq!(s.ai_audit.last().unwrap()["records"].as_array().unwrap().len(),2);
+        assert!(s.notices.iter().any(|n|n.contains("收入剩余：账套 0 笔、发票 2 张")));
+        assert_eq!(before,serde_json::to_value(&s.entries).unwrap());
+    }
+    #[tokio::test] async fn missing_invoice_report_is_repaired_and_mapped_to_source(){
+        use crate::ai_batch::test_http;
+        let mut invoice=e("invoice:0123456789abcdef:Sheet1:200","invoice",2056862,0);invoice.voucher="26322000007861953136".into();invoice.row=200;
+        let mut s=session(vec![e("book","income",100,0),e("paid","invoice",100,0),invoice]);
+        s.groups.push(Group{id:"done".into(),dimension:"income".into(),invoice_ids:vec!["paid".into()],ledger_ids:vec!["book".into()],reason:"精确匹配".into(),status:"confirmed".into(),origin:"local_auto".into()});
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+        let server=std::thread::spawn(move||{for turn in 0..2 {
+            let (mut stream,_)=listener.accept().unwrap();let body=test_http::read(&mut stream);
+            if turn==1{assert!(body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("J0003 (income)"));}
+            let issues=if turn==0{vec![]}else{vec!["J0003 income 本次收入账套未找到对应，疑似漏记或账套范围不全"]};
+            test_http::write(&mut stream,json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"complete":true,"groups":[],"issues":issues}).to_string()}}]}));
+        }});
+        let config=crate::deepseek_client::AIConfig{provider:"mock".into(),api_key:"synthetic-only".into(),base_url:format!("http://{address}"),model:"mock-whole".into()};
+        let answer=request(&mut s,&config).await.unwrap();server.join().unwrap();
+        assert!(answer.groups.is_empty());assert!(answer.issues[0].contains("26322000007861953136"));assert!(!answer.issues[0].contains("J0003"));
+        assert!(s.ai_audit.iter().any(|a|a["event"]=="record_findings"&&a["entry_ids"][0]=="invoice:0123456789abcdef:Sheet1:200"));
+    }
+    #[test] fn tax_remainder_and_zero_tax_are_separate(){
+        let s=session(vec![e("b","tax",50,0),e("i","invoice",100,50),e("zero","invoice",100,0)]);
+        let scope=s.entries.iter().map(|e|e.id.clone()).collect();
+        assert_eq!(uncovered_records(&s,&scope,&HashSet::new(),&[],&[]),vec!["b (tax)","i (tax)"]);
+    }
+    #[tokio::test]
+    #[ignore = "authorized real current two-unposted-invoice cloud regression; memory only"]
+    async fn live_two_remaining_invoices(){
+        let mut s:Review=serde_json::from_slice(&std::fs::read(std::env::var("JOINT_SOURCE_REPORT").unwrap()).unwrap()).unwrap();
+        s.ai_audit.clear();let before=serde_json::to_value(&s.entries).unwrap();
+        let expected:Vec<_>=s.entries.iter().filter(|e|e.side=="invoice"&&remaining_dimensions(&s,e).contains(&"income")).map(|e|e.id.clone()).collect();assert_eq!(expected.len(),2);
+        let config=crate::deepseek_client::load_provider_config("openrouter").unwrap();
+        let result=request_progress(&mut s,&config,&|m|println!("{m}")).await;
+        match result {Ok(a)=>{assert!(a.complete);merge_answer(&mut s,a).unwrap();},Err(e)=>{std::fs::write(std::env::var("JOINT_LIVE_REPORT").unwrap(),serde_json::to_vec(&json!({"error":e,"audit":s.ai_audit})).unwrap()).unwrap();panic!("{e}");}}
+        std::fs::write(std::env::var("JOINT_LIVE_REPORT").unwrap(),serde_json::to_vec(&s).unwrap()).unwrap();
+        for id in expected {assert!(s.ai_audit.iter().any(|a|a["event"]=="record_findings"&&a["entry_ids"].as_array().is_some_and(|ids|ids.contains(&json!(id)))));}
+        assert!(s.notices.iter().any(|n|n.contains("收入剩余：账套 0 笔、发票 2 张")));
+        assert_eq!(before,serde_json::to_value(&s.entries).unwrap());println!("PASS: both original invoice findings returned with no fabricated matching group");
+    }
     #[tokio::test] async fn chunked_review_finds_cross_boundary_lagged_invoice_once(){
         use crate::ai_batch::test_http;
         let mut rows=vec![e("b","income",100,0)];
@@ -522,7 +622,8 @@ mod tests {
                     json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"search","type":"function","function":{"name":"search_combinations","arguments":"{\"dimension\":\"income\",\"ledger_ids\":[\"b\"],\"invoice_ids\":[]}"}}]}}]})
                 }else{
                     let groups=if round==1{let evidence:Value=serde_json::from_str(body["messages"].as_array().unwrap().iter().find(|m|m["role"]=="tool").unwrap()["content"].as_str().unwrap()).unwrap();assert_eq!(evidence["invoice_ids"],json!(["last"]));json!([{"dimension":"income","invoice_ids":["last"],"ledger_ids":["b"],"reason":"跨片跨日期精确金额相等"}])}else{json!([])};
-                    json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"complete":true,"groups":groups,"issues":[]}).to_string()}}]})
+                    let issues:Vec<_>=payload["scope_ids"].as_array().unwrap().iter().filter_map(|id|id.as_str()).filter(|id|id.starts_with('f')).map(|id|format!("{id} income 未找到对应账套记录")).collect();
+                    json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"complete":true,"groups":groups,"issues":issues}).to_string()}}]})
                 };round+=1;test_http::write(&mut stream,response);
             }coverage
         });
