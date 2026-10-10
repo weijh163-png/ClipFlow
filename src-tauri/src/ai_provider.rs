@@ -37,15 +37,20 @@ pub fn validate(config: &AIConfig) -> Result<(), String> {
 }
 
 fn zero(v: &Value) -> bool { v.as_f64().or_else(||v.as_str().and_then(|s|s.parse::<f64>().ok())).is_some_and(|n|n==0.0) }
+fn estimated_context_tokens(body:&Value)->usize {
+    let text=body["messages"].to_string();let mut ascii=0usize;let mut unicode=0usize;
+    for c in text.chars(){if c.is_ascii(){ascii+=1}else{unicode+=1}}
+    // Conservative routing estimate, not an exact tokenizer. The provider is
+    // authoritative; an actual capacity error triggers smaller work units.
+    ascii.div_ceil(3)+(unicode*3).div_ceil(2)+body["max_tokens"].as_u64().unwrap_or(4096) as usize+16384
+}
 
 pub fn free_models(catalog: &Value, body: &Value) -> Vec<String> {
     let required: Vec<_> = ["tools", "tool_choice", "response_format", "temperature", "max_tokens"]
         .into_iter().filter(|k|body.get(*k).is_some()).collect();
     // Routing estimate, not a tokenizer. The provider enforces its real limit;
     // never shorten or drop the original messages to fit it.
-    let text = body["messages"].to_string();
-    let estimated = text.chars().map(|c|if c.is_ascii(){1usize}else{3}).sum::<usize>()/2
-        + body["max_tokens"].as_u64().unwrap_or(4096) as usize + 4096;
+    let estimated = estimated_context_tokens(body);
     let mut candidates: Vec<_> = catalog["data"].as_array().into_iter().flatten().filter(|m| {
         let id=m["id"].as_str().unwrap_or("");
         (id.ends_with(":free") || id==FLASH_MODEL) && !id.to_lowercase().contains("deepseek")
@@ -116,7 +121,7 @@ fn client(config:&AIConfig)->Result<reqwest::Client,String>{
 async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[String],progress:&(dyn Fn(&str)+Sync))->Result<(reqwest::Response,String,Vec<Value>),String>{
     validate(config)?;
     if config.api_key.trim().is_empty(){return Err("请先配置所选服务的API Key".into());}
-    if body["messages"].to_string().len()>crate::ai_batch::MAX_CONTEXT_BYTES {
+    if body["messages"].to_string().len()>crate::ai_batch::context_limit(config) {
         return Err("AI_CONTEXT_LIMIT：本片上下文超过客户端容量，将缩小分片；原始数据保留".into());
     }
     let client=client(config)?;
@@ -128,7 +133,10 @@ async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[Stri
         // Reasoning parameters vary across these providers; use their supported defaults.
         body.as_object_mut().unwrap().remove("reasoning");
         body.as_object_mut().unwrap().remove("plugins");body.as_object_mut().unwrap().remove("models");body.as_object_mut().unwrap().remove("route");
-        let available=free_models(&catalog(&client).await?,&body);
+        let directory=catalog(&client).await?;
+        let largest=directory["data"].as_array().into_iter().flatten().filter(|m|models.iter().any(|id|m["id"]==*id)).filter_map(|m|m["context_length"].as_u64()).max().unwrap_or(0);
+        if largest>0 && estimated_context_tokens(&body)>largest as usize{return Err("AI_CONTEXT_LIMIT：整表超过可用模型上下文容量，将自动拆分；没有丢弃数据".into());}
+        let available=free_models(&directory,&body);
         models.retain(|m|available.contains(m));
         body["provider"]=json!({"require_parameters":true,"allow_fallbacks":true,"max_price":{"prompt":0,"completion":0}});
     }else if config.provider=="deepseek" {body["thinking"]=json!({"type":"disabled"});}

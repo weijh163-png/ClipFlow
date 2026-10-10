@@ -3,6 +3,28 @@ use std::collections::BTreeMap;
 pub const MAX_ROWS: usize = 500;
 pub const TARGET_BYTES: usize = 96_000;
 pub const MAX_CONTEXT_BYTES: usize = 360_000;
+pub const MAX_PARTS: usize = 3;
+/// A job-wide bound is stricter than a per-file bound: no input file can occur
+/// in more than three work units. Completed parts still consume the budget.
+pub fn split_bounded(indices:&[usize], queue:&mut std::collections::VecDeque<Vec<usize>>, planned:&mut usize)->bool {
+    if indices.len()<2 || *planned>=MAX_PARTS {return false;}
+    let mid=indices.len()/2;
+    queue.push_front(indices[mid..].to_vec());queue.push_front(indices[..mid].to_vec());
+    *planned+=1;true
+}
+pub fn whole_first(config:&crate::deepseek_client::AIConfig)->bool {
+    #[cfg(test)] if config.provider=="mock" {return config.model=="mock-whole";}
+    config.provider=="openrouter"
+}
+pub fn packet_limit(config:&crate::deepseek_client::AIConfig)->usize {if whole_first(config){3_000_000}else{160_000}}
+pub fn context_limit(config:&crate::deepseek_client::AIConfig)->usize {if whole_first(config){3_500_000}else{MAX_CONTEXT_BYTES}}
+pub fn plan_for(config:&crate::deepseek_client::AIConfig,rows:impl IntoIterator<Item=(usize,String,usize)>)->Vec<Vec<usize>> {
+    if whole_first(config){let all:Vec<_>=rows.into_iter().map(|(id,_,_)|id).collect();if all.is_empty(){vec![]}else{vec![all]}}else{
+        let mut p=plan(rows);
+        if p.len()>MAX_PARTS {let all=p.concat();let size=all.len().div_ceil(MAX_PARTS);p=all.chunks(size).map(|v|v.to_vec()).collect();}
+        p
+    }
+}
 
 /// Stable atomic units (voucher/matched group). Oversized units remain addressable
 /// through the global evidence index; every row is assigned exactly once.
@@ -42,6 +64,23 @@ pub fn text_chunks(text:&str)->Vec<&str> {
 }
 #[cfg(test)] mod tests {
     use super::*;
+    #[test] fn whole_first_and_smaller_provider_both_respect_limit(){
+        let mut config=crate::deepseek_client::AIConfig::default();
+        let rows=|| (0..5001).map(|i|(i,format!("v{i}"),2000));
+        let whole=plan_for(&config,rows());assert_eq!(whole.len(),1);assert_eq!(whole[0].len(),5001);
+        config.provider="deepseek".into();
+        let parts=plan_for(&config,rows());assert_eq!(parts.len(),3);
+        assert_eq!(parts.concat(),(0..5001).collect::<Vec<_>>());
+        let mut queue=std::collections::VecDeque::new();let mut planned=parts.len();
+        assert!(!split_bounded(&parts[0],&mut queue,&mut planned));
+    }
+    #[test] fn splitting_stops_at_three_without_losing_or_repeating_rows(){
+        let all:Vec<_>=(0..2001).collect();let mut q=std::collections::VecDeque::new();let mut planned=1;
+        assert!(split_bounded(&all,&mut q,&mut planned));
+        let first=q.pop_front().unwrap();assert!(split_bounded(&first,&mut q,&mut planned));
+        let first=q.pop_front().unwrap();assert!(!split_bounded(&first,&mut q,&mut planned));
+        let mut recovered=first;for p in q {recovered.extend(p);}assert_eq!(recovered,all);assert_eq!(planned,3);
+    }
     #[test] fn complete_bounded_and_voucher_preserved(){
         let p=plan((0..1201).map(|i|(i,format!("v{}",i/3),100)));
         assert!(p.iter().all(|b|b.len()<=MAX_ROWS));

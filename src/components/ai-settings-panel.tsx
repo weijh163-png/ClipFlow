@@ -95,7 +95,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
             <option value="deepseek">DeepSeek Flash · 收费备用</option>
           </select>
           <p style={{ fontSize: 13, lineHeight: 1.6, color: '#4B5563', marginBottom: 14 }}>
-            {config.provider === 'openrouter' ? '优先 Ultra → Lightning → Inkling；不可用时依次切换，最后尝试零价格 Flash。每次核验免费价格并遵循账户隐私设置。仅云端 AI 自动分片，每片最多 500 笔并检查体积；本地核对不分片。' : '仅使用 deepseek-flash，按 DeepSeek 官方价格收费。保存后所有 AI 功能使用此备用服务。'}
+            {config.provider === 'openrouter' ? '优先 Ultra → Lightning → Inkling；不可用时依次切换，最后尝试零价格 Flash。每次核验免费价格并遵循账户隐私设置。云端优先整表提交给支持 1M 上下文的模型，只有超出容量才拆分，整次核对最多 3 片（每个文件不超过 3 片），仍超限明确提示；本地核对不分片。' : '仅使用 deepseek-flash，按 DeepSeek 官方价格收费。保存后所有 AI 功能使用此备用服务。'}
           </p>
           {config.provider === 'openrouter' && <label style={{display:'block',fontSize:13,marginBottom:12}}>模型策略
             <select aria-label="免费模型策略" value={config.model} disabled={switching || testing || saving} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} style={{width:'100%',padding:10,marginTop:6}}>

@@ -989,7 +989,7 @@ pub async fn cloud_reconcile_files(
     notify(
         "uploading",
         &format!(
-            "企业{}条、银行{}条将自动分片，依次提交{}分析",
+            "企业{}条、银行{}条将优先整表提交{}分析；容量不足时才拆分",
             s.book.len(),
             s.bank.len(),
             s.provider

@@ -63,15 +63,17 @@ fn chunk_payload(s:&Review,scope:&HashSet<String>)->Value {
     }
     p["task_focus"]=json!({"ledger_ids":pending.iter().map(|e|&e.id).collect::<Vec<_>>(),"calculated_cross_chunk_candidates":hints,"instruction":if pending.is_empty(){"本片没有未匹配账套行，复核来源与已确认组，有问题列issues；无异常可直接返回complete=true和空数组，不必重复读取相同原行。"}else{"优先复核这些本地整数分计算候选；允许不同购方、跨片与跨日期。同额优先同凭证及同项目。核实原文后可直接submit_groups，不要对同一候选反复读取或重算。无依据的候选留待核实。"}});
     p["scope_policy"]=json!("这是本片的完整记录与原始单元格，不是全表。完整原表只保留本地。工具search_records/search_combinations可跨全部分片查找，日期不设硬门槛。先核对scope_ids，允许与其他片未占用记录成组；已有confirmed含前片临时占用，不得重复核销。发现本地已确认分组错误写入issues。");
+    if scope.len()==s.entries.len(){p["scope_policy"]=json!("本次整表提交全部规范记录和对应原始单元格；source_manifest保留来源表头目录。工具可读取本地完整原表补充证据，核对全部scope_ids；金额方向不可改，记录不得重复占用。");}
     p
 }
 async fn request_batched(s:&mut Review,config:&crate::deepseek_client::AIConfig,progress:&(dyn Fn(&str)+Sync))->Result<Answer,String>{
     let mut order:Vec<_>=(0..s.entries.len()).collect();
     order.sort_by_key(|i|{let e=&s.entries[*i];let pending=e.excluded.is_empty()&&["income","tax"].iter().any(|d|(e.side==*d||e.side=="invoice")&&!(e.side=="invoice"&&*d=="tax"&&e.tax==0)&&!s.groups.iter().any(|g|g.status=="confirmed"&&g.dimension==*d&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id))));(if pending&&e.side!="invoice"{0}else if pending{1}else{2},*i)});
-    let plan=crate::ai_batch::plan(order.into_iter().map(|i|{let e=&s.entries[i];
+    let plan=crate::ai_batch::plan_for(config,order.into_iter().map(|i|{let e=&s.entries[i];
         let key=if e.side!="invoice"&&!e.voucher.is_empty(){format!("{}:{}",e.date.get(..7).unwrap_or(&e.date),e.voucher)}else{e.id.clone()};
         (i,key,serde_json::to_vec(e).unwrap().len()+200)
     }));
+    let mut planned=plan.len();
     let mut queue:std::collections::VecDeque<_>=plan.into_iter().collect();
     let mut working=s.clone();working.ai_audit.clear();
     let mut out=Answer{complete:true,accepted_group_ids:vec![],deferred_group_ids:vec![],groups:vec![],issues:vec![]};
@@ -79,14 +81,13 @@ async fn request_batched(s:&mut Review,config:&crate::deepseek_client::AIConfig,
     while let Some(indices)=queue.pop_front(){
         let scope:HashSet<_>=indices.iter().map(|i|s.entries[*i].id.clone()).collect();
         let payload=chunk_payload(&working,&scope);
-        if payload.to_string().len()>160_000 && indices.len()>1 {
-            let mid=indices.len()/2;queue.push_front(indices[mid..].to_vec());queue.push_front(indices[..mid].to_vec());continue;
-        }
+        let oversized=payload.to_string().len()>crate::ai_batch::packet_limit(config);
         let batch=completed+1;let total=completed+queue.len()+1;
-        progress(&format!("发票 AI 分片 {batch}/{total}：{} 条；已完成 {covered}/{} 条",indices.len(),s.entries.len()));
+        let label=if completed==0&&indices.len()==s.entries.len(){"整表核对".to_string()}else{format!("分片 {batch}/{total}")};
+        progress(&format!("发票 AI {label}：{} 条；已完成 {covered}/{} 条",indices.len(),s.entries.len()));
         working.ai_audit.push(json!({"event":"batch_start","batch":batch,"scope_ids":scope,"rows":indices.len(),"payload_bytes":payload.to_string().len()}));
-        let callback=|m:&str|progress(&format!("分片 {batch}/{total} · {m}"));
-        let result=tokio::time::timeout(std::time::Duration::from_secs(600),request_compact(&mut working,config,&scope,payload,&callback)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()));
+        let callback=|m:&str|progress(&format!("{label} · {m}"));
+        let result=if oversized {Err("AI_CONTEXT_LIMIT：输入超过容量".to_string())}else{tokio::time::timeout(std::time::Duration::from_secs(600),request_compact(&mut working,config,&scope,payload,&callback)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()))};
         match result {
             Ok(mut answer)=>{
                 for id in &answer.accepted_group_ids {
@@ -106,9 +107,9 @@ async fn request_batched(s:&mut Review,config:&crate::deepseek_client::AIConfig,
             },
             Err(e)=>{
                 working.ai_audit.push(json!({"event":"batch_failed","batch":batch,"error":e}));
-                if (e.contains("AI_CONTEXT_LIMIT")||e.contains("context length"))&&indices.len()>1{
-                    let mid=indices.len()/2;queue.push_front(indices[mid..].to_vec());queue.push_front(indices[..mid].to_vec());continue;
-                }
+                let capacity=e.contains("AI_CONTEXT_LIMIT")||e.contains("context length");
+                if capacity && crate::ai_batch::split_bounded(&indices,&mut queue,&mut planned){continue;}
+                let e=if capacity {format!("{e}；最多3片，已停止继续拆分，请减少本次数据量或稍后重试") }else{e};
                 out.complete=false;out.issues.push(format!("分片 {batch}/{total} 未完成：{e}；已完成 {covered}/{} 条，剩余记录继续待核实。",s.entries.len()));
                 break;
             }
@@ -196,7 +197,7 @@ async fn request_compact(
         if serde_json::to_vec(&messages)
             .map_err(|e| e.to_string())?
             .len()
-            > crate::ai_batch::MAX_CONTEXT_BYTES
+            > crate::ai_batch::context_limit(config)
         {
             return Err("AI_CONTEXT_LIMIT：本片工具上下文达到容量，需要缩小分片".into());
         }
@@ -209,7 +210,7 @@ async fn request_compact(
         if budget.finalize(round) || format_repairs > 0 { body["tool_choice"]=json!("none"); }
         body["tools"].as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"search_records","description":"在本地全部分片按凭证、客商、简称或项目搜索原记录，offset分页每次20条；跨片、跨日期可匹配。","parameters":{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer"}},"required":["query"]}}}));
         progress(&format!("第 {} 轮，已验证 {} 个组合",round+1,submitted.len()));
-        let value:Value=crate::ai_provider::chat_progress(config,body,120,progress).await?;
+        let value:Value=crate::ai_provider::chat_progress(config,body,if crate::ai_batch::whole_first(config){240}else{120},progress).await?;
         s.ai_audit.push(json!({"event":"model_response","round":round+1,"model":value["model"],"usage":value["usage"],"routing_attempts":value["routing_attempts"]}));
         let choice = &value["choices"][0];
         let msg = &choice["message"];

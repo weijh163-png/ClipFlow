@@ -271,12 +271,13 @@ pub async fn request(
 )->Result<CloudResponse,String>{
     let all:Vec<_>=s.book.iter().chain(&s.bank).collect();
     let locked=local_locked(s);let mut order:Vec<_>=(0..all.len()).collect();order.sort_by_key(|i|(locked.contains(&all[*i].id),*i));
-    let plan=crate::ai_batch::plan(order.into_iter().map(|i|{let r=all[i];
+    let plan=crate::ai_batch::plan_for(config,order.into_iter().map(|i|{let r=all[i];
         let key=if i<s.book.len()&&!r.voucher.is_empty(){format!("{}:{}",r.date.get(..7).unwrap_or(&r.date),r.voucher)}else{r.id.clone()};
         let cells=r.source.as_ref().map_or(0,|e|serde_json::to_vec(&e.cells).unwrap().len());
         (i,key,cells+r.summary.len()+r.counterparty.len()+r.voucher.len()+120)
     }));
     let ids:Vec<_>=all.iter().map(|r|r.id.clone()).collect();
+    let mut planned=plan.len();
     let mut queue:std::collections::VecDeque<_>=plan.into_iter().collect();
     let mut working=s.clone();working.tool_audit.clear();
     let mut merged=CloudResponse{dataset_id:s.dataset_id.clone(),book_count:s.book.len(),bank_count:s.bank.len(),matches:vec![],flagged_local_match_ids:vec![],issues:vec![],parse_findings:vec![]};
@@ -315,12 +316,14 @@ pub async fn request(
         }
         part["cross_chunk_candidates"]=json!({"note":"本地计算的跨全表精确候选；请优先核查原文业务依据，不能照抄，无需重复枚举。无候选不表示无对应，可继续搜索。","candidates":suggestions});
         part["scope_policy"]=json!("仅提交本片交易和原始单元格；source_evidence.schema为source_schemas零起始索引，表头/方向依据共用且无损。book_count/bank_count是全表总数须原样回传。本地保留全表，search_transactions/find_combinations可跨所有片检索，不限日期。处理scope_ids，允许与其他片未占用记录成组，不要仅因对方不在本片就断言无对应。前片已占用组合不可重用。");
-        if part.to_string().len()>160_000&&indices.len()>1{let mid=indices.len()/2;queue.push_front(indices[mid..].to_vec());queue.push_front(indices[..mid].to_vec());continue;}
+        if scope.len()==ids.len(){part["scope_policy"]=json!("本次整表提交全部交易和原始单元格，source_schemas为共用表头及方向依据。核对所有scope_ids；book_count/bank_count为实际总数须原样回传。工具可查全部记录，金额方向不可改，记录不得重复占用。");}
+        let oversized=part.to_string().len()>crate::ai_batch::packet_limit(config);
         let batch=completed+1;let total=completed+queue.len()+1;
         working.tool_audit.push(json!({"event":"batch_start","batch":batch,"scope_ids":scope,"rows":indices.len(),"payload_bytes":part.to_string().len()}));
-        let notify=|m:&str|progress(&format!("银行 AI 分片 {batch}/{total} · {m}"));
+        let label=if completed==0&&indices.len()==ids.len(){"整表核对".to_string()}else{format!("分片 {batch}/{total}")};
+        let notify=|m:&str|progress(&format!("银行 AI {label} · {m}"));
         notify(&format!("{} 条，已完成 {} 条",indices.len(),s.sent_book+s.sent_bank));
-        let result=tokio::time::timeout(std::time::Duration::from_secs(600),request_chunk(config,&mut working,part,&notify)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()));
+        let result=if oversized {Err("AI_CONTEXT_LIMIT：输入超过容量".to_string())}else{tokio::time::timeout(std::time::Duration::from_secs(600),request_chunk(config,&mut working,part,&notify)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()))};
         match result {
             Ok(response)=>{
                 for id in response.flagged_local_match_ids {
@@ -341,7 +344,9 @@ pub async fn request(
             },
             Err(e)=>{
                 working.tool_audit.push(json!({"event":"batch_failed","batch":batch,"error":e}));
-                if (e.contains("AI_CONTEXT_LIMIT")||e.contains("context length"))&&indices.len()>1{let mid=indices.len()/2;queue.push_front(indices[mid..].to_vec());queue.push_front(indices[..mid].to_vec());continue;}
+                let capacity=e.contains("AI_CONTEXT_LIMIT")||e.contains("context length");
+                if capacity && crate::ai_batch::split_bounded(&indices,&mut queue,&mut planned){continue;}
+                let e=if capacity {format!("{e}；最多3片，已停止继续拆分，请减少本次数据量或稍后重试") }else{e};
                 complete=false;merged.issues.push(format!("分片 {batch}/{total} 未完成：{e}；已完成 {} 条，剩余记录待核实。",s.sent_book+s.sent_bank));break;
             }
         }
@@ -380,11 +385,11 @@ async fn request_chunk(
         if serde_json::to_vec(&messages)
             .map_err(|e| e.to_string())?
             .len()
-            > crate::ai_batch::MAX_CONTEXT_BYTES
+            > crate::ai_batch::context_limit(config)
         {
             return Err("AI_CONTEXT_LIMIT：本片上下文达到容量，需要缩小分片".into());
         }
-        let body:Value=crate::ai_provider::chat_progress(config,json!({"model":config.model,"messages":messages,"tools":definitions(),"tool_choice":if budget.finalize(round){"none"}else{"auto"},"response_format":{"type":"json_object"},"temperature":0.1,"max_tokens":8192}),120,progress).await?;
+        let body:Value=crate::ai_provider::chat_progress(config,json!({"model":config.model,"messages":messages,"tools":definitions(),"tool_choice":if budget.finalize(round){"none"}else{"auto"},"response_format":{"type":"json_object"},"temperature":0.1,"max_tokens":8192}),if crate::ai_batch::whole_first(config){240}else{120},progress).await?;
         s.tool_audit.push(json!({"event":"model_response","round":round+1,"model":body["model"],"usage":body["usage"],"routing_attempts":body["routing_attempts"]}));
         let choice = &body["choices"][0];
         if choice["finish_reason"] == "tool_calls" {
