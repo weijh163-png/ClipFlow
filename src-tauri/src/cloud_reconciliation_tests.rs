@@ -1,5 +1,22 @@
 use super::*;
 
+#[tokio::test] async fn bank_retries_literal_dataset_placeholder_without_accepting_it(){
+    use crate::ai_batch::test_http;use serde_json::{json,Value};
+    let mut s=session();let book=s.book.len();let bank=s.bank.len();
+    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+    let server=std::thread::spawn(move||{
+        for attempt in 0..2 {
+            let (mut stream,_)=listener.accept().unwrap();let body=test_http::read(&mut stream);
+            let template:Value=serde_json::from_str(body["messages"][2]["content"].as_str().unwrap()).unwrap();assert_eq!(template["response_template"]["dataset_id"],"fingerprint");
+            if attempt==1{assert!(body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("fingerprint"));}
+            test_http::write(&mut stream,json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":json!({"dataset_id":if attempt==0{"原样回传"}else{"fingerprint"},"book_count":book,"bank_count":bank,"matches":[],"flagged_local_match_ids":[],"parse_findings":[],"issues":[]}).to_string()}}]}));
+        }
+    });
+    let config=deepseek_client::AIConfig{provider:"mock".into(),api_key:"identity-repair".into(),base_url:format!("http://{address}"),model:"mock".into()};
+    let payload=build_payload(&s,&[]);let result=review_tools::request(&config,&mut s,payload,|_|{}).await.unwrap();server.join().unwrap();
+    assert_eq!(result.dataset_id,"fingerprint");assert!(s.tool_audit.iter().any(|a|a["name"]=="rejected_final"));assert_eq!(s.sent_book,book);assert_eq!(s.sent_bank,bank);
+}
+
 #[tokio::test] async fn bank_chunks_preserve_cross_boundary_match_and_partial_completion(){
     use crate::ai_batch::test_http;
     for fail_later in [false,true]{

@@ -367,6 +367,7 @@ async fn request_chunk(
     let mut messages = vec![
         json!({"role":"system","content":format!("{SYSTEM}\n{REVIEW_SYSTEM}")}),
         json!({"role":"user","content":payload.to_string()}),
+        json!({"role":"user","content":json!({"task":"请处理本片scope_ids；可使用全表工具寻找对应，不能因另一侧不在本片而断言缺少凭证。最终响应的dataset_id/book_count/bank_count必须逐字复制下面的真实值，不能写入示例词语或本片条数。matches填写已验证的新组合，无新增可留空。","response_template":{"dataset_id":s.dataset_id,"book_count":s.book.len(),"bank_count":s.bank.len(),"matches":[],"flagged_local_match_ids":[],"parse_findings":[],"issues":[]}}).to_string()}),
     ];
     let mut budget = crate::ai_review_budget::Budget::default();
     let mut rejected_finals = 0usize;
@@ -446,6 +447,12 @@ async fn request_chunk(
             }
             let mut validation=s.clone();
             if let Err(error)=apply_response(&mut validation,result.clone()) {
+                if error.contains("完整数据集") && rejected_finals==0 {
+                    rejected_final(s,&mut budget,round,&mut rejected_finals,&error,choice)?;
+                    messages.push(choice["message"].clone());
+                    messages.push(json!({"role":"user","content":format!("响应的数据集标识错误，不能填‘原样回传’等示例文字。请只修复协议标识，保留你实际核对的匹配和问题：dataset_id必须为{}，book_count必须为{}，bank_count必须为{}。然后返回完整JSON，未核对的内容不得虚构。",json!(s.dataset_id),s.book.len(),s.bank.len())}));
+                    continue;
+                }
                 crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&body));
                 rejected_final(s,&mut budget,round,&mut rejected_finals,&error,choice)?;
                 let manifest:Vec<_>=s.originals.iter().enumerate().map(|(i,w)|json!({"side":if i==0{"book"}else{"bank"},"sheets":w.sheets.iter().map(|t|json!({"name":t.name,"first_row":t.row_start,"last_row":t.row_start+t.rows.len()-1})).collect::<Vec<_>>()})).collect();
