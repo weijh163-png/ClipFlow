@@ -213,3 +213,14 @@ fn semantic_exact_matching_allows_booking_lag_without_changing_dates() {
     assert_eq!(result.matched[0].book_row[0],"2026-10-01");
     assert_eq!(result.matched[0].bank_row[0],"2026-08-01");
 }
+#[test]
+fn confirmed_alias_matches_exact_amount_across_dates_without_flipping_direction(){
+    let book=rec("2026-10-01",100.0,"in","收到安工大项目款");
+    let mut bank=rec("2026-08-01",100.0,"in","");bank.counterparty="安徽工业大学".into();
+    let learned=vec![("安徽工业大学".into(),"安工大".into(),"in".into())];
+    let result=reconcile_records_with_aliases(&[book.clone()],&[bank.clone()],&options(3),&EntityDB::default(),&learned).unwrap();
+    assert_eq!(result.matched.len(),1);assert_eq!(result.matched[0].match_type,"learned_alias");
+    bank.direction="out".into();
+    let wrong=reconcile_records_with_aliases(&[book],&[bank],&options(3),&EntityDB::default(),&learned).unwrap();
+    assert_eq!(wrong.matched.len(),0);
+}

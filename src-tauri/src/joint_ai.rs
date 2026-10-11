@@ -112,6 +112,8 @@ async fn request_batched(s:&mut Review,config:&crate::deepseek_client::AIConfig,
         let key=if e.side!="invoice"&&!e.voucher.is_empty(){format!("{}:{}",e.date.get(..7).unwrap_or(&e.date),e.voucher)}else{e.id.clone()};
         (i,key,serde_json::to_vec(e).unwrap().len()+200)
     }));
+    let weights=s.entries.iter().map(|e|serde_json::to_vec(e).unwrap().len()+200).collect::<Vec<_>>();
+    let keys=s.entries.iter().map(|e|if e.side!="invoice"&&!e.voucher.is_empty(){format!("{}:{}",e.date.get(..7).unwrap_or(&e.date),e.voucher)}else{e.id.clone()}).collect::<Vec<_>>();
     let mut planned=plan.len();
     let mut queue:std::collections::VecDeque<_>=plan.into_iter().collect();
     let mut working=s.clone();working.ai_audit.clear();
@@ -126,7 +128,13 @@ async fn request_batched(s:&mut Review,config:&crate::deepseek_client::AIConfig,
         progress(&format!("发票 AI {label}：{} 条；已完成 {covered}/{} 条",indices.len(),s.entries.len()));
         working.ai_audit.push(json!({"event":"batch_start","batch":batch,"scope_ids":scope,"rows":indices.len(),"payload_bytes":payload.to_string().len()}));
         let callback=|m:&str|progress(&format!("{label} · {m}"));
-        let result=if oversized {Err("AI_CONTEXT_LIMIT：输入超过容量".to_string())}else{tokio::time::timeout(std::time::Duration::from_secs(600),request_compact(&mut working,config,&scope,payload,&callback)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()))};
+        let mut result=if oversized {Err("AI_CONTEXT_LIMIT：输入超过容量".to_string())}else{tokio::time::timeout(std::time::Duration::from_secs(600),request_compact(&mut working,config,&scope,payload.clone(),&callback)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()))};
+        for delay in [10,20,40] {
+            if !result.as_ref().err().is_some_and(|e|crate::ai_provider::transient_error(e)){break;}
+            progress(&format!("发票 AI {label}：服务暂时不可用，{delay}秒后续试；已完成分片保留"));
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            result=tokio::time::timeout(std::time::Duration::from_secs(600),request_compact(&mut working,config,&scope,payload.clone(),&callback)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()));
+        }
         match result {
             Ok(mut answer)=>{
                 for id in &answer.accepted_group_ids {
@@ -146,8 +154,8 @@ async fn request_batched(s:&mut Review,config:&crate::deepseek_client::AIConfig,
             },
             Err(e)=>{
                 working.ai_audit.push(json!({"event":"batch_failed","batch":batch,"error":e}));
-                let capacity=e.contains("AI_CONTEXT_LIMIT")||e.contains("context length");
-                if capacity && crate::ai_batch::split_bounded(&indices,&mut queue,&mut planned){continue;}
+                let capacity=e.contains("AI_CONTEXT_LIMIT")||e.contains("context length")||e.contains("输出达到长度上限");
+                if capacity && crate::ai_batch::split_weighted_bounded(&indices,&mut queue,&mut planned,&weights,&keys){continue;}
                 let e=if capacity {format!("{e}；最多3片，已停止继续拆分，请减少本次数据量或稍后重试") }else{e};
                 out.complete=false;out.issues.push(format!("分片 {batch}/{total} 未完成：{e}；已完成 {covered}/{} 条，剩余记录继续待核实。",s.entries.len()));
                 break;
@@ -240,12 +248,30 @@ async fn request_compact(
     let candidates:Vec<_>=s.groups.iter().filter(|g|g.status=="suggested"&&g.invoice_ids.iter().chain(&g.ledger_ids).any(|id|scope.contains(id))).map(|g|&g.id).collect();
     messages.push(json!({"role":"user","content":json!({"task":"这是本轮需要实际解决的剩余记录。先调用search_combinations核算剩余账套与同项目发票，不要心算或复述已通过组。已confirmed组不用返回。最终账套与发票两侧每条剩余记录都应匹配或在issues中用中文写明ID、维度、真实凭证/发票号及具体未匹配原因；未提供某维度账套则不核对该维度，零税发票不做税额核对。0个新组合不等于0条差异；客商不同和日期滞后不能单独作为未匹配理由，不能遗漏后返回complete=true。工具提交成功的组无需重写，最终issues只写差异与复核范围，保持简短。","reviewable_candidate_ids":candidates,"remaining_records":remaining}).to_string()}));
     messages.push(json!({"role":"user","content":focus.to_string()}));
+    let original_messages=messages.clone();
     let mut accepted_candidates=HashSet::<String>::new();
     let mut deferred_candidates=HashSet::<String>::new();
     let mut format_repairs=0;
     let mut coverage_repairs=0;
     let mut budget = crate::ai_review_budget::Budget::default();
-    for round in 0..crate::ai_review_budget::MAX_ROUNDS {
+    let mut skipped_models=Vec::<String>::new();
+    let mut model_round=0usize;
+    macro_rules! switch_model {($model:expr,$reason:expr) => {{
+        let model=$model.to_string();
+        crate::ai_provider::mark_unproductive(config,&model);
+        if config.provider=="openrouter" && !model.is_empty() && !skipped_models.contains(&model) && skipped_models.len()+1<crate::ai_provider::routes(config).len() {
+            skipped_models.push(model.clone());
+            s.ai_audit.push(json!({"event":"model_switched","model":model,"reason":$reason,"verified_groups_kept":submitted.len()}));
+            progress(&format!("{model} 复核未完成，切换下一免费模型；已验证组合保留"));
+            messages=original_messages.clone();
+            messages.push(json!({"role":"user","content":format!("前一模型未完成，已通过工具校验并暂存{}组；以下候选已决定采纳{}、待核{}。不要重复提交这些组；继续完整复核所有剩余记录，最终JSON逐条覆盖差异。",submitted.len(),json!(accepted_candidates),json!(deferred_candidates))}));
+            budget=crate::ai_review_budget::Budget::default();format_repairs=0;coverage_repairs=0;model_round=0;
+            continue;
+        }
+        return Err($reason.into());
+    }};}
+    for _ in 0..crate::ai_review_budget::MAX_ROUNDS*crate::ai_provider::routes(config).len() {
+        let round=model_round;model_round+=1;
         if serde_json::to_vec(&messages)
             .map_err(|e| e.to_string())?
             .len()
@@ -262,14 +288,14 @@ async fn request_compact(
         if budget.finalize(round) || format_repairs > 0 { body["tool_choice"]=json!("none"); }
         body["tools"].as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"search_records","description":"在本地全部分片按凭证、客商、简称或项目搜索原记录，offset分页每次20条；跨片、跨日期可匹配。","parameters":{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer"}},"required":["query"]}}}));
         progress(&format!("第 {} 轮，已验证 {} 个组合",round+1,submitted.len()));
-        let value:Value=crate::ai_provider::chat_progress(config,body,if crate::ai_batch::whole_first(config){240}else{120},progress).await?;
+        let value:Value=crate::ai_provider::chat_progress_excluding(config,body,if crate::ai_batch::whole_first(config){240}else{120},&skipped_models,progress).await?;
         s.ai_audit.push(json!({"event":"model_response","round":round+1,"model":value["model"],"usage":value["usage"],"routing_attempts":value["routing_attempts"]}));
         let choice = &value["choices"][0];
         let msg = &choice["message"];
         #[cfg(test)]
         println!("CLOUD round={} finish={} tool_calls={} submitted={}",round+1,choice["finish_reason"],msg["tool_calls"].as_array().map_or(0,Vec::len),submitted.len());
         if let Some(calls) = msg["tool_calls"].as_array().filter(|a| !a.is_empty()) {
-            if budget.finalize(round) || format_repairs > 0 { return Err("AI在收尾阶段仍请求工具调用，未应用不完整结果".into()); }
+            if budget.finalize(round) || format_repairs > 0 { switch_model!(crate::ai_provider::routed_model(&value),"AI在收尾阶段仍请求工具调用，未应用不完整结果"); }
             if calls.len() > 30 {
                 return Err("单轮工具请求过多".into());
             }
@@ -414,6 +440,7 @@ async fn request_compact(
             }
             let round_progress=budget.finish_round(round);
             if round_progress["new_progress_count"].as_u64()==Some(0){crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&value));}
+            if config.provider=="openrouter" && round_progress["status"]=="stalled" {switch_model!(crate::ai_provider::routed_model(&value),"连续3轮工具调用无新增有效核对进展");}
             if let Some(last)=s.ai_audit.last_mut() {last["round_progress"]=round_progress;}
             messages.push(json!({"role":"user","content":budget.hint()}));
             let next=if candidates.is_empty(){"本片没有待复核G编号候选，accepted_group_ids和deferred_group_ids必须留空。check_group/search_combinations只是验算，不会提交新组合；通过验算且符合本次金额口径的新组合须用submit_groups提交，或完整填入最终groups。已有confirmed组无需重传。"}else{"已有候选用review_candidates返回reviewable_candidate_ids中的G编号；新的组合用submit_groups或最终groups提交。check_group/search_combinations不会自动保存新组合。"};
@@ -435,7 +462,7 @@ async fn request_compact(
             Err(e)=>{
                 s.ai_audit.push(json!({"invalid_final_response":content,"parse_error":e.to_string()}));
                 crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&value));
-                if format_repairs>=2 {return Err(format!("AI结构化结果无效：{e}"));}
+                if format_repairs>=2 {switch_model!(crate::ai_provider::routed_model(&value),format!("AI结构化结果无效：{e}"));}
                 format_repairs+=1;messages.push(msg.clone());
                 messages.push(json!({"role":"user","content":"请将最终结果改为纯JSON对象，不要自然语言或Markdown：{\"complete\":true,\"accepted_group_ids\":[],\"deferred_group_ids\":[],\"groups\":[],\"issues\":[]}。通过工具暂存的决定已经保留，不要重复重传。issues填写实际未解决的问题。只有确实已完成全量核对才能complete=true。"}));
                 continue;
@@ -444,7 +471,7 @@ async fn request_compact(
         let invalid_dimensions=invalid_issue_dimensions(s,&answer.issues);
         if !invalid_dimensions.is_empty(){
             s.ai_audit.push(json!({"event":"invalid_issue_dimensions","issues":invalid_dimensions}));
-            if coverage_repairs>=2{return Err("AI对已确认或未导入的维度编造差异，未应用结果".into());}
+            if coverage_repairs>=2{switch_model!(crate::ai_provider::routed_model(&value),"AI对已确认或未导入的维度编造差异，未应用结果");}
             coverage_repairs+=1;messages.push(msg.clone());
             messages.push(json!({"role":"user","content":format!("以下issues维度不在对应行的剩余核对范围：{}。只对remaining_records.dimensions或invoice_review_facts.unmatched_dimensions逐条报告；already_confirmed_dimensions不是差异。收入和税额独立核对，收入缺账不能阻止已确认税额核销。请删除这些不成立的异常，修正最终JSON。",json!(invalid_dimensions))}));
             progress("已拒绝对已确认维度的错误差异，要求模型修正说明");
@@ -452,7 +479,7 @@ async fn request_compact(
         }
         if !answer.complete {
             s.ai_audit.push(json!({"event":"incomplete_final","response":answer_to_value(&answer)}));
-            if coverage_repairs>=2 {return Err("云端未完成全量核对，原核对结果保持不变".into());}
+            if coverage_repairs>=2 {switch_model!(crate::ai_provider::routed_model(&value),"云端未完成全量核对，原核对结果保持不变");}
             coverage_repairs+=1;
             crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&value));
             messages.push(msg.clone());
@@ -466,7 +493,7 @@ async fn request_compact(
         let unresolved=uncovered_records(s,scope,&all_accepted,&proposals,&answer.issues);
         if !invalid_ids.is_empty()||!unresolved.is_empty(){
             s.ai_audit.push(json!({"invalid_final_response":answer_to_value(&answer),"invalid_candidate_ids":invalid_ids,"unresolved_ledger_ids":unresolved}));
-            if coverage_repairs>=2{return Err("AI遗漏账套或发票剩余记录，或返回无效候选编号，未应用不完整结果".into());}
+            if coverage_repairs>=2{switch_model!(crate::ai_provider::routed_model(&value),"AI遗漏账套或发票剩余记录，或返回无效候选编号，未应用不完整结果");}
             crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&value));
             coverage_repairs+=1;messages.push(msg.clone());
             messages.push(json!({"role":"user","content":format!("不能宣称已完成：无效候选编号{}；遗漏的账套/发票行及维度{}。accepted/deferred只能使用reviewable_candidate_ids。请输出真实匹配groups或在issues用中文逐条列明剩余账套/发票ID、维度、凭证/发票号及不能匹配的原因（不得仅因客商不同或日期滞后排除）。完整remaining_records已提供。",json!(invalid_ids),json!(unresolved))}));continue;

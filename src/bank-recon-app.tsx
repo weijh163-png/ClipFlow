@@ -155,12 +155,13 @@ export default function App() {
     setResult(envelope.result); setCloud(envelope.cloud); LS.set('lastCloudSession', envelope.cloud.session_id)
     setSelectedGroup(null); setSelectedAlert(null); setFixedItems(new Set()); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()); setActiveSplit(null)
   }
+  const currentLearningScope = () => learningScope.trim() || fileB.split(/[\\/]/).pop() || null
   const runCloud = async () => {
     if (busyRef.current || !fileA || !fileB) return
     busyRef.current = true; setCloudBusy(true); setCloudError(''); setCloudProgress('准备完整数据…')
     const requestId = crypto.randomUUID(); cloudRequest.current = requestId
     try {
-      const envelope = await invoke<any>('cloud_reconcile_files', { fileBook: fileA, fileBank: fileB, opts: reconOptions, requestId, learningScope: learningScope.trim() || null })
+      const envelope = await invoke<any>('cloud_reconcile_files', { fileBook: fileA, fileBank: fileB, opts: reconOptions, requestId, learningScope: currentLearningScope() })
       if (cloudRequest.current === requestId) acceptCloudEnvelope(envelope)
     } catch (e) { setCloudError(String(e)) }
     finally { busyRef.current = false; setCloudBusy(false) }
@@ -255,7 +256,7 @@ export default function App() {
     setLoading(true); setError(''); setResult(null); setSelectedGroup(null); setSelectedAlert(null); setFixedItems(new Set()); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()); setCarryOver(null); setDataPeriod(''); setActiveSplit(null)
     setCloud(null); setCloudError('')
     try {
-      const r = await invoke('run_recon', { fileBook: fileA, fileBank: fileB, opts: { key_col: null, amount_col: null, date_col: null, tolerance: 0.5, date_tolerance: 30 } })
+      const r = await invoke('run_recon', { fileBook: fileA, fileBank: fileB, opts: { key_col: null, amount_col: null, date_col: null, tolerance: 0.5, date_tolerance: 30 }, learningScope: currentLearningScope() })
       if (!r || !(r as any).summary) { setError('对账返回数据异常'); setLoading(false); return }
       setResult(r)
       // 自动识别数据月份

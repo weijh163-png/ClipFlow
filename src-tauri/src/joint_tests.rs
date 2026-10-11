@@ -34,6 +34,7 @@ pub(super) fn session(entries: Vec<Entry>) -> Review {
         originals: vec![],
         ai_audit: vec![],
         subjects: vec![],
+        learned_rules: vec![],
     }
 }
 fn group(dim: &str, ii: &[&str], bb: &[&str]) -> Group {

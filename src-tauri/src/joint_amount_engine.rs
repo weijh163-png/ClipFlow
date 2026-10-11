@@ -17,7 +17,7 @@ fn affinity(a:&str,b:&str)->i32 {
     }0
 }
 fn score(s:&Review,a:&Unit,b:&Unit)->i32 {
-    a.rows.iter().map(|i| b.rows.iter().map(|j| {let x=&s.entries[*i];let y=&s.entries[*j];let rank=affinity(&x.party,&y.party).max(if !x.party.is_empty() && name(&y.summary).contains(&name(&x.party)){2}else{0});
+    a.rows.iter().map(|i| b.rows.iter().map(|j| {let x=&s.entries[*i];let y=&s.entries[*j];let rank=affinity(&x.party,&y.party).max(if !x.party.is_empty() && name(&y.summary).contains(&name(&x.party)){2}else{0}).max(super::learning::evidence_score(s,x,y,&y.side));
         let invoice=if x.side=="invoice"{x}else{y};
         // Prefer the red invoice whose original blue is outside this import;
         // an in-file red/blue pair can still explain itself without a ledger row.
@@ -27,6 +27,9 @@ fn score(s:&Review,a:&Unit,b:&Unit)->i32 {
 // Project hints rank exact amount candidates; they never gate the later amount-only pass.
 fn project(e:&Entry)->String { name(e.project.split(['（','(']).next().unwrap_or("")).trim_end_matches("餐厅").trim_end_matches("食堂").to_string() }
 fn memo(e:&Entry)->String { name(e.summary.split("收款人").next().unwrap_or("")).trim_matches([';', '；', ':', '：']).trim_end_matches("餐厅").trim_end_matches("食堂").to_string() }
+fn books_party(s:&Review,books:&[Unit],project_key:&str,party:&str)->bool {
+    books.iter().any(|u|u.rows.iter().any(|i|{let e=&s.entries[*i];project(e)==project_key&&name(&e.party)==name(party)}))
+}
 fn project_batches(s:&mut Review,d:&str,iv:&[Unit],bk:&[Unit])->bool {
     let mut projects:BTreeMap<String,Vec<Unit>>=BTreeMap::new();
     for b in bk.iter().filter(|b|free(s,b,d)) {
@@ -38,7 +41,7 @@ fn project_batches(s:&mut Review,d:&str,iv:&[Unit],bk:&[Unit])->bool {
     let mut aliases=BTreeMap::<String,HashSet<String>>::new();
     for u in iv {
         let e=&s.entries[u.rows[0]];let hint=memo(e);
-        let keys:Vec<_>=projects.keys().filter(|k|hint.chars().count()>=4&&(k.contains(&hint)||hint.contains(k.as_str()))).collect();
+        let keys:Vec<_>=projects.keys().filter(|k|hint.chars().count()>=4&&(k.contains(&hint)||hint.contains(k.as_str())) || s.learned_rules.iter().any(|r|r.enabled&&r.kind=="project"&&r.dimension==d&&name(&r.full_name).trim_end_matches("餐厅").trim_end_matches("食堂")==k.as_str()&&r.alias.chars().count()>=3&&hint.contains(&r.alias)&&books_party(s,bk,k,&r.context_party))).collect();
         if keys.len()==1 {assigned.insert(u.rows[0],keys[0].clone());aliases.entry(keys[0].clone()).or_default().insert(hint);if !e.party.is_empty(){parties.entry(name(&e.party)).or_default().insert(keys[0].clone());}}
     }
     for u in iv {if assigned.contains_key(&u.rows[0]){continue;}let e=&s.entries[u.rows[0]];let text=format!("{}{}",memo(e),name(&e.party));
@@ -111,7 +114,7 @@ fn one_many(s:&mut Review,d:&str,iv:&[Unit],bk:&[Unit],reverse:bool,budget:&mut 
 fn coherent(s:&Review,a:&Unit,b:&Unit)->bool {
     a.rows.iter().all(|i|b.rows.iter().any(|j|{
         let x=&s.entries[*i];let y=&s.entries[*j];
-        affinity(&x.party,&y.party)>0 || (!project(y).is_empty()&&memo(x).contains(&project(y)))
+        affinity(&x.party,&y.party)>0 || super::learning::evidence_score(s,if x.side=="invoice"{x}else{y},if x.side=="invoice"{y}else{x},if x.side=="invoice"{&y.side}else{&x.side})>0 || (!project(y).is_empty()&&memo(x).contains(&project(y)))
             || (!project(x).is_empty()&&memo(y).contains(&project(x)))
     }))
 }

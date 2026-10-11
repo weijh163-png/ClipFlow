@@ -91,6 +91,10 @@ fn cooldowns()-> &'static Mutex<std::collections::HashMap<(u64,String),Instant>>
 }
 fn account(config:&AIConfig)->u64 {use std::hash::{Hash,Hasher};let mut h=std::collections::hash_map::DefaultHasher::new();config.api_key.hash(&mut h);h.finish()}
 pub fn mark_unproductive(config:&AIConfig,model:&str){if config.provider!="deepseek"{if let Ok(mut c)=cooldowns().lock(){c.insert((account(config),model.into()),Instant::now());}}}
+pub fn transient_error(error:&str)->bool {
+    if error.contains("HTTP 400") || error.contains("HTTP 403") {return false;}
+    ["HTTP 429","HTTP 500","HTTP 502","HTTP 503","HTTP 504","连接超时","网络连接失败","响应接收中断"].iter().any(|s|error.contains(s))
+}
 pub fn routed_model(response:&Value)->&str {response["routed_model"].as_str().or_else(||response["model"].as_str()).unwrap_or("")}
 fn cooling(config:&AIConfig,model:&str)->bool {cooldowns().lock().ok().and_then(|c|c.get(&(account(config),model.into())).copied()).is_some_and(|t|t.elapsed()<Duration::from_secs(300))}
 
@@ -169,15 +173,21 @@ async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[Stri
         progress(&format!("{model} 未完成：{error}；自动尝试下一个免费模型"));
         attempts.push(json!({"model":model,"error":error}));
     }
+    if attempts.iter().any(|a|a["error"].as_str().is_some_and(|e|e.contains("context length") || e.contains("maximum context"))) {
+        return Err(format!("AI_CONTEXT_LIMIT：服务端报告本片超过模型上下文容量，将按最多3片重新核对。{}",json!(attempts)));
+    }
     Err(format!("免费模型本轮均未成功，已停止重复请求；已完成分片保留。{}",json!(attempts)))
 }
 pub async fn send_chat(config:&AIConfig,body:Value,timeout:u64)->Result<reqwest::Response,String>{
     send_routed(config,body,timeout,&[],&|_|{}).await.map(|x|x.0)
 }
 pub async fn chat(config:&AIConfig,body:Value,timeout:u64)->Result<Value,String>{chat_progress(config,body,timeout,&|_|{}).await}
-pub async fn chat_progress(config:&AIConfig,mut body:Value,timeout:u64,progress:&(dyn Fn(&str)+Sync))->Result<Value,String>{
+pub async fn chat_progress(config:&AIConfig,body:Value,timeout:u64,progress:&(dyn Fn(&str)+Sync))->Result<Value,String>{
+    chat_progress_excluding(config,body,timeout,&[],progress).await
+}
+pub async fn chat_progress_excluding(config:&AIConfig,mut body:Value,timeout:u64,skip:&[String],progress:&(dyn Fn(&str)+Sync))->Result<Value,String>{
     if config.provider=="openrouter"{body["stream"]=json!(true);body["stream_options"]=json!({"include_usage":true});}
-    let mut excluded=vec![];let mut audit=vec![];
+    let mut excluded=skip.to_vec();let mut audit=vec![];
     for _ in 0..routes(config).len(){
         let (response,model,attempts)=match send_routed(config,body.clone(),timeout,&excluded,progress).await {
             Ok(value)=>value,
@@ -234,6 +244,12 @@ fn decode_chat(raw:&str)->Result<Value,String>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn retry_only_temporary_transport_failures() {
+        assert!(transient_error("HTTP 429: rate limited"));
+        assert!(transient_error("网络连接失败"));
+        assert!(!transient_error("免费模型本轮均未成功：HTTP 403 unavailable；输出达到长度上限"));
+        assert!(!transient_error("HTTP 400: context length exceeded"));
+    }
     #[test] fn requested_priority_and_flash_option_are_stable(){
         let mut c=preset("openrouter").unwrap();
         assert_eq!(&routes(&c)[..3],&FREE_PRIORITY.map(str::to_string));

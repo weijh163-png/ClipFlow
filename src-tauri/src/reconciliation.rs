@@ -921,7 +921,7 @@ fn unlikeliness_score(item: &UnmatchedItem, other_side: &[UnmatchedItem]) -> i32
 }
 
 // 同步核心逻辑，由异步命令在 spawn_blocking 中调用
-fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Result<MatchResult, String> {
+fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions, learning_scope: Option<&str>) -> Result<MatchResult, String> {
     let book = parse_enterprise(file_book).map_err(|e| format!("企业明细解析失败: {}", e))?;
     let bank = parse_bank(file_bank).map_err(|e| format!("银行流水解析失败: {}", e))?;
     if book.is_empty() { return Err("企业明细无有效数据行".into()); }
@@ -935,10 +935,14 @@ fn run_recon_sync(file_book: &str, file_bank: &str, opts: &ReconOptions) -> Resu
         }
     }
     save_entity_db(&entity_db);
-    reconcile_records(&book, &bank, opts, &entity_db)
+    let aliases=learning_scope.filter(|s|!s.trim().is_empty()).map(crate::cloud_reconciliation::active_local_aliases).transpose()?.unwrap_or_default();
+    reconcile_records_with_aliases(&book, &bank, opts, &entity_db, &aliases)
 }
 
 pub(crate) fn reconcile_records(book: &[Rec], bank: &[Rec], opts: &ReconOptions, entity_db: &EntityDB) -> Result<MatchResult, String> {
+    reconcile_records_with_aliases(book,bank,opts,entity_db,&[])
+}
+fn reconcile_records_with_aliases(book: &[Rec], bank: &[Rec], opts: &ReconOptions, entity_db: &EntityDB, learned:&[(String,String,String)]) -> Result<MatchResult, String> {
     let fast_mode = book.len() > 20000 || bank.len() > 20000;
     let tol = opts.tolerance.unwrap_or(0.5);
     if !tol.is_finite() || tol < 0.0 { return Err("金额容差必须为非负有限数字".into()); }
@@ -946,6 +950,17 @@ pub(crate) fn reconcile_records(book: &[Rec], bank: &[Rec], opts: &ReconOptions,
     let dtol = opts.date_tolerance.unwrap_or(3).max(0);
     let mut ub = HashSet::new(); let mut ubk = HashSet::new();
     let mut matched = Vec::new();
+
+    // A confirmed scoped alias may bridge posting delays; amount and source direction remain exact.
+    for (full,alias,direction) in learned {
+        for (bi,be) in book.iter().enumerate() {
+            if ub.contains(&bi) || be.direction!=*direction || !be.summary.contains(alias) {continue;}
+            if let Some((bki,bke))=bank.iter().enumerate().find(|(i,k)|!ubk.contains(i)&&k.direction==*direction&&k.counterparty.trim()==full&&to_cents(k.amount)==to_cents(be.amount)) {
+                matched.push(MatchRecord {confidence:1.0,match_type:"learned_alias".into(),details:format!("人工确认简称 {alias} ↔ {full}"),book_amount:be.amount,bank_amount:bke.amount,diff:0.0,book_row:record_trace(be),bank_row:record_trace(bke),evidence:"同账套已确认规则；金额及借贷方向精确一致".into(),score:100});
+                ub.insert(bi);ubk.insert(bki);
+            }
+        }
+    }
 
     // R1: direction + amount exact（分精度）+ date ±dtol + tokens ≥30%
     for (bi, be) in book.iter().enumerate().take(if fast_mode { 5000 } else { usize::MAX }) {
@@ -1168,8 +1183,8 @@ pub(crate) fn reconcile_records(book: &[Rec], bank: &[Rec], opts: &ReconOptions,
 
 // 异步 Tauri 命令 — 移出主线程防止 UI 死锁
 #[tauri::command]
-pub async fn run_recon(file_book: String, file_bank: String, opts: ReconOptions) -> Result<MatchResult, String> {
-    tauri::async_runtime::spawn_blocking(move || run_recon_sync(&file_book, &file_bank, &opts))
+pub async fn run_recon(file_book: String, file_bank: String, opts: ReconOptions, learning_scope: Option<String>) -> Result<MatchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || run_recon_sync(&file_book, &file_bank, &opts,learning_scope.as_deref()))
         .await
         .map_err(|e| format!("对账任务异常: {}", e))?
 }

@@ -12,6 +12,20 @@ pub fn split_bounded(indices:&[usize], queue:&mut std::collections::VecDeque<Vec
     queue.push_front(indices[mid..].to_vec());queue.push_front(indices[..mid].to_vec());
     *planned+=1;true
 }
+pub fn split_weighted_bounded(indices:&[usize],queue:&mut std::collections::VecDeque<Vec<usize>>,planned:&mut usize,weights:&[usize],keys:&[String])->bool{
+    if indices.len()<2 || *planned>=MAX_PARTS{return false;}
+    let total:usize=indices.iter().map(|i|weights[*i]).sum();
+    let mut sum=0usize;let mut best=None;
+    for cut in 1..indices.len(){
+        sum+=weights[indices[cut-1]];
+        if keys[indices[cut-1]]!=keys[indices[cut]] {
+            let gap=(sum as i64*2-total as i64).unsigned_abs();
+            if best.is_none_or(|(_,old)|gap<old){best=Some((cut,gap));}
+        }
+    }
+    let cut=best.map_or(indices.len()/2,|(i,_)|i);
+    queue.push_front(indices[cut..].to_vec());queue.push_front(indices[..cut].to_vec());*planned+=1;true
+}
 pub fn whole_first(config:&crate::deepseek_client::AIConfig)->bool {
     #[cfg(test)] if config.provider=="mock" {return config.model=="mock-whole";}
     config.provider=="openrouter"
@@ -80,6 +94,14 @@ pub fn text_chunks(text:&str)->Vec<&str> {
         let first=q.pop_front().unwrap();assert!(split_bounded(&first,&mut q,&mut planned));
         let first=q.pop_front().unwrap();assert!(!split_bounded(&first,&mut q,&mut planned));
         let mut recovered=first;for p in q {recovered.extend(p);}assert_eq!(recovered,all);assert_eq!(planned,3);
+    }
+    #[test] fn weighted_retry_keeps_vouchers_together_and_all_rows(){
+        let rows:Vec<_>=(0..8).collect();let weights=[100,100,100,3000,3000,100,100,100];
+        let keys=(0..8).map(|i|format!("v{}",i/2)).collect::<Vec<_>>();
+        let mut queue=std::collections::VecDeque::new();let mut planned=1;
+        assert!(split_weighted_bounded(&rows,&mut queue,&mut planned,&weights,&keys));
+        assert_eq!(queue.iter().flatten().copied().collect::<Vec<_>>(),rows);
+        assert_eq!(queue.front().unwrap().len()%2,0);
     }
     #[test] fn complete_bounded_and_voucher_preserved(){
         let p=plan((0..1201).map(|i|(i,format!("v{}",i/3),100)));

@@ -10,6 +10,20 @@ pub struct AliasInput {
 fn norm(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
+pub fn inferred(s:&Session,d:&Decision)->Vec<AliasInput> {
+    let Ok(book)=lookup(s,&d.proposal.book_ids,true) else{return vec![]};
+    let Ok(bank)=lookup(s,&d.proposal.bank_ids,false) else{return vec![]};
+    let mut out=vec![];
+    for k in bank {let full=norm(&k.counterparty);if full.chars().count()<4 {continue;}
+        let first=full.chars().next().unwrap();let last=if full.ends_with("大学"){'大'}else{full.chars().last().unwrap()};
+        for b in &book {let chars:Vec<char>=norm(&b.summary).chars().collect();
+            let alias=(2..=8.min(chars.len())).rev().find_map(|n|chars.windows(n).map(|w|w.iter().collect::<String>()).find(|v|{
+                let mut source=full.chars();v.starts_with(first)&&v.ends_with(last)&&v!=&full&&v.chars().all(|ch|source.by_ref().any(|c|c==ch))
+            }));
+            if let Some(alias)=alias {let a=AliasInput{full_name:full.clone(),alias,kind:"party_alias".into()};if validate_alias(s,d,&a).is_ok()&&!out.iter().any(|x:&AliasInput|x.alias==a.alias&&x.full_name==a.full_name){out.push(a);}}
+        }
+    }out
+}
 fn validate_alias(s: &Session, d: &Decision, a: &AliasInput) -> Result<(), String> {
     if d.status != "confirmed" {
         return Err("先确认匹配，再学习单位关系".into());
@@ -84,6 +98,7 @@ pub fn candidate(s: &Session, d: &Decision, a: &AliasInput) -> Result<LearnedRul
         replay_conflicts: 0,
         replay_status: "等待历史验证".into(),
         user_disabled: false,
+        narrow_enabled: false,
     })
 }
 pub fn save_candidate(
@@ -142,11 +157,7 @@ pub fn replay(conn: &Connection) -> Result<Vec<LearnedRule>, String> {
                 {
                     continue;
                 }
-                let parties: HashSet<_> = rows
-                    .iter()
-                    .filter(|r| !r.counterparty.trim().is_empty())
-                    .map(|r| norm(&r.counterparty))
-                    .collect();
+                let bank_parties: HashSet<_> = k.iter().filter(|r|!r.counterparty.trim().is_empty()).map(|r|norm(&r.counterparty)).collect();
                 // File renames/reordering must not manufacture independent evidence.
                 // When identical transactions have no unique reference, count conservatively once.
                 let mut legs = k
@@ -155,12 +166,12 @@ pub fn replay(conn: &Connection) -> Result<Vec<LearnedRule>, String> {
                     .collect::<Vec<_>>();
                 legs.sort();
                 let key = serde_json::to_string(&legs).unwrap();
-                if parties.len() == 1 && parties.contains(&rule.full_name) {
+                if bank_parties.len() == 1 && bank_parties.contains(&rule.full_name) {
                     if legs.iter().all(|leg| !consumed_evidence.contains(leg)) {
                         positives.insert(key);
                         consumed_evidence.extend(legs);
                     }
-                } else if !parties.is_empty() {
+                } else if !bank_parties.is_empty() {
                     negatives.insert(key);
                 }
             }
@@ -169,13 +180,14 @@ pub fn replay(conn: &Connection) -> Result<Vec<LearnedRule>, String> {
         rule.replay_conflicts = negatives.len();
         rule.replay_status = if !negatives.is_empty() {
             "存在已确认历史冲突，保持停用"
-        } else if positives.len() < 2 {
-            "不足两组独立已确认交易，待验证"
+        } else if positives.len()<2 {
+            "一组人工确认；仅当前企业/账户本地精确金额候选启用"
         } else {
-            "历史回放通过"
+            "当前企业/账户历史回放通过"
         }
         .into();
-        rule.enabled = positives.len() >= 2 && negatives.is_empty() && !rule.user_disabled;
+        rule.narrow_enabled=!positives.is_empty() && negatives.is_empty() && !rule.user_disabled;
+        rule.enabled = positives.len()>=2 && negatives.is_empty() && !rule.user_disabled;
         save_rule(conn, rule)?;
     }
     Ok(all)

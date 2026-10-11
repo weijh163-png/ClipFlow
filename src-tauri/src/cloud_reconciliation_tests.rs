@@ -203,6 +203,17 @@ fn alias_requires_two_independent_confirmations_replays_and_undo_disables() {
     assert!(!rules(&c).unwrap()[0].enabled);
 }
 #[test]
+fn one_manual_confirmation_teaches_scoped_local_alias_then_undo_removes_it(){
+    let mut c=Connection::open_in_memory().unwrap();init_store(&c).unwrap();
+    let mut s=alias_session("one","month1");s.decisions[0].proposal.aliases.clear();
+    save_session(&c,&s).unwrap();update_decision(&mut c,"one","C0001","confirm").unwrap();
+    let rules=alias_learning::replay(&c).unwrap();
+    let alias=rules.iter().find(|r|r.alias=="安工大"&&r.full_name=="安徽工业大学").unwrap();
+    assert!(alias.narrow_enabled);assert!(!alias.enabled);
+    update_decision(&mut c,"one","C0001","undo").unwrap();
+    assert!(alias_learning::replay(&c).unwrap().iter().all(|r|!r.narrow_enabled));
+}
+#[test]
 fn alias_conflict_and_explicit_disable_are_not_overridden() {
     let mut c = Connection::open_in_memory().unwrap();
     init_store(&c).unwrap();
@@ -222,10 +233,11 @@ fn alias_conflict_and_explicit_disable_are_not_overridden() {
     let s = load_session(&c, "a").unwrap();
     alias_learning::save_candidate(&c, &s, &s.decisions[0], &alias()).unwrap();
     let r = alias_learning::replay(&c).unwrap();
-    assert_eq!(r[0].replay_conflicts, 1);
-    assert!(!r[0].enabled);
+    let original=r.iter().find(|rule|rule.full_name=="安徽工业大学").unwrap();
+    assert_eq!(original.replay_conflicts, 1);
+    assert!(!original.enabled);
     update_decision(&mut c, "c", "C0001", "undo").unwrap();
-    let mut r = rules(&c).unwrap().remove(0);
+    let mut r = rules(&c).unwrap().into_iter().find(|rule|rule.full_name=="安徽工业大学").unwrap();
     assert!(r.enabled);
     r.user_disabled = true;
     save_rule(&c, &r).unwrap();

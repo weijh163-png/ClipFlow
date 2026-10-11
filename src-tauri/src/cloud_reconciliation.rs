@@ -170,6 +170,8 @@ pub struct LearnedRule {
     pub replay_status: String,
     #[serde(default)]
     pub user_disabled: bool,
+    #[serde(default)]
+    pub narrow_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -936,7 +938,9 @@ fn update_decision(
         }
         s.decisions[pos].status = "confirmed".into();
         let mut saved = 0;
-        for alias in &s.decisions[pos].proposal.aliases {
+        let mut aliases=s.decisions[pos].proposal.aliases.clone();
+        aliases.extend(alias_learning::inferred(&s,&s.decisions[pos]));
+        for alias in &aliases {
             if alias_learning::save_candidate(&tx, &s, &s.decisions[pos], alias).is_ok() {
                 saved += 1;
             }
@@ -1052,6 +1056,9 @@ pub async fn cloud_recon_load(session_id: String) -> Result<CloudEnvelope, Strin
 #[tauri::command]
 pub async fn cloud_recon_rules() -> Result<Vec<LearnedRule>, String> {
     alias_learning::replay(&store()?)
+}
+pub(crate) fn active_local_aliases(scope:&str)->Result<Vec<(String,String,String)>,String>{
+    Ok(alias_learning::replay(&store()?)?.into_iter().filter(|r|r.narrow_enabled&&r.scope==scope&&r.kind=="party_alias").map(|r|(r.full_name,r.alias,r.direction)).collect())
 }
 
 #[tauri::command]

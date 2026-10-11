@@ -8,6 +8,8 @@ use std::sync::Mutex;
 pub(crate) mod ai;
 #[path = "joint_amount_engine.rs"]
 mod local_rules;
+#[path = "joint_learning.rs"]
+mod learning;
 static STORE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +70,8 @@ pub struct Review {
     pub ai_audit: Vec<serde_json::Value>,
     #[serde(default)]
     pub subjects: Vec<local_rules::Subject>,
+    #[serde(default)]
+    pub learned_rules: Vec<learning::Rule>,
 }
 pub(super) fn money(v: &str) -> Result<i64, String> {
     let s: String = v
@@ -468,6 +472,7 @@ pub(super) fn prepare(
         originals: vec![],
         ai_audit: vec![],
         subjects: vec![],
+        learned_rules: vec![],
     };
     let mut seen = HashSet::new();
     for (side, paths) in [("invoice", vec![invoice]), ("income", income), ("tax", tax)] {
@@ -523,6 +528,7 @@ pub(super) fn prepare(
             ));
         }
     }
+    s.learned_rules=learning::active_rules(&conn()?,&s)?;
     local_rules::apply(&mut s);
     Ok(s)
 }
@@ -591,7 +597,7 @@ fn conn() -> Result<Connection, String> {
     let dir = crate::ai_db::app_data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let c = Connection::open(dir.join("invoice_joint_review.db")).map_err(|e| e.to_string())?;
-    c.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, created TEXT NOT NULL, body TEXT NOT NULL);").map_err(|e|e.to_string())?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, created TEXT NOT NULL, body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS learned_rules(id TEXT PRIMARY KEY, body TEXT NOT NULL);").map_err(|e|e.to_string())?;
     Ok(c)
 }
 fn save(c: &Connection, s: &Review) -> Result<(), String> {
@@ -623,6 +629,7 @@ pub async fn joint_rerun_local(id:String)->Result<Review,String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard=STORE.lock().map_err(|e|e.to_string())?;
         let c=conn()?;let mut s=load(&c,&id)?;
+        s.learned_rules=learning::active_rules(&c,&s)?;
         rerun_local(&mut s);save(&c,&s)?;Ok(s)
     }).await.map_err(|e|e.to_string())?
 }
@@ -680,6 +687,7 @@ pub fn joint_review_decide(id: String, group_id: String, action: String) -> Resu
         _ => return Err("未知操作".into()),
     };
     save(&c, &s)?;
+    if matches!(action.as_str(),"confirm"|"undo"|"reject") {learning::replay(&c)?;}
     Ok(s)
 }
 #[tauri::command]
@@ -705,6 +713,7 @@ pub fn joint_review_manual(
     check(&s, &g)?;
     s.groups.push(g);
     save(&c, &s)?;
+    learning::replay(&c)?;
     Ok(s)
 }
 

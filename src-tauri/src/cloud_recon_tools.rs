@@ -276,6 +276,8 @@ pub async fn request(
         let cells=r.source.as_ref().map_or(0,|e|serde_json::to_vec(&e.cells).unwrap().len());
         (i,key,cells+r.summary.len()+r.counterparty.len()+r.voucher.len()+120)
     }));
+    let weights=all.iter().map(|r|r.source.as_ref().map_or(0,|e|serde_json::to_vec(&e.cells).unwrap().len())+r.summary.len()+r.counterparty.len()+r.voucher.len()+120).collect::<Vec<_>>();
+    let keys=all.iter().enumerate().map(|(i,r)|if i<s.book.len()&&!r.voucher.is_empty(){format!("{}:{}",r.date.get(..7).unwrap_or(&r.date),r.voucher)}else{r.id.clone()}).collect::<Vec<_>>();
     let ids:Vec<_>=all.iter().map(|r|r.id.clone()).collect();
     let mut planned=plan.len();
     let mut queue:std::collections::VecDeque<_>=plan.into_iter().collect();
@@ -323,7 +325,13 @@ pub async fn request(
         let label=if completed==0&&indices.len()==ids.len(){"整表核对".to_string()}else{format!("分片 {batch}/{total}")};
         let notify=|m:&str|progress(&format!("银行 AI {label} · {m}"));
         notify(&format!("{} 条，已完成 {} 条",indices.len(),s.sent_book+s.sent_bank));
-        let result=if oversized {Err("AI_CONTEXT_LIMIT：输入超过容量".to_string())}else{tokio::time::timeout(std::time::Duration::from_secs(600),request_chunk(config,&mut working,part,&notify)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()))};
+        let mut result=if oversized {Err("AI_CONTEXT_LIMIT：输入超过容量".to_string())}else{tokio::time::timeout(std::time::Duration::from_secs(600),request_chunk(config,&mut working,part.clone(),&notify)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()))};
+        for delay in [10,20,40] {
+            if !result.as_ref().err().is_some_and(|e|crate::ai_provider::transient_error(e)){break;}
+            notify(&format!("服务暂时不可用，{delay}秒后续试；已完成分片保留"));
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            result=tokio::time::timeout(std::time::Duration::from_secs(600),request_chunk(config,&mut working,part.clone(),&notify)).await.unwrap_or_else(|_|Err("本片超过10分钟".into()));
+        }
         match result {
             Ok(response)=>{
                 for id in response.flagged_local_match_ids {
@@ -344,8 +352,8 @@ pub async fn request(
             },
             Err(e)=>{
                 working.tool_audit.push(json!({"event":"batch_failed","batch":batch,"error":e}));
-                let capacity=e.contains("AI_CONTEXT_LIMIT")||e.contains("context length");
-                if capacity && crate::ai_batch::split_bounded(&indices,&mut queue,&mut planned){continue;}
+                let capacity=e.contains("AI_CONTEXT_LIMIT")||e.contains("context length")||e.contains("输出达到长度上限");
+                if capacity && crate::ai_batch::split_weighted_bounded(&indices,&mut queue,&mut planned,&weights,&keys){continue;}
                 let e=if capacity {format!("{e}；最多3片，已停止继续拆分，请减少本次数据量或稍后重试") }else{e};
                 complete=false;merged.issues.push(format!("分片 {batch}/{total} 未完成：{e}；已完成 {} 条，剩余记录待核实。",s.sent_book+s.sent_bank));break;
             }
@@ -376,7 +384,24 @@ async fn request_chunk(
     ];
     let mut budget = crate::ai_review_budget::Budget::default();
     let mut rejected_finals = 0usize;
-    for round in 0..crate::ai_review_budget::MAX_ROUNDS {
+    let original_messages=messages.clone();
+    let mut skipped_models=Vec::<String>::new();
+    let mut model_round=0usize;
+    macro_rules! switch_model {($model:expr,$reason:expr) => {{
+        let model=$model.to_string();
+        crate::ai_provider::mark_unproductive(config,&model);
+        if config.provider=="openrouter" && !model.is_empty() && !skipped_models.contains(&model) && skipped_models.len()+1<crate::ai_provider::routes(config).len() {
+            skipped_models.push(model.clone());
+            s.tool_audit.push(json!({"event":"model_switched","model":model,"reason":$reason}));
+            progress(&format!("{model} 结果未通过校验，自动切换下一免费模型"));
+            messages=original_messages.clone();
+            budget=crate::ai_review_budget::Budget::default();rejected_finals=0;model_round=0;
+            continue;
+        }
+        return Err($reason.into());
+    }};}
+    for _ in 0..crate::ai_review_budget::MAX_ROUNDS*crate::ai_provider::routes(config).len() {
+        let round=model_round;model_round+=1;
         progress(&format!(
             "AI原表复核第{}轮：已执行{}次原表读取或计算",
             round + 1,
@@ -389,11 +414,11 @@ async fn request_chunk(
         {
             return Err("AI_CONTEXT_LIMIT：本片上下文达到容量，需要缩小分片".into());
         }
-        let body:Value=crate::ai_provider::chat_progress(config,json!({"model":config.model,"messages":messages,"tools":definitions(),"tool_choice":if budget.finalize(round){"none"}else{"auto"},"response_format":{"type":"json_object"},"temperature":0.1,"max_tokens":8192}),if crate::ai_batch::whole_first(config){240}else{120},progress).await?;
+        let body:Value=crate::ai_provider::chat_progress_excluding(config,json!({"model":config.model,"messages":messages,"tools":definitions(),"tool_choice":if budget.finalize(round){"none"}else{"auto"},"response_format":{"type":"json_object"},"temperature":0.1,"max_tokens":8192}),if crate::ai_batch::whole_first(config){240}else{120},&skipped_models,progress).await?;
         s.tool_audit.push(json!({"event":"model_response","round":round+1,"model":body["model"],"usage":body["usage"],"routing_attempts":body["routing_attempts"]}));
         let choice = &body["choices"][0];
         if choice["finish_reason"] == "tool_calls" {
-            if budget.finalize(round) { return Err("AI在收尾阶段仍请求工具调用，未应用不完整结果".into()); }
+            if budget.finalize(round) { switch_model!(crate::ai_provider::routed_model(&body),"AI在收尾阶段仍请求工具调用，未应用不完整结果"); }
             let calls = choice["message"]["tool_calls"]
                 .as_array()
                 .ok_or("工具调用格式错误")?;
@@ -421,6 +446,7 @@ async fn request_chunk(
             }
             let round_progress = budget.finish_round(round);
             if round_progress["new_progress_count"].as_u64()==Some(0){crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&body));}
+            if config.provider=="openrouter" && round_progress["status"]=="stalled" {switch_model!(crate::ai_provider::routed_model(&body),"连续3轮工具调用没有新增有效核对进展");}
             if round_progress["new_progress_count"].as_u64().unwrap_or(0)>0 {rejected_finals=0;}
             if let Some(last) = s.tool_audit.last_mut() { last["round_progress"] = round_progress; }
             progress(&budget.hint());
@@ -431,7 +457,7 @@ async fn request_chunk(
                 Ok(r)=>r,
                 Err(error)=>{
                     crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&body));
-                    rejected_final(s,&mut budget,round,&mut rejected_finals,&error,choice)?;
+                    if let Err(reason)=rejected_final(s,&mut budget,round,&mut rejected_finals,&error,choice){switch_model!(crate::ai_provider::routed_model(&body),reason);}
                     messages.push(choice["message"].clone());
                     messages.push(json!({"role":"user","content":format!("最终结果未通过协议解析：{error}。请保持证据不变并按系统规定返回纯JSON。issues须字符串数组，parse_findings须真实来源坐标，不能填写示例值。") }));
                     continue;
@@ -445,7 +471,7 @@ async fn request_chunk(
                 })
             });
             if !s.originals.is_empty() && missing {
-                rejected_final(s,&mut budget,round,&mut rejected_finals,"缺少双方原表成功读取证据",choice)?;
+                if let Err(reason)=rejected_final(s,&mut budget,round,&mut rejected_finals,"缺少双方原表成功读取证据",choice){switch_model!(crate::ai_provider::routed_model(&body),reason);}
                 messages.push(json!({"role":"assistant","content":choice["message"]["content"]}));
                 messages.push(json!({"role":"user","content":"尚未完成双方原表独立复核。必须分别成功调用read_source_rows读取book和bank原表后再提交最终结果。"}));
                 continue;
@@ -453,13 +479,13 @@ async fn request_chunk(
             let mut validation=s.clone();
             if let Err(error)=apply_response(&mut validation,result.clone()) {
                 if error.contains("完整数据集") && rejected_finals==0 {
-                    rejected_final(s,&mut budget,round,&mut rejected_finals,&error,choice)?;
+                    if let Err(reason)=rejected_final(s,&mut budget,round,&mut rejected_finals,&error,choice){switch_model!(crate::ai_provider::routed_model(&body),reason);}
                     messages.push(choice["message"].clone());
                     messages.push(json!({"role":"user","content":format!("响应的数据集标识错误，不能填‘原样回传’等示例文字。请只修复协议标识，保留你实际核对的匹配和问题：dataset_id必须为{}，book_count必须为{}，bank_count必须为{}。然后返回完整JSON，未核对的内容不得虚构。",json!(s.dataset_id),s.book.len(),s.bank.len())}));
                     continue;
                 }
                 crate::ai_provider::mark_unproductive(config,crate::ai_provider::routed_model(&body));
-                rejected_final(s,&mut budget,round,&mut rejected_finals,&error,choice)?;
+                if let Err(reason)=rejected_final(s,&mut budget,round,&mut rejected_finals,&error,choice){switch_model!(crate::ai_provider::routed_model(&body),reason);}
                 let manifest:Vec<_>=s.originals.iter().enumerate().map(|(i,w)|json!({"side":if i==0{"book"}else{"bank"},"sheets":w.sheets.iter().map(|t|json!({"name":t.name,"first_row":t.row_start,"last_row":t.row_start+t.rows.len()-1})).collect::<Vec<_>>()})).collect();
                 messages.push(choice["message"].clone());
                 messages.push(json!({"role":"user","content":format!("最终结果校验失败：{error}。原表清单：{}。请核实并纠正来源坐标，禁止虚构工作表或使用0行。parse_findings只列具体解析错误，无错误用空数组；业务待核实或缺少企业名等信息写入issues，不能伪造解析错误。必须保留真实发现的问题。",serde_json::to_string(&manifest).unwrap())}));
