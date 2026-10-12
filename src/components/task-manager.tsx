@@ -20,7 +20,7 @@ import {
 } from "@dnd-kit/sortable"
 import { TaskCard, type Task } from "@/components/task-card"
 import { CompletedTasks } from "@/components/completed-tasks"
-import { loadTasks, saveTask, deleteTaskFromDb, findTaskByTaxId, isTaxTaskDeleted, markTaxTaskDeleted } from "@/lib/db"
+import { loadTasks, saveTask, deleteTaskFromDb, deleteCompletedTasksFromDb, findTaskByTaxId, isTaxTaskDeleted, markTaxTaskDeleted } from "@/lib/db"
 import { listen } from "@tauri-apps/api/event"
 import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus, Grid3X3, List, AlertTriangle, Zap } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -554,6 +554,14 @@ export default function TaskManager() {
     deleteTaskFromDb(id).catch(() => {})
   }, [tasks])
 
+  const handleDeleteCompleted = useCallback(async (ids: string[]) => {
+    try {
+      await deleteCompletedTasksFromDb(ids)
+    } finally {
+      setTasks(await loadTasks())
+    }
+  }, [])
+
   const handleAddTask = useCallback((newTask: Omit<Task, "id" | "completed">) => {
     const task: Task = {
       ...newTask,
@@ -643,11 +651,10 @@ export default function TaskManager() {
     setIsManualSort((prev) => !prev)
   }
 
-  // 键盘快捷键 + 应用启动时自动聚焦
+  useEffect(() => { quickInputRef.current?.focus() }, [])
+
+  // 保持快捷键使用当前任务状态，删除时同步写入数据库。
   useEffect(() => {
-    // 应用启动时自动聚焦输入框
-    quickInputRef.current?.focus()
-    
     const handleKeyDown = (e: KeyboardEvent) => {
       // Ctrl+N 聚焦输入框
       if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
@@ -664,8 +671,8 @@ export default function TaskManager() {
         return
       }
       
-      // 如果正在输入框中输入，不处理其他快捷键
-      if (document.activeElement === quickInputRef.current) {
+      // 输入区和弹窗中的按键不应触发任务操作。
+      if ((e.target as HTMLElement)?.closest('input, textarea, [contenteditable="true"], [role="dialog"], [role="alertdialog"]')) {
         return
       }
       
@@ -697,7 +704,7 @@ export default function TaskManager() {
       // Delete 删除选中任务
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTaskId) {
         e.preventDefault()
-        setTasks(prev => prev.filter(t => t.id !== selectedTaskId))
+        handleDelete(selectedTaskId)
         const currentIndex = sortedTasks.findIndex(t => t.id === selectedTaskId)
         setSelectedTaskId(sortedTasks[currentIndex + 1]?.id || sortedTasks[currentIndex - 1]?.id || null)
         return
@@ -712,7 +719,7 @@ export default function TaskManager() {
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [])
+  }, [selectedTaskId, sortedTasks, handleToggle, handleDelete])
 
   return (
     <div className="space-y-6">
@@ -900,7 +907,7 @@ export default function TaskManager() {
       </div>
 
       {/* 已完成任务折叠区 */}
-      <CompletedTasks tasks={completedTasks} onToggle={handleToggle} />
+      <CompletedTasks tasks={completedTasks} onToggle={handleToggle} onDelete={handleDeleteCompleted} />
 
       {/* 任务统计信息 */}
       <div className="text-center text-xs text-muted-foreground/50 pt-2">

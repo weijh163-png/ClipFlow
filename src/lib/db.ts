@@ -235,6 +235,22 @@ export async function deleteTaskFromDb(id: string): Promise<void> {
   await emit("tasks-changed")
 }
 
+export async function deleteCompletedTasksFromDb(ids: string[]): Promise<void> {
+  if (!ids.length) return
+  const d = await getDb()
+  for (let offset = 0; offset < ids.length; offset += 500) {
+    const batch = ids.slice(offset, offset + 500)
+    const placeholders = batch.map((_, index) => `$${index + 1}`).join(", ")
+    await d.execute(
+      `INSERT OR IGNORE INTO deleted_tax_log (tax_id)
+       SELECT tax_id FROM tasks WHERE completed = 1 AND is_tax_task = 1 AND tax_id IS NOT NULL AND id IN (${placeholders})`,
+      batch,
+    )
+    await d.execute(`DELETE FROM tasks WHERE completed = 1 AND id IN (${placeholders})`, batch)
+  }
+  await emit("tasks-changed")
+}
+
 export async function createTaskFromClipboard(source: ClipboardTaskSource, overrides: { title?: string; deadline?: Date | null; dateOnly?: boolean; links?: { title: string; url: string }[]; allowDuplicate?: boolean } = {}): Promise<{ task: Task; created: boolean }> {
   const d = await getDb()
   const suggestion = suggestClipboardTask(source)
