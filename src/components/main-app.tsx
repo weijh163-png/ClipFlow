@@ -89,6 +89,13 @@ export default function MainApp() {
     const unlisten = listen("switch-to-clipboard", () => setActiveModule("clipboard"))
     return () => { unlisten.then(f => f()) }
   }, [])
+  useEffect(() => {
+    const unlisten = listen<string>("view-todo-task", event => {
+      sessionStorage.setItem("view-todo-task", event.payload)
+      setActiveModule("todo")
+    })
+    return () => { unlisten.then(f => f()) }
+  }, [])
 
   const themeColors: Record<ThemeName, string> = {
     light: "bg-slate-100 ring-slate-400",

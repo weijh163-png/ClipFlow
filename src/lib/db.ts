@@ -1,5 +1,7 @@
 import Database from "@tauri-apps/plugin-sql"
 import type { Task } from "@/components/task-card"
+import { suggestClipboardTask, clipboardTaskKey, type ClipboardTaskSource } from "@/lib/clipboard-task"
+import { emit } from "@tauri-apps/api/event"
 
 let db: Database | null = null
 let initialized = false
@@ -57,12 +59,13 @@ function initDb(): Promise<Database> {
     await db.execute(`
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
-        deadline INTEGER NOT NULL, completed INTEGER DEFAULT 0,
+        deadline INTEGER, completed INTEGER DEFAULT 0,
         category TEXT DEFAULT 'general', priority TEXT,
         created_at INTEGER NOT NULL, links TEXT, images TEXT,
         repeat_cfg TEXT, reminder_cfg TEXT,
         is_important INTEGER DEFAULT 0, is_urgent INTEGER DEFAULT 0,
-        is_tax_task INTEGER DEFAULT 0, tax_id TEXT
+        is_tax_task INTEGER DEFAULT 0, tax_id TEXT,
+        source_key TEXT, deadline_date_only INTEGER DEFAULT 0
       )
     `)
     if (currentVersion < 1) {
@@ -96,6 +99,42 @@ function initDb(): Promise<Database> {
     if (currentVersion < 1) await db.execute("INSERT OR REPLACE INTO _migrations (version) VALUES (1)")
     if (currentVersion < 2) await db.execute("INSERT OR REPLACE INTO _migrations (version) VALUES (2)")
 
+    if (currentVersion < 3) {
+      // Keep the old table as a recoverable backup until the nullable copy is installed.
+      const info: any[] = await db.select("PRAGMA table_info(tasks)")
+      if (info.find(c => c.name === "deadline")?.notnull === 1) {
+        const oldTable: any[] = await db.select("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks_backup_20261012'")
+        if (oldTable.length) {
+          const remaining: any[] = await db.select("SELECT COUNT(*) AS n FROM tasks")
+          if (remaining[0].n !== 0) throw new Error("Task migration recovery needs manual inspection")
+        }
+        await db.execute(`CREATE TABLE IF NOT EXISTS tasks_nullable_20261012 (
+          id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, deadline INTEGER,
+          completed INTEGER DEFAULT 0, category TEXT DEFAULT 'general', priority TEXT,
+          created_at INTEGER NOT NULL, links TEXT, images TEXT, repeat_cfg TEXT,
+          reminder_cfg TEXT, is_important INTEGER DEFAULT 0, is_urgent INTEGER DEFAULT 0,
+          is_tax_task INTEGER DEFAULT 0, tax_id TEXT, source_key TEXT)`)
+        await db.execute(`INSERT OR REPLACE INTO tasks_nullable_20261012
+          (id,title,description,deadline,completed,category,priority,created_at,links,images,repeat_cfg,reminder_cfg,is_important,is_urgent,is_tax_task,tax_id)
+          SELECT id,title,description,deadline,completed,category,priority,created_at,links,images,repeat_cfg,reminder_cfg,is_important,is_urgent,is_tax_task,tax_id FROM ${oldTable.length ? "tasks_backup_20261012" : "tasks"}`)
+        const counts: any[] = await db.select(`SELECT (SELECT COUNT(*) FROM ${oldTable.length ? "tasks_backup_20261012" : "tasks"}) old_count, (SELECT COUNT(*) FROM tasks_nullable_20261012) new_count`)
+        if (counts[0].old_count !== counts[0].new_count) throw new Error("Task migration copy incomplete")
+        if (oldTable.length) await db.execute("DROP TABLE tasks")
+        else await db.execute("ALTER TABLE tasks RENAME TO tasks_backup_20261012")
+        await db.execute("ALTER TABLE tasks_nullable_20261012 RENAME TO tasks")
+      } else {
+        const cols: any[] = await db.select("PRAGMA table_info(tasks)")
+        if (!cols.some(c => c.name === "source_key")) await db.execute("ALTER TABLE tasks ADD COLUMN source_key TEXT")
+      }
+      await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_source_open ON tasks(source_key) WHERE source_key IS NOT NULL AND completed = 0")
+      await db.execute("INSERT OR REPLACE INTO _migrations (version) VALUES (3)")
+    }
+    if (currentVersion < 4) {
+      const cols: any[] = await db.select("PRAGMA table_info(tasks)")
+      if (!cols.some(c => c.name === "deadline_date_only")) await db.execute("ALTER TABLE tasks ADD COLUMN deadline_date_only INTEGER DEFAULT 0")
+      await db.execute("INSERT OR REPLACE INTO _migrations (version) VALUES (4)")
+    }
+
     initialized = true
     scheduleClipboardMaintenance(db)
     return db
@@ -112,7 +151,7 @@ async function getDb(): Promise<Database> {
 function serializeTask(t: Task) {
   return {
     id: t.id, title: t.title, description: t.description || "",
-    deadline: t.deadline.getTime(), completed: t.completed ? 1 : 0,
+    deadline: t.deadline?.getTime() ?? null, deadline_date_only: t.deadlineDateOnly ? 1 : 0, completed: t.completed ? 1 : 0,
     category: t.category, priority: t.priority || null,
     created_at: t.createdAt?.getTime() || Date.now(),
     links: t.links ? JSON.stringify(t.links) : null,
@@ -120,22 +159,22 @@ function serializeTask(t: Task) {
     repeat_cfg: t.repeat ? JSON.stringify(t.repeat) : null,
     reminder_cfg: t.reminder ? JSON.stringify(t.reminder) : null,
     is_important: t.isImportant ? 1 : 0, is_urgent: t.isUrgent ? 1 : 0,
-    is_tax_task: t.isTaxTask ? 1 : 0, tax_id: t.taxId || null,
+    is_tax_task: t.isTaxTask ? 1 : 0, tax_id: t.taxId || null, source_key: t.sourceKey || null,
   }
 }
 
 function deserializeTask(row: any): Task {
   return {
     id: row.id, title: row.title, description: row.description || undefined,
-    deadline: new Date(row.deadline), completed: row.completed === 1,
+    deadline: row.deadline == null ? null : new Date(row.deadline), deadlineDateOnly: row.deadline_date_only === 1, completed: row.completed === 1,
     category: row.category || "general", priority: row.priority || undefined,
     createdAt: new Date(row.created_at),
     links: row.links ? JSON.parse(row.links) : undefined,
     images: row.images ? JSON.parse(row.images) : undefined,
     repeat: row.repeat_cfg ? JSON.parse(row.repeat_cfg) : undefined,
-    reminder: row.reminder_cfg ? JSON.parse(row.reminder_cfg) : undefined,
+    reminder: row.reminder_cfg ? (() => { const value = JSON.parse(row.reminder_cfg); return { ...value, time: new Date(value.time) } })() : undefined,
     isImportant: row.is_important === 1, isUrgent: row.is_urgent === 1,
-    isTaxTask: row.is_tax_task === 1, taxId: row.tax_id || undefined,
+    isTaxTask: row.is_tax_task === 1, taxId: row.tax_id || undefined, sourceKey: row.source_key || undefined,
   }
 }
 
@@ -145,13 +184,32 @@ export async function loadTasks(): Promise<Task[]> {
   return rows.map(deserializeTask)
 }
 
+export async function loadOpenTaskSourceKeys(): Promise<Set<string>> {
+  const d = await getDb()
+  const rows: { source_key: string }[] = await d.select("SELECT source_key FROM tasks WHERE source_key IS NOT NULL AND completed = 0")
+  return new Set(rows.map(r => r.source_key))
+}
+
+export async function findOpenTaskForClipboard(source: ClipboardTaskSource): Promise<Task | null> {
+  const d = await getDb()
+  const key = await clipboardTaskKey(source)
+  const rows: any[] = await d.select("SELECT * FROM tasks WHERE source_key = $1 AND completed = 0 LIMIT 1", [key])
+  return rows.length ? deserializeTask(rows[0]) : null
+}
+
 export async function saveTask(task: Task): Promise<void> {
   const d = await getDb(); const s = serializeTask(task)
   await d.execute(
-    `INSERT OR REPLACE INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-    [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg, s.is_important, s.is_urgent, s.is_tax_task, s.tax_id]
+    `INSERT INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id, source_key, deadline_date_only)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+     ON CONFLICT(id) DO UPDATE SET title=excluded.title, description=excluded.description, deadline=excluded.deadline,
+     completed=excluded.completed, category=excluded.category, priority=excluded.priority, links=excluded.links,
+     images=excluded.images, repeat_cfg=excluded.repeat_cfg, reminder_cfg=excluded.reminder_cfg,
+     is_important=excluded.is_important, is_urgent=excluded.is_urgent, is_tax_task=excluded.is_tax_task,
+     tax_id=excluded.tax_id, source_key=excluded.source_key, deadline_date_only=excluded.deadline_date_only`,
+    [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg, s.is_important, s.is_urgent, s.is_tax_task, s.tax_id, s.source_key, s.deadline_date_only]
   )
+  await emit("tasks-changed")
 }
 
 export async function isTaxTaskDeleted(taxId: string): Promise<boolean> {
@@ -174,6 +232,32 @@ export async function findTaskByTaxId(taxId: string): Promise<Task | null> {
 export async function deleteTaskFromDb(id: string): Promise<void> {
   const d = await getDb()
   await d.execute("DELETE FROM tasks WHERE id = $1", [id])
+  await emit("tasks-changed")
+}
+
+export async function createTaskFromClipboard(source: ClipboardTaskSource, overrides: { title?: string; deadline?: Date | null; dateOnly?: boolean; links?: { title: string; url: string }[]; allowDuplicate?: boolean } = {}): Promise<{ task: Task; created: boolean }> {
+  const d = await getDb()
+  const suggestion = suggestClipboardTask(source)
+  const key = await clipboardTaskKey(source)
+  const id = crypto.randomUUID()
+  const task: Task = {
+    id, title: (overrides.title ?? suggestion.title).trim() || suggestion.title,
+    description: source.type === "file" ? `来源文件：${source.filePath || source.content}` : source.content,
+    deadline: overrides.deadline === undefined ? suggestion.deadline : overrides.deadline,
+    deadlineDateOnly: overrides.dateOnly ?? (overrides.deadline === undefined && suggestion.dateOnly),
+    completed: false, category: "work", createdAt: new Date(),
+    links: overrides.links ?? suggestion.links, sourceKey: overrides.allowDuplicate ? undefined : key,
+  }
+  const s = serializeTask(task)
+  await d.execute(`INSERT OR IGNORE INTO tasks (id,title,description,deadline,completed,category,priority,created_at,links,images,repeat_cfg,reminder_cfg,is_important,is_urgent,is_tax_task,tax_id,source_key,deadline_date_only)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+    [s.id,s.title,s.description,s.deadline,s.completed,s.category,s.priority,s.created_at,s.links,s.images,s.repeat_cfg,s.reminder_cfg,s.is_important,s.is_urgent,s.is_tax_task,s.tax_id,s.source_key,s.deadline_date_only])
+  const rows: any[] = overrides.allowDuplicate
+    ? await d.select("SELECT * FROM tasks WHERE id = $1", [id])
+    : await d.select("SELECT * FROM tasks WHERE source_key = $1 AND completed = 0 LIMIT 1", [key])
+  if (!rows.length) throw new Error("创建待办后未能读回")
+  await emit("tasks-changed")
+  return { task: deserializeTask(rows[0]), created: rows[0].id === id }
 }
 
 export async function saveAllTasks(tasks: Task[]): Promise<void> {
@@ -182,9 +266,9 @@ export async function saveAllTasks(tasks: Task[]): Promise<void> {
   for (const t of tasks) {
     const s = serializeTask(t)
     await d.execute(
-      `INSERT INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-      [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg, s.is_important, s.is_urgent, s.is_tax_task, s.tax_id]
+      `INSERT INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id, source_key, deadline_date_only)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+      [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg, s.is_important, s.is_urgent, s.is_tax_task, s.tax_id, s.source_key, s.deadline_date_only]
     )
   }
 }
@@ -219,19 +303,6 @@ export async function deleteClipboardItem(id: string): Promise<void> {
 export async function deleteClipboardItemByContent(content: string): Promise<void> {
   const d = await getDb()
   await d.execute("DELETE FROM clipboard_items WHERE content = $1", [content])
-}
-
-export async function checkTaskExists(title: string, links: { title: string; url: string }[] | undefined): Promise<boolean> {
-  const d = await getDb()
-  const rows: any[] = await d.select("SELECT id, links FROM tasks WHERE title = $1 AND completed = 0", [title])
-  if (rows.length === 0) return false
-  if (!links || links.length === 0) return true
-  for (const row of rows) {
-    if (row.links) {
-      try { if (JSON.stringify(JSON.parse(row.links)) === JSON.stringify(links)) return true } catch (_) {}
-    }
-  }
-  return false
 }
 
 export async function saveAllClipboard(items: ClipboardItem[]): Promise<void> {
@@ -281,11 +352,18 @@ export async function exportAllData(): Promise<string> {
 
 export async function importAllData(json: string): Promise<void> {
   const data = JSON.parse(json)
-  if (data.tasks) await saveAllTasks(data.tasks)
+  if (data.tasks) await saveAllTasks(data.tasks.map((task: any) => ({
+    ...task,
+    deadline: task.deadline ? new Date(task.deadline) : null,
+    createdAt: task.createdAt ? new Date(task.createdAt) : new Date(),
+    reminder: task.reminder?.time ? { ...task.reminder, time: new Date(task.reminder.time) } : task.reminder,
+  })))
   if (data.clipboardItems) await saveAllClipboard(data.clipboardItems)
   if (data.snippets) {
     const d = await getDb()
     await d.execute("DELETE FROM snippets")
     for (const s of data.snippets) await saveSnippet(s)
   }
+  await emit("tasks-changed")
+  await emit("clipboard-recorded")
 }

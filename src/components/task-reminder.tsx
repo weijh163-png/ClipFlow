@@ -16,8 +16,8 @@ export function TaskReminder() {
       if (cancelled) return
       const now = Date.now()
       const urgent = tasks.filter(task => {
-        if (task.completed || dismissed.has(task.id)) return false
-        const diff = new Date(task.deadline).getTime() - now
+        if (task.completed || !task.deadline || dismissed.has(task.id)) return false
+        const diff = task.deadline.getTime() - now
         return diff > 0 && diff <= 5 * 60000
       })
       setUrgentTasks(urgent)
@@ -44,7 +44,7 @@ export function TaskReminder() {
               <div className="flex-1 min-w-0">
                 <p className="font-medium text-xs">任务即将到期</p>
                 <p className="text-[11px] mt-0.5 opacity-90 truncate">{task.title}</p>
-                <p className="text-[10px] mt-0.5 opacity-75">{new Date(task.deadline).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</p>
+                <p className="text-[10px] mt-0.5 opacity-75">{task.deadline?.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</p>
               </div>
               <Button variant="ghost" size="sm" className="h-5 w-5 p-0 text-white hover:bg-white/20"
                 onClick={() => setDismissed(prev => new Set([...prev, task.id]))}><X className="h-3 w-3" /></Button>

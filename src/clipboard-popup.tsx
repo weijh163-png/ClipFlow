@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { listen } from "@tauri-apps/api/event"
+import { listen, emit } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
+import { createTaskFromClipboard, loadOpenTaskSourceKeys, deleteTaskFromDb, findOpenTaskForClipboard } from "@/lib/db"
+import { suggestClipboardTask, clipboardTaskKey } from "@/lib/clipboard-task"
 
 interface RawClip {
   id: string
@@ -30,6 +32,7 @@ interface PopupItem {
   content: string
   display: string
   timestamp: number
+  clip?: RawClip
 }
 
 const FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif'
@@ -251,16 +254,23 @@ function ItemRow({
   palette,
   onMouseEnter,
   onClick,
+  onCreate,
+  onEdit,
+  creating,
+  created,
 }: {
   item: PopupItem
   active: boolean
   palette: PopupPalette
   onMouseEnter: () => void
   onClick: () => void
+  onCreate: () => void
+  onEdit: () => void
+  creating: boolean
+  created: boolean
 }) {
   return (
-    <button
-      type="button"
+    <div
       onMouseEnter={onMouseEnter}
       onClick={onClick}
       style={{
@@ -274,7 +284,7 @@ function ItemRow({
         cursor: "pointer",
         textAlign: "left",
         display: "grid",
-        gridTemplateColumns: "38px minmax(0, 1fr) auto",
+        gridTemplateColumns: "38px minmax(0, 1fr) auto auto auto",
         gap: 8,
         alignItems: "center",
         fontFamily: FONT,
@@ -315,14 +325,16 @@ function ItemRow({
             textOverflow: "ellipsis",
             whiteSpace: "nowrap",
           }}>
-            {item.title}
+            {item.clip && suggestClipboardTask({ id: item.clip.id, content: item.clip.content, type: item.clip.type, timestamp: item.clip.timestamp, fileName: item.clip.file_name, filePath: item.clip.file_path }).suggested ? "可创建待办 · " : ""}{item.title}
           </span>
         ) : null}
       </span>
       <span style={{ fontSize: 10, color: palette.subtle, whiteSpace: "nowrap" }}>
         {formatTime(item.timestamp)}
       </span>
-    </button>
+      {item.source === "clip" && item.type !== "image" && <button type="button" disabled={creating} onClick={event => { event.stopPropagation(); onCreate() }} style={{ fontSize: 10, color: palette.textStrong, background: palette.badge, border: 0, borderRadius: 5, padding: "3px 5px", cursor: "pointer" }}>{creating ? "创建中" : created ? "查看待办" : "创建待办"}</button>}
+      {item.source === "clip" && item.type !== "image" && <button type="button" onClick={event => { event.stopPropagation(); onEdit() }} style={{ fontSize: 10, color: palette.subtle, background: "transparent", border: 0, cursor: "pointer" }}>编辑</button>}
+    </div>
   )
 }
 
@@ -332,6 +344,11 @@ export default function ClipboardPopup() {
   const [query, setQuery] = useState("")
   const [activeIdx, setActiveIdx] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [creatingId, setCreatingId] = useState<string | null>(null)
+  const [createdIds, setCreatedIds] = useState<Set<string>>(new Set())
+  const [createMessage, setCreateMessage] = useState("")
+  const [undoTaskId, setUndoTaskId] = useState<string | null>(null)
+  const [editing, setEditing] = useState<{ item: PopupItem; title: string; deadline: string; originalDeadline: string; dateOnly: boolean } | null>(null)
   const [theme, setTheme] = useState<ThemeName>(readTheme)
   const searchRef = useRef<HTMLInputElement>(null)
   const openedAtRef = useRef(0)
@@ -355,6 +372,9 @@ export default function ClipboardPopup() {
       ])
       setClips(clipRows)
       setSnippets(snippetRows)
+      const keys = await loadOpenTaskSourceKeys()
+      const linked = await Promise.all(clipRows.map(async clip => ({ id: `clip-${clip.id}`, key: await clipboardTaskKey({ id: clip.id, content: clip.content, type: clip.type, timestamp: clip.timestamp, fileName: clip.file_name, filePath: clip.file_path }) })))
+      setCreatedIds(new Set(linked.filter(item => keys.has(item.key)).map(item => item.id)))
     } finally {
       setLoading(false)
     }
@@ -375,16 +395,8 @@ export default function ClipboardPopup() {
     resetForOpen()
 
     const unPopupOpen = listen("clipboard-popup-open", resetForOpen)
-    const unClipChange = listen<{ type: string; content: string }>("clipboard-change", (event) => {
-      if (!event.payload?.content) return
-      const item: RawClip = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        content: event.payload.content,
-        type: event.payload.type === "files" ? "file" : event.payload.type,
-        timestamp: Date.now(),
-      }
-      setClips((prev) => [item, ...prev.filter((entry) => entry.content !== item.content)].slice(0, 80))
-    })
+    const unClipChange = listen("clipboard-recorded", () => { void loadData() })
+    const unTasksChange = listen("tasks-changed", () => { void loadData() })
 
     const unFocus = getCurrentWindow().onFocusChanged(({ payload }) => {
       if (payload) resetForOpen()
@@ -397,6 +409,7 @@ export default function ClipboardPopup() {
     return () => {
       unPopupOpen.then((fn) => fn())
       unClipChange.then((fn) => fn())
+      unTasksChange.then((fn) => fn())
       unFocus.then((fn) => fn())
     }
   }, [resetForOpen, syncTheme])
@@ -412,6 +425,7 @@ export default function ClipboardPopup() {
       content: item.content,
       display: clipDisplay(item),
       timestamp: item.timestamp,
+      clip: item,
     }))
 
     const snippetItems = snippets.map<PopupItem>((item) => ({
@@ -451,8 +465,29 @@ export default function ClipboardPopup() {
     }
   }, [])
 
+  const handleCreate = useCallback(async (item: PopupItem, overrides?: { title: string; deadline: Date | null; dateOnly?: boolean; allowDuplicate?: boolean }) => {
+    if (!item.clip || creatingId) return
+    setCreatingId(item.id)
+    try {
+      const result = await createTaskFromClipboard({ id: item.clip.id, content: item.clip.content, type: item.clip.type, timestamp: item.clip.timestamp, fileName: item.clip.file_name, filePath: item.clip.file_path }, overrides)
+      setCreatedIds(prev => new Set(prev).add(item.id))
+      setCreateMessage(result.created ? "待办已创建" : "已关联现有待办")
+      setUndoTaskId(result.created ? result.task.id : null)
+      setEditing(null)
+    } catch (error) { setCreateMessage(`创建待办失败：${String(error)}`) }
+    finally { setCreatingId(null) }
+  }, [creatingId])
+  const handleView = useCallback(async (item: PopupItem) => {
+    if (!item.clip) return
+    const task = await findOpenTaskForClipboard({ id: item.clip.id, content: item.clip.content, type: item.clip.type, timestamp: item.clip.timestamp, fileName: item.clip.file_name, filePath: item.clip.file_path })
+    if (!task) { void loadData(); return }
+    await emit("view-todo-task", task.id)
+    await hidePopup()
+  }, [loadData])
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (editing && event.target instanceof HTMLInputElement) return
       if (event.key === "ArrowDown") {
         event.preventDefault()
         setActiveIdx((idx) => Math.min(idx + 1, Math.max(items.length - 1, 0)))
@@ -470,7 +505,7 @@ export default function ClipboardPopup() {
 
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [activeIdx, handleSelect, items])
+  }, [activeIdx, handleSelect, items, editing])
 
   return (
     <div style={{
@@ -511,6 +546,7 @@ export default function ClipboardPopup() {
       </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: 6 }}>
+        {createMessage && <div role="status" style={{ fontSize: 11, padding: 6, color: palette.textStrong }}>{createMessage}{undoTaskId && <button type="button" style={{ marginLeft: 8 }} onClick={() => { deleteTaskFromDb(undoTaskId).then(() => { setUndoTaskId(null); setCreateMessage("已撤销"); void loadData() }).catch(error => setCreateMessage(`撤销失败：${String(error)}`)) }}>撤销</button>}</div>}
         {items.length === 0 ? (
           <div style={{
             height: "100%",
@@ -530,9 +566,24 @@ export default function ClipboardPopup() {
             palette={palette}
             onMouseEnter={() => setActiveIdx(index)}
             onClick={() => handleSelect(item)}
+            onCreate={() => { if (createdIds.has(item.id)) void handleView(item).catch(error => setCreateMessage(`查看失败：${String(error)}`)); else void handleCreate(item) }}
+            onEdit={() => {
+              if (!item.clip) return
+              const suggestion = suggestClipboardTask({ id: item.clip.id, content: item.clip.content, type: item.clip.type, timestamp: item.clip.timestamp, fileName: item.clip.file_name, filePath: item.clip.file_path })
+              const d = suggestion.deadline
+              const deadline = d ? `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}T${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}` : ""
+              setEditing({ item, title: suggestion.title, deadline, originalDeadline: deadline, dateOnly: suggestion.dateOnly })
+            }}
+            creating={creatingId === item.id}
+            created={createdIds.has(item.id)}
           />
         ))}
       </div>
+      {editing && <div style={{ padding: 10, borderTop: `1px solid ${palette.border}`, background: palette.input, display: "grid", gap: 6 }}>
+        <input aria-label="待办标题" value={editing.title} onChange={event => setEditing({ ...editing, title: event.target.value })} style={{ padding: 6, borderRadius: 5, border: `1px solid ${palette.border}`, background: palette.input, color: palette.textStrong }} />
+        <input aria-label="截止时间，可留空" type="datetime-local" value={editing.deadline} onChange={event => setEditing({ ...editing, deadline: event.target.value })} style={{ padding: 6, borderRadius: 5, border: `1px solid ${palette.border}`, background: palette.input, color: palette.textStrong }} />
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}><button type="button" onClick={() => setEditing(null)}>取消</button><button type="button" disabled={!editing.title.trim() || !!creatingId} onClick={() => void handleCreate(editing.item, { title: editing.title.trim(), deadline: editing.deadline ? new Date(editing.deadline) : null, dateOnly: editing.dateOnly && editing.deadline === editing.originalDeadline, allowDuplicate: createdIds.has(editing.item.id) })}>{createdIds.has(editing.item.id) ? "另建一项" : "创建待办"}</button></div>
+      </div>}
     </div>
   )
 }

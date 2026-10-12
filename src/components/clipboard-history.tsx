@@ -3,8 +3,8 @@ import { motion, AnimatePresence } from "framer-motion"
 import { Copy, FileText, Image as ImageIcon, Trash2, Pin, Clock, Search, MoreHorizontal, X, FileIcon, Sparkles, ExternalLink } from "lucide-react"
 import { listen, emit } from "@tauri-apps/api/event"
 import { invoke } from "@tauri-apps/api/core"
-import { loadClipboard, saveClipboardItem, deleteClipboardItem, checkTaskExists } from "@/lib/db"
-import { saveTask } from "@/lib/db"
+import { loadClipboard, saveClipboardItem, deleteClipboardItem, createTaskFromClipboard, loadOpenTaskSourceKeys, deleteTaskFromDb, findOpenTaskForClipboard } from "@/lib/db"
+import { suggestClipboardTask, clipboardTaskKey } from "@/lib/clipboard-task"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -19,6 +19,7 @@ import { formatFileSize, formatTimeAgo } from "@/lib/utils"
 
 interface SmartFormData {
   taskType: string; deadline: number | null
+  dateOnly?: boolean
   relatedUrls: Array<{ title: string; url: string }>
   description: string; requirements: string[]
   completed: boolean; createdAt: number; rawText: string
@@ -45,79 +46,13 @@ type FilterType = "all" | "text" | "image" | "file" | "form"
 
 // ─── 智能表单引擎 ────────────────────────────────
 
-const TRIGGER_KEYWORDS = [
-  "截止时间", "截止日期", "下午", "上午", "周", "点",
-  "填写", "核对", "反馈", "上报", "提交", "打包发我", "更新", "添加", "补充",
-  "腾讯文档", "金山文档", "共享表格", "在线表格",
-  "@全体成员", "@所有人",
-  "审计", "税金计提", "资金预计使用", "纳税调整", "平账", "社保", "借款明细", "汇算清缴",
-  // 财务/办公场景扩展
-  "表格", "附件", "请查收", "请确认", "请回复", "请处理", "请完成",
-  "数据", "统计", "汇总", "台账", "明细", "清单",
-  "发票", "凭证", "报销", "预算", "支出", "收入",
-  "纳税", "申报", "缴款", "退税", "备案",
-  "excel", "sheet", "doc", "pdf",
-  "请各位", "各位同事", "大家好", "通知",
-]
-
-function shouldTriggerSmartForm(text: string): boolean {
-  if (TRIGGER_KEYWORDS.some(k => text.toLowerCase().includes(k.toLowerCase()))) return true
-  // URL + 一段文字 → 大概率是任务
-  const urls = text.match(/https?:\/\/[^\s]+/g)
-  const cleaned = text.replace(/https?:\/\/[^\s]+/g, '').trim()
-  if (urls && urls.length > 0 && cleaned.length > 20) return true
-  return false
+function processSmartForm(item: ClipboardItem): SmartFormData {
+  const timestamp = item.timestamp.getTime()
+  const suggestion = suggestClipboardTask({ ...item, timestamp })
+  return { taskType: suggestion.title, deadline: suggestion.deadline?.getTime() ?? null, dateOnly: suggestion.dateOnly, relatedUrls: suggestion.links, description: item.content, requirements: [], completed: false, createdAt: timestamp, rawText: item.content }
 }
 
-function parseDeadline(text: string): number | null {
-  const now = new Date()
-  const cnNum: Record<string, number> = { "零":0,"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10,"十一":11,"十二":12,"十三":13,"十四":14,"十五":15,"十六":16,"十七":17,"十八":18,"十九":19,"二十":20,"二十一":21,"二十二":22,"二十三":23,"二十四":24 }
-  function toNum(s: string) { return cnNum[s] ?? parseInt(s) }
-  let m: RegExpMatchArray | null
-  m = text.match(/(\d{1,2})[月.](\d{1,2})[日号]?\s*(下午|上午)?\s*(\d{1,2})[点:时](\d{1,2})?分?/)
-  if (m) { let hr = parseInt(m[4]); if (m[3]==="下午"&&hr<12) hr+=12; return new Date(now.getFullYear(),parseInt(m[1])-1,parseInt(m[2]),hr,parseInt(m[5]||"0")).getTime() }
-  m = text.match(/今天(下午|上午)?(\d{1,2}|[一二三四五六七八九十]+)点/)
-  if (m) { let hr = toNum(m[2]); if (m[1]==="下午"&&hr<12) hr+=12; return new Date(now.getFullYear(),now.getMonth(),now.getDate(),hr,0).getTime() }
-  m = text.match(/明天(下午|上午)?(\d{1,2}|[一二三四五六七八九十]+)点/)
-  if (m) { let hr = toNum(m[2]); if (m[1]==="下午"&&hr<12) hr+=12; const d=new Date(now); d.setDate(d.getDate()+1); return new Date(d.getFullYear(),d.getMonth(),d.getDate(),hr,0).getTime() }
-  m = text.match(/周([一二三四五六日天])(上午|下午)?(\d{1,2}|[一二三四五六七八九十]+)?点?/)
-  if (m) { const dm: Record<string,number>={"一":1,"二":2,"三":3,"四":4,"五":5,"六":6,"日":0,"天":0}; let days=dm[m[1]]-now.getDay(); if(days<=0) days+=7; const hr=m[3]?toNum(m[3]):10; const d=new Date(now); d.setDate(d.getDate()+days); return new Date(d.getFullYear(),d.getMonth(),d.getDate(),m[2]==="下午"&&hr<12?hr+12:hr,0).getTime() }
-  if (text.includes("下班前")) return new Date(now.getFullYear(),now.getMonth(),now.getDate(),18,0).getTime()
-  return null
-}
-
-function extractUrls(text: string): Array<{ title: string; url: string }> {
-  return (text.match(/https?:\/\/[^\s<>"{}|\\^`\[\]]+/g) || []).map(url => {
-    let title = "在线文档"
-    if (url.includes("docs.qq.com")) title = "腾讯文档"
-    else if (url.includes("kdocs.cn")||url.includes("wps.cn")) title = "金山文档"
-    else if (url.includes("shimo.im")) title = "石墨文档"
-    else if (url.includes("feishu.cn")) title = "飞书文档"
-    return { title, url }
-  })
-}
-
-function detectTaskType(text: string): string {
-  const p: Array<[RegExp, string]> = [
-    [/审计初稿|审计/, "核对审计初稿"], [/资金预计使用|资金使用/, "填写资金预计使用"],
-    [/补充资料|补充材料/, "补充资料"], [/税金计提|计提/, "税金计提"],
-    [/纳税调整/, "纳税调整"], [/社保/, "社保相关"], [/借款明细/, "借款明细"],
-    [/汇算清缴/, "汇算清缴"], [/平账/, "平账"], [/填写|核对|反馈|上报|提交/, "填报任务"],
-  ]
-  for (const [re, type] of p) { if (re.test(text)) return type }
-  return "其他任务"
-}
-
-function extractRequirements(text: string): string[] {
-  const kw = ["填写","核对","反馈","上报","提交","打包","更新","添加","补充"]
-  return text.split(/[。\n]/).filter(s => kw.some(k => s.includes(k))).slice(0, 5)
-}
-
-function processSmartForm(text: string): SmartFormData {
-  return { taskType: detectTaskType(text), deadline: parseDeadline(text), relatedUrls: extractUrls(text), description: text, requirements: extractRequirements(text), completed: false, createdAt: Date.now(), rawText: text }
-}
-
-const filterLabels: Record<FilterType, string> = { all: "全部", text: "文本", image: "图片", file: "文件", form: "智能表单" }
+const filterLabels: Record<FilterType, string> = { all: "全部", text: "文本", image: "图片", file: "文件", form: "待办建议" }
 
 async function copyImageToClipboard(dataUrl: string) {
   const r = await fetch(dataUrl); const blob = await r.blob()
@@ -128,6 +63,7 @@ async function copyImageToClipboard(dataUrl: string) {
 
 function SmartFormDialog({ open, onClose, smartForm, onConfirm }: { open: boolean; onClose: () => void; smartForm: SmartFormData; onConfirm: (d: SmartFormData) => void }) {
   const [deadline, setDeadline] = useState<number | null>(smartForm.deadline)
+  const [title, setTitle] = useState(smartForm.taskType)
   const [checkedUrls, setCheckedUrls] = useState<Set<string>>(new Set(smartForm.relatedUrls.map(u=>u.url)))
   const quickTimes: [string, () => number][] = [
     ["1小时后", () => Date.now()+3600000], ["4小时后", () => Date.now()+14400000],
@@ -137,18 +73,18 @@ function SmartFormDialog({ open, onClose, smartForm, onConfirm }: { open: boolea
   ]
   return (
     <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="max-w-sm"><DialogHeader><DialogTitle className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-primary" />智能填报提醒</DialogTitle></DialogHeader>
+      <DialogContent className="max-w-sm"><DialogHeader><DialogTitle className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-primary" />创建待办</DialogTitle></DialogHeader>
         <div className="space-y-3">
-          <div><label className="text-xs font-medium text-foreground">任务类型</label><Input value={smartForm.taskType} readOnly className="mt-1 h-8 text-sm" /></div>
+          <div><label className="text-xs font-medium text-foreground">任务标题</label><Input value={title} onChange={e => setTitle(e.target.value)} className="mt-1 h-8 text-sm" /></div>
           <div><label className="text-xs font-medium text-foreground">截止时间</label>
             <div className="flex flex-wrap gap-1.5 mt-1">{quickTimes.map(([l,fn])=>(<Button key={l} variant="outline" size="sm" className="h-7 text-xs px-2" onClick={()=>setDeadline(fn()||null)}>{l}</Button>))}</div>
-            {deadline ? <p className="text-xs text-muted-foreground mt-1">{new Date(deadline).toLocaleString("zh-CN")}</p> : null}
+            {deadline ? <p className="text-xs text-muted-foreground mt-1">{smartForm.dateOnly && deadline === smartForm.deadline ? `${new Date(deadline).toLocaleDateString("zh-CN")}（全天）` : new Date(deadline).toLocaleString("zh-CN")}</p> : <p className="text-xs text-muted-foreground mt-1">未设期限</p>}
           </div>
           {smartForm.relatedUrls.length>0 && <div><label className="text-xs font-medium text-foreground">关联表格</label>
             <div className="space-y-1.5 mt-1">{smartForm.relatedUrls.map((u,i)=>(<div key={i} className="flex items-center gap-2"><Checkbox checked={checkedUrls.has(u.url)} onCheckedChange={c=>{const n=new Set(checkedUrls); c?n.add(u.url):n.delete(u.url); setCheckedUrls(n)}} /><span className="text-xs flex-1 truncate">{u.title}</span><ExternalLink className="h-3.5 w-3.5 text-muted-foreground cursor-pointer hover:text-primary shrink-0" onClick={()=>{import('@tauri-apps/plugin-shell').then(m=>m.open(u.url))}} /></div>))}</div></div>}
           {smartForm.requirements.length>0 && <div><label className="text-xs font-medium text-foreground">填报要求</label><div className="text-xs text-muted-foreground mt-1 space-y-0.5">{smartForm.requirements.map((r,i)=><p key={i}>· {r}</p>)}</div></div>}
           <div><label className="text-xs font-medium text-foreground">原始消息</label><div className="text-xs text-muted-foreground mt-1 bg-secondary/30 rounded-lg p-2 max-h-24 overflow-y-auto whitespace-pre-wrap break-all">{smartForm.rawText}</div></div>
-          <div className="flex gap-2 justify-end pt-1"><Button variant="outline" size="sm" onClick={onClose}>取消</Button><Button size="sm" onClick={()=>onConfirm({...smartForm,deadline,relatedUrls:smartForm.relatedUrls.filter(u=>checkedUrls.has(u.url))})}>创建提醒</Button></div>
+          <div className="flex gap-2 justify-end pt-1"><Button variant="outline" size="sm" onClick={onClose}>取消</Button><Button size="sm" disabled={!title.trim()} onClick={()=>onConfirm({...smartForm,taskType:title.trim(),deadline,relatedUrls:smartForm.relatedUrls.filter(u=>checkedUrls.has(u.url))})}>创建待办</Button></div>
         </div>
       </DialogContent>
     </Dialog>
@@ -166,48 +102,32 @@ function persistItem(item: ClipboardItem) {
   }).catch(() => {})
 }
 
-export function recordClipboardEvent(content: string, type: "text" | "image" | "files", files?: FileInfo[]) {
+export async function recordClipboardEvent(content: string, type: "text" | "image" | "files", files?: FileInfo[]) {
   if (!content.trim()) return
   const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
 
   if (type === "files" && files && files.length > 0) {
-    files.forEach(f => persistItem({
+    await Promise.all(files.map(f => saveClipboardItem({
       id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
-      content: f.path, type: "file", timestamp: new Date(), pinned: false,
+      content: f.path, type: "file", timestamp: Date.now(), pinned: false,
       fileName: f.name, filePath: f.path, fileSize: f.size,
-    }))
+    })))
     return
   }
 
   if (type === "image") {
-    persistItem({ id, content, type: "image", timestamp: new Date(), pinned: false })
+    await saveClipboardItem({ id, content, type: "image", timestamp: Date.now(), pinned: false })
     return
   }
 
-  if (shouldTriggerSmartForm(content)) {
-    const sf = processSmartForm(content)
-    persistItem({ id, content, type: "form", timestamp: new Date(), pinned: false, smartForm: sf })
-    const now = Date.now()
-    const deadlineTime = sf.deadline
-    const links = sf.relatedUrls.length > 0 ? sf.relatedUrls : undefined
-    const mkTask = (deadline: Date) => {
-      checkTaskExists(sf.taskType, links).then(exists => {
-        if (!exists) saveTask({ id: Date.now().toString(), title: sf.taskType, description: sf.requirements.join("；") || sf.description, deadline, completed: false, category: "table-task", links: sf.relatedUrls, createdAt: new Date(), isImportant: false, isUrgent: false }).catch(() => {})
-      })
-    }
-    if (deadlineTime && deadlineTime > now) mkTask(new Date(deadlineTime))
-    else { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(17, 0, 0, 0); mkTask(d) }
-    return
-  }
-
-  persistItem({ id, content, type: "text", timestamp: new Date(), pinned: false })
+  await saveClipboardItem({ id, content, type: "text", timestamp: Date.now(), pinned: false })
 }
 
 export function useClipboardRecorder() {
   useEffect(() => {
-    const unlisten = listen<ClipboardPayload>("clipboard-change", e => {
-      recordClipboardEvent(e.payload.content, e.payload.type as "text" | "image" | "files", e.payload.files)
-      emit("clipboard-recorded")
+    const unlisten = listen<ClipboardPayload>("clipboard-change", async e => {
+      try { await recordClipboardEvent(e.payload.content, e.payload.type as "text" | "image" | "files", e.payload.files); await emit("clipboard-recorded") }
+      catch (error) { console.error("Clipboard save failed:", error); toast.error("剪贴板保存失败"); return }
       const label = e.payload.type === "image" ? "图片" : e.payload.type === "files" ? "文件" : "文本"
       toast(`新${label}已记录`, { duration: 1200, className: "text-xs" })
     })
@@ -224,6 +144,8 @@ export function ClipboardHistory() {
   const [dbLoaded, setDbLoaded] = useState(false)
   const [previewImage, setPreviewImage] = useState<string | null>(null)
   const [formDialog, setFormDialog] = useState<{ open: boolean; smartForm: SmartFormData; itemId: string }>({ open: false, smartForm: null as unknown as SmartFormData, itemId: "" })
+  const [creatingId, setCreatingId] = useState<string | null>(null)
+  const [createdIds, setCreatedIds] = useState<Set<string>>(new Set())
   const [editItem, setEditItem] = useState<ClipboardItem | null>(null)
   const [editText, setEditText] = useState("")
   const [imgZoom, setImgZoom] = useState(1)
@@ -237,10 +159,19 @@ export function ClipboardHistory() {
   const { showCategoryCount, clipboardMaxItems } = useSettings()
   const maxItems = clipboardMaxItems || 100
 
-  const refresh = useCallback(() => { loadClipboard().then(rows => { setItems(rows.map(r=>({ id: r.id, content: r.content, type: (r.type==="text"||r.type==="image"||r.type==="file"||r.type==="form")?r.type:"text", timestamp: new Date(r.timestamp), pinned: r.pinned, filePath: r.filePath, fileName: r.fileName, fileSize: r.fileSize, smartForm: r.smartForm?JSON.parse(r.smartForm):undefined }))); setDbLoaded(true) }).catch(e => { console.error("Clipboard load failed:", e); setDbLoaded(true) }) }, [])
+  const refresh = useCallback(() => {
+    Promise.all([loadClipboard(), loadOpenTaskSourceKeys()]).then(async ([rows, keys]) => {
+      const mapped: ClipboardItem[] = rows.map(r=>({ id: r.id, content: r.content, type: (r.type==="text"||r.type==="image"||r.type==="file"||r.type==="form") ? r.type as ClipboardItem["type"] : "text", timestamp: new Date(r.timestamp), pinned: r.pinned, filePath: r.filePath, fileName: r.fileName, fileSize: r.fileSize, smartForm: r.smartForm?JSON.parse(r.smartForm):undefined }))
+      setItems(mapped)
+      const linked = await Promise.all(mapped.map(async item => ({ id: item.id, key: await clipboardTaskKey({ ...item, timestamp: item.timestamp.getTime() }) })))
+      setCreatedIds(new Set(linked.filter(item => keys.has(item.key)).map(item => item.id)))
+      setDbLoaded(true)
+    }).catch(e => { console.error("Clipboard load failed:", e); setDbLoaded(true) })
+  }, [])
 
   useEffect(() => { refresh() }, [refresh])
   useEffect(() => { const unlisten = listen("clipboard-recorded", () => refresh()); return () => { unlisten.then(f => f()) } }, [refresh])
+  useEffect(() => { const unlisten = listen("tasks-changed", () => refresh()); return () => { unlisten.then(f => f()) } }, [refresh])
 
   const persist = useCallback((item: ClipboardItem) => { saveClipboardItem({ id: item.id, content: item.content, type: item.type, timestamp: item.timestamp.getTime(), pinned: item.pinned, filePath: item.filePath, fileName: item.fileName, fileSize: item.fileSize, smartForm: item.smartForm?JSON.stringify(item.smartForm):undefined }).catch(()=>{}) }, [])
 
@@ -263,11 +194,20 @@ export function ClipboardHistory() {
     }
   }
 
-  const handleSmartFormConfirm = async (data: SmartFormData) => {
-    setItems(prev => prev.map(i => { if (i.id !== formDialog.itemId) return i; const u = { ...i, smartForm: data }; persist(u); return u }))
-    setFormDialog({ open: false, smartForm: null as unknown as SmartFormData, itemId: "" })
-    const dl = data.deadline ? new Date(data.deadline) : (() => { const t = new Date(); t.setDate(t.getDate() + 1); t.setHours(17, 0, 0, 0); return t })()
-    saveTask({ id: Date.now().toString(), title: data.taskType, description: data.requirements.join("；") || data.description, deadline: dl, completed: false, category: "table-task", links: data.relatedUrls, createdAt: new Date() }).catch(() => {})
+  const createFromItem = async (item: ClipboardItem, data?: SmartFormData, allowDuplicate = false) => {
+    if (creatingId) return
+    setCreatingId(item.id)
+    try {
+      const result = await createTaskFromClipboard({ ...item, timestamp: item.timestamp.getTime() }, { ...(data ? { title: data.taskType, deadline: data.deadline ? new Date(data.deadline) : null, dateOnly: !!data.dateOnly && data.deadline === suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).deadline?.getTime(), links: data.relatedUrls } : {}), allowDuplicate })
+      setCreatedIds(prev => new Set(prev).add(item.id))
+      toast.success(result.created ? "待办已创建" : "已关联现有待办", { action: result.created ? { label: "撤销", onClick: () => { deleteTaskFromDb(result.task.id).then(refresh).catch(error => toast.error(`撤销失败：${String(error)}`)) } } : { label: "查看", onClick: () => { void emit("view-todo-task", result.task.id) } } })
+      setFormDialog({ open: false, smartForm: null as unknown as SmartFormData, itemId: "" })
+    } catch (error) { toast.error(`创建失败：${String(error)}`) }
+    finally { setCreatingId(null) }
+  }
+  const handleSmartFormConfirm = (data: SmartFormData) => {
+    const item = items.find(i => i.id === formDialog.itemId)
+    if (item) void createFromItem(item, data)
   }
 
   const filteredItems = useMemo(() => items.filter(item => {
@@ -278,10 +218,10 @@ export function ClipboardHistory() {
         if (!item.content.toLowerCase().includes(searchQuery.toLowerCase())) return false
       }
     }
-    if (filter === "all") return true; if (filter === "form") return !!item.smartForm; return item.type === filter
+    if (filter === "all") return true; if (filter === "form") return suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).suggested; if (filter === "text") return item.type === "text" || item.type === "form"; return item.type === filter
   }).sort((a, b) => { if (a.pinned !== b.pinned) return a.pinned ? -1 : 1; return b.timestamp.getTime() - a.timestamp.getTime() }), [items, searchQuery, filter, useRegex])
 
-  const counts = useMemo(() => items.reduce((c, i) => { c.all++; if (i.smartForm) c.form++; else if (i.type === "image") c.image++; else if (i.type === "file") c.file++; else c.text++; return c }, { all: 0, text: 0, image: 0, file: 0, form: 0 }), [items])
+  const counts = useMemo(() => items.reduce((c, i) => { c.all++; if (suggestClipboardTask({ ...i, timestamp: i.timestamp.getTime() }).suggested) c.form++; if (i.type === "image") c.image++; else if (i.type === "file") c.file++; else c.text++; return c }, { all: 0, text: 0, image: 0, file: 0, form: 0 }), [items])
 
   return (
     <div className="flex h-full flex-col">
@@ -310,18 +250,20 @@ export function ClipboardHistory() {
                 <div className="mb-1.5 flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
                     <div className="flex h-5 w-5 items-center justify-center rounded-md bg-secondary text-muted-foreground">{item.type==="image"?<ImageIcon className="h-3.5 w-3.5"/>:item.type==="file"?<FileIcon className="h-3.5 w-3.5"/>:<FileText className="h-3.5 w-3.5"/>}</div>
-                    {item.smartForm && <Badge className="h-4 text-[10px] gap-0.5 cursor-pointer hover:bg-primary/20" onClick={e=>{e.stopPropagation();setFormDialog({open:true,smartForm:item.smartForm!,itemId:item.id})}}><Sparkles className="h-2.5 w-2.5"/>{item.smartForm.taskType}</Badge>}
+                    {suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).suggested && <Badge className="h-4 text-[10px] gap-0.5"><Sparkles className="h-2.5 w-2.5"/>可创建待办</Badge>}
                   </div>
                   <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                    {item.type !== "image" && <Button variant="ghost" size="sm" className="h-6 text-[10px]" disabled={creatingId === item.id} onClick={e=>{e.stopPropagation();if (createdIds.has(item.id)) { void findOpenTaskForClipboard({ ...item, timestamp: item.timestamp.getTime() }).then(task => task ? emit("view-todo-task", task.id) : refresh()).catch(error => toast.error(String(error))) } else void createFromItem(item)}}>{creatingId === item.id ? "创建中" : createdIds.has(item.id) ? "查看待办" : "创建待办"}</Button>}
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={e=>{e.stopPropagation();handleTogglePin(item.id)}}><Pin className={`h-3 w-3 ${item.pinned?"fill-primary text-primary":""}`}/></Button>
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={e=>{e.stopPropagation();handleCopy(item)}}><Copy className="h-3 w-3"/></Button>
-                    <DropdownMenu><DropdownMenuTrigger asChild onClick={e=>e.stopPropagation()}><Button variant="ghost" size="icon" className="h-6 w-6"><MoreHorizontal className="h-3 w-3"/></Button></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuItem onClick={()=>handleDelete(item.id)}><Trash2 className="mr-2 h-3.5 w-3.5 text-destructive"/>删除</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
+                    <DropdownMenu><DropdownMenuTrigger asChild onClick={e=>e.stopPropagation()}><Button variant="ghost" size="icon" className="h-6 w-6"><MoreHorizontal className="h-3 w-3"/></Button></DropdownMenuTrigger><DropdownMenuContent align="end">{item.type !== "image" && <DropdownMenuItem onClick={()=>setFormDialog({open:true,smartForm:processSmartForm(item),itemId:item.id})}>编辑后创建待办</DropdownMenuItem>}{item.type !== "image" && createdIds.has(item.id) && <DropdownMenuItem onClick={()=>void createFromItem(item, undefined, true)}>另建一项</DropdownMenuItem>}<DropdownMenuItem onClick={()=>handleDelete(item.id)}><Trash2 className="mr-2 h-3.5 w-3.5 text-destructive"/>删除</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
                   </div>
                 </div>
                 {item.type==="image" ? <div className="rounded-lg overflow-hidden border border-border/50 cursor-pointer hover:opacity-80" onClick={e=>{e.stopPropagation();setPreviewImage(item.content)}} onContextMenu={e=>e.preventDefault()}><img src={item.content} alt="" className="w-full h-28 object-cover" loading="lazy" onContextMenu={e=>e.preventDefault()}/></div>
                 : item.type==="file" ? <div className="flex items-center gap-2.5 text-sm"><FileIcon className="h-5 w-5 text-muted-foreground shrink-0"/><div className="min-w-0"><p className="truncate text-foreground/80">{item.fileName}</p><div className="flex gap-1.5 mt-0.5">{item.fileSize ? <span className="text-[10px] text-muted-foreground">{formatFileSize(item.fileSize)}</span> : null}{item.filePath ? <span className="text-[10px] text-muted-foreground/50 truncate">{item.filePath}</span> : null}</div></div></div>
                 : <p className="text-sm leading-relaxed line-clamp-2 text-foreground/80">{item.content.slice(0,150)}</p>}
                 <div className="mt-1.5 flex items-center gap-1 text-[10px] text-muted-foreground"><Clock className="h-3 w-3"/> {formatTimeAgo(item.timestamp)}</div>
+                {suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).suggested && <div className="mt-1 text-[10px] text-primary" onClick={e=>e.stopPropagation()}>建议：{suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).title} · {suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).dateOnly ? suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).deadline?.toLocaleDateString("zh-CN") : suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).deadline?.toLocaleString("zh-CN")} <button className="underline ml-1" onClick={()=>setFormDialog({open:true,smartForm:processSmartForm(item),itemId:item.id})}>编辑后创建</button></div>}
               </div>
               </div>
               </div>
@@ -356,6 +298,7 @@ export function ClipboardHistory() {
           <div className="absolute bg-card border border-border rounded-lg shadow-lg py-1 min-w-[100px]" style={{ left: Math.min(contextMenu.x, window.innerWidth - 110), top: Math.min(contextMenu.y, window.innerHeight - 160) }}>
             <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { handleCopy(contextMenu.item); setContextMenu(null) }}>复制</button>
             <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { handleTogglePin(contextMenu.item.id); setContextMenu(null) }}>{contextMenu.item.pinned ? "取消置顶" : "置顶"}</button>
+            {contextMenu.item.type !== "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { void createFromItem(contextMenu.item); setContextMenu(null) }}>创建待办</button>}
             {contextMenu.item.type !== "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { setEditItem(contextMenu.item); setEditText(contextMenu.item.content); setContextMenu(null) }}>编辑文本</button>}
             {contextMenu.item.type === "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { setPreviewImage(contextMenu.item.content); setContextMenu(null) }}>预览大图</button>}
             <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50 text-destructive" onClick={() => { handleDelete(contextMenu.item.id); setContextMenu(null) }}>删除</button>

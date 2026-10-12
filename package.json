@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test:clipboard": "node --experimental-strip-types --test tests/clipboard-task.test.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "tauri": "tauri"
