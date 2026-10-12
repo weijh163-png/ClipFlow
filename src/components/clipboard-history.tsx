@@ -34,12 +34,6 @@ interface ClipboardItem {
 
 interface ClipboardPayload {
   type: "text" | "image" | "files"
-  content: string
-  files?: FileInfo[]
-}
-
-interface FileInfo {
-  path: string; name: string; extension: string; size: number; is_dir: boolean
 }
 
 type FilterType = "all" | "text" | "image" | "file" | "form"
@@ -91,7 +85,7 @@ function SmartFormDialog({ open, onClose, smartForm, onConfirm }: { open: boolea
   )
 }
 
-// ─── 后台剪贴板录制（常驻，与当前页签无关）──────────────────
+// ─── 剪贴板界面通知；后台录制由 Rust 线程完成 ──────────────
 
 function persistItem(item: ClipboardItem) {
   saveClipboardItem({
@@ -102,32 +96,9 @@ function persistItem(item: ClipboardItem) {
   }).catch(() => {})
 }
 
-export async function recordClipboardEvent(content: string, type: "text" | "image" | "files", files?: FileInfo[]) {
-  if (!content.trim()) return
-  const id = Date.now().toString() + Math.random().toString(36).slice(2, 7)
-
-  if (type === "files" && files && files.length > 0) {
-    await Promise.all(files.map(f => saveClipboardItem({
-      id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
-      content: f.path, type: "file", timestamp: Date.now(), pinned: false,
-      fileName: f.name, filePath: f.path, fileSize: f.size,
-    })))
-    return
-  }
-
-  if (type === "image") {
-    await saveClipboardItem({ id, content, type: "image", timestamp: Date.now(), pinned: false })
-    return
-  }
-
-  await saveClipboardItem({ id, content, type: "text", timestamp: Date.now(), pinned: false })
-}
-
 export function useClipboardRecorder() {
   useEffect(() => {
-    const unlisten = listen<ClipboardPayload>("clipboard-change", async e => {
-      try { await recordClipboardEvent(e.payload.content, e.payload.type as "text" | "image" | "files", e.payload.files); await emit("clipboard-recorded") }
-      catch (error) { console.error("Clipboard save failed:", error); toast.error("剪贴板保存失败"); return }
+    const unlisten = listen<ClipboardPayload>("clipboard-change", e => {
       const label = e.payload.type === "image" ? "图片" : e.payload.type === "files" ? "文件" : "文本"
       toast(`新${label}已记录`, { duration: 1200, className: "text-xs" })
     })

@@ -483,6 +483,7 @@ fn open_efficiency_db(app: &tauri::AppHandle) -> Result<rusqlite::Connection, St
     std::fs::create_dir_all(&db_path).map_err(|e| format!("创建数据目录: {}", e))?;
     let db_file = db_path.join("efficiency.db");
     let conn = rusqlite::Connection::open(&db_file).map_err(|e| format!("打开数据库: {}", e))?;
+    conn.busy_timeout(Duration::from_secs(2)).map_err(|e| format!("设置数据库等待时间: {}", e))?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS clipboard_items (
             id TEXT PRIMARY KEY, content TEXT NOT NULL, type TEXT NOT NULL,
@@ -508,6 +509,88 @@ fn open_efficiency_db(app: &tauri::AppHandle) -> Result<rusqlite::Connection, St
     ).map_err(|e| format!("初始化短语表: {}", e))?;
     let _ = conn.execute("ALTER TABLE snippets ADD COLUMN category TEXT", []);
     Ok(conn)
+}
+
+fn persist_clipboard_payload(
+    conn: &mut rusqlite::Connection,
+    payload: &ClipboardPayload,
+    timestamp: i64,
+) -> rusqlite::Result<()> {
+    let transaction = conn.transaction()?;
+    let mut insert = transaction.prepare(
+        "INSERT INTO clipboard_items (id, content, type, timestamp, pinned, file_path, file_name, file_size) \
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
+    )?;
+    if payload.r#type == "files" {
+        if let Some(files) = &payload.files {
+            for file in files {
+                insert.execute(rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(), file.path, "file", timestamp,
+                    file.path, file.name, file.size as i64,
+                ])?;
+            }
+        }
+    } else {
+        insert.execute(rusqlite::params![
+            uuid::Uuid::new_v4().to_string(), payload.content, payload.r#type, timestamp,
+            None::<String>, None::<String>, None::<i64>,
+        ])?;
+    }
+    drop(insert);
+    transaction.commit()
+}
+
+fn record_clipboard_change(app: &tauri::AppHandle, payload: ClipboardPayload) -> bool {
+    let saved = open_efficiency_db(app).and_then(|mut conn| {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_millis() as i64;
+        persist_clipboard_payload(&mut conn, &payload, timestamp).map_err(|e| e.to_string())
+    });
+    if let Err(error) = saved {
+        log::error!("保存剪贴板记录失败，稍后重试: {}", error);
+        return false;
+    }
+    let _ = app.emit("clipboard-change", payload);
+    let _ = app.emit("clipboard-recorded", ());
+    true
+}
+
+#[cfg(test)]
+mod clipboard_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn saves_clipboard_without_webview_and_expands_file_copies() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clipboard_items (
+                id TEXT PRIMARY KEY, content TEXT NOT NULL, type TEXT NOT NULL,
+                timestamp INTEGER NOT NULL, pinned INTEGER DEFAULT 0,
+                file_path TEXT, file_name TEXT, file_size INTEGER, smart_form TEXT
+            );",
+        ).unwrap();
+        persist_clipboard_payload(&mut conn, &ClipboardPayload {
+            r#type: "text".into(), content: "后台复制".into(), files: None,
+        }, 123).unwrap();
+        persist_clipboard_payload(&mut conn, &ClipboardPayload {
+            r#type: "files".into(), content: "a.xlsx, b.xlsx".into(),
+            files: Some(["a.xlsx", "b.xlsx"].map(|name| clipboard_win::FileInfo {
+                path: format!("C:\\{name}"), name: name.into(), extension: "xlsx".into(),
+                size: 42, is_dir: false,
+            }).to_vec()),
+        }, 124).unwrap();
+        let records: Vec<(String, String, Option<String>)> = conn.prepare(
+            "SELECT content, type, file_name FROM clipboard_items ORDER BY timestamp, content",
+        ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap().map(Result::unwrap).collect();
+        assert_eq!(records, vec![
+            ("后台复制".into(), "text".into(), None),
+            ("C:\\a.xlsx".into(), "file".into(), Some("a.xlsx".into())),
+            ("C:\\b.xlsx".into(), "file".into(), Some("b.xlsx".into())),
+        ]);
+    }
 }
 
 #[tauri::command]
@@ -931,23 +1014,17 @@ pub fn run() {
 
             // ─── 剪贴板监控（Phase1: CF_HDROP文件 → Phase2: arboard文本/图片） ──
             let handle = app.handle().clone();
-            let last_text = Arc::new(Mutex::new(String::new()));
-            let last_img_fp = Arc::new(Mutex::new(String::new()));
-            let last_file_fp = Arc::new(Mutex::new(String::new()));
 
             thread::spawn(move || {
-                let mut idle_count = 0u32;
+                let mut last_clipboard_key = String::new();
                 thread::sleep(Duration::from_millis(500));
                 loop {
-                    // 事件驱动等待：收到剪贴板变化信号时立即唤醒，否则每 2s 轮询
-                    let woke = loop {
-                        if clip_flag.swap(false, Ordering::SeqCst) { break true; }
-                        thread::sleep(Duration::from_millis(200));
-                        if clip_flag.swap(false, Ordering::SeqCst) { break true; }
-                        break false; // 超过200ms无事件则轮询
-                    };
-                    if !woke {
-                        thread::sleep(Duration::from_millis(if idle_count > 30 { 5000 } else { 2000 }));
+                    // Windows 变化通知立即处理；通知失效时仍每 2 秒轮询一次。
+                    if !clip_flag.swap(false, Ordering::SeqCst) {
+                        for _ in 0..20 {
+                            thread::sleep(Duration::from_millis(100));
+                            if clip_flag.swap(false, Ordering::SeqCst) { break; }
+                        }
                     }
 
                     if focus_guard::PASTING.load(Ordering::SeqCst) {
@@ -962,18 +1039,18 @@ pub fn run() {
                                 .map(|f| f.path.clone())
                                 .collect::<Vec<_>>()
                                 .join("|");
-                            let mut last = last_file_fp.lock().unwrap();
-                            if *last != fp && !fp.is_empty() {
-                                *last = fp.clone();
-                                let _ = handle.emit("clipboard-change", ClipboardPayload {
+                            let key = format!("files:{fp}");
+                            if last_clipboard_key != key && !fp.is_empty() {
+                                if record_clipboard_change(&handle, ClipboardPayload {
                                     r#type: "files".into(),
                                     content: files.iter()
                                         .map(|f| f.name.clone())
                                         .collect::<Vec<_>>()
                                         .join(", "),
                                     files: Some(files),
-                                });
-                                idle_count = 0;
+                                }) {
+                                    last_clipboard_key = key;
+                                }
                             }
                             continue;
                         }
@@ -982,7 +1059,7 @@ pub fn run() {
                     // ── Phase 2: arboard 文本/图片 ────
                     let mut clipboard = match arboard::Clipboard::new() {
                         Ok(c) => c,
-                        Err(_) => { idle_count += 1; continue; }
+                        Err(_) => continue,
                     };
 
                     if let Ok(text) = clipboard.get_text() {
@@ -996,15 +1073,15 @@ pub fn run() {
                             .to_string();
 
                         if !cleaned.is_empty() {
-                            let mut last = last_text.lock().unwrap();
-                            if *last != cleaned {
-                                *last = cleaned.clone();
-                                let _ = handle.emit("clipboard-change", ClipboardPayload {
+                            let key = format!("text:{cleaned}");
+                            if last_clipboard_key != key {
+                                if record_clipboard_change(&handle, ClipboardPayload {
                                     r#type: "text".into(),
                                     content: cleaned,
                                     files: None,
-                                });
-                                idle_count = 0;
+                                }) {
+                                    last_clipboard_key = key;
+                                }
                             }
                             continue;
                         }
@@ -1013,28 +1090,28 @@ pub fn run() {
                     if let Ok(image_data) = clipboard.get_image() {
                         let fp = format!("{}x{}-{:?}", image_data.width, image_data.height,
                             &image_data.bytes.iter().take(64).collect::<Vec<_>>());
-                        let mut last = last_img_fp.lock().unwrap();
-                        if *last != fp {
-                            *last = fp.clone();
-                            if image_data.bytes.len() > 10_000_000 {
-                                let _ = handle.emit("clipboard-change", ClipboardPayload {
+                        let key = format!("image:{fp}");
+                        if last_clipboard_key != key {
+                            let payload = if image_data.bytes.len() > 10_000_000 {
+                                Some(ClipboardPayload {
                                     r#type: "image".into(),
                                     content: format!("data:image/png;base64,(图片过大:{}MB)", image_data.bytes.len() / 1_000_000),
                                     files: None,
-                                });
-                            } else if let Some(data_url) = image_to_data_url(&image_data) {
-                                let _ = handle.emit("clipboard-change", ClipboardPayload {
+                                })
+                            } else {
+                                image_to_data_url(&image_data).map(|data_url| ClipboardPayload {
                                     r#type: "image".into(),
                                     content: data_url,
                                     files: None,
-                                });
+                                })
+                            };
+                            if payload.is_some_and(|payload| record_clipboard_change(&handle, payload)) {
+                                last_clipboard_key = key;
                             }
-                            idle_count = 0;
                         }
                         continue;
                     }
 
-                    idle_count += 1;
                 }
             });
 
