@@ -31,7 +31,12 @@ mod knowledge_graph;
 use reconciliation::run_recon;
 use focus_guard::{register_clipboard_popup_hwnd, register_radial_hwnd, show_clipboard_popup_window};
 
-type ShortcutMap = Arc<Mutex<HashMap<String, String>>>;
+struct ShortcutBindings {
+    preferred: HashMap<String, String>,
+    active: HashMap<String, String>,
+}
+
+type ShortcutMap = Arc<Mutex<ShortcutBindings>>;
 
 const SINGLE_INSTANCE_PORT: u16 = 19876;
 const CLIPBOARD_POPUP_WIDTH: i32 = 320;
@@ -41,7 +46,7 @@ const POPUP_CURSOR_MARGIN: i32 = 8;
 fn default_shortcut_config() -> HashMap<String, String> {
     HashMap::from([
         ("toggle".into(), "Alt+C".into()),
-        ("screenshot".into(), "Ctrl+Shift+X".into()),
+        ("screenshot".into(), "Ctrl+Shift+F11".into()),
         ("clipboard".into(), "Ctrl+Shift+V".into()),
     ])
 }
@@ -76,6 +81,35 @@ fn save_shortcut_config(config: &HashMap<String, String>) -> Result<(), String> 
     }
     let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
     std::fs::write(path, text).map_err(|e| format!("保存快捷键配置失败: {}", e))
+}
+
+fn screenshot_shortcut_candidates(preferred: &str) -> Vec<String> {
+    let mut candidates = vec![preferred.to_string()];
+    for fallback in ["Ctrl+Shift+F11", "Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F12"] {
+        if !candidates.iter().any(|item| item.eq_ignore_ascii_case(fallback)) {
+            candidates.push(fallback.into());
+        }
+    }
+    candidates
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::screenshot_shortcut_candidates;
+    use std::str::FromStr;
+    use tauri_plugin_global_shortcut::Shortcut;
+
+    #[test]
+    fn keeps_preference_first_without_duplicate_fallbacks() {
+        let candidates = screenshot_shortcut_candidates("Ctrl+Shift+F11");
+        assert_eq!(candidates, [
+            "Ctrl+Shift+F11", "Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F12",
+        ]);
+        assert_eq!(screenshot_shortcut_candidates("Ctrl+Shift+X")[0], "Ctrl+Shift+X");
+        for candidate in candidates {
+            assert!(Shortcut::from_str(&candidate).is_ok(), "{candidate}");
+        }
+    }
 }
 
 fn popup_position_near_cursor(
@@ -655,45 +689,60 @@ fn update_global_shortcut(
     state: tauri::State<'_, ShortcutMap>,
     action: String,
     new_shortcut: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     #[cfg(desktop)]
     {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
         let mut config = state.lock().unwrap();
-        if !config.contains_key(&action) {
+        if !config.preferred.contains_key(&action) {
             return Err(format!("未知快捷键动作: {}", action));
         }
         let new_shortcut = new_shortcut.trim().to_string();
         if new_shortcut.is_empty() {
             return Err("快捷键不能为空".into());
         }
-        let old_shortcut = config.get(&action).cloned().unwrap_or_default();
-        if old_shortcut == new_shortcut {
-            return Ok(());
+        let old_shortcut = config.active.get(&action).cloned().unwrap_or_default();
+        let old_preferred = config.preferred.get(&action).cloned().unwrap_or_default();
+        if old_shortcut == new_shortcut && old_preferred == new_shortcut {
+            return Ok(new_shortcut);
         }
         if action == "toggle" {
             if new_shortcut != "Alt+C" {
                 return Err("当前 Windows 原生唤醒快捷键固定为 Alt+C".into());
             }
-            config.insert(action, new_shortcut);
-            save_shortcut_config(&config)?;
-            return Ok(());
+            return Ok(new_shortcut);
         }
-        app.global_shortcut().register(new_shortcut.as_str()).map_err(|e| format!("快捷键注册失败: {} (可能被其他应用占用)", e))?;
-        if !old_shortcut.is_empty() {
+        if old_shortcut != new_shortcut {
+            app.global_shortcut().register(new_shortcut.as_str()).map_err(|e| format!("快捷键注册失败: {} (可能被其他应用占用)", e))?;
+        }
+        let mut preferred = config.preferred.clone();
+        preferred.insert(action.clone(), new_shortcut.clone());
+        if let Err(error) = save_shortcut_config(&preferred) {
+            if old_shortcut != new_shortcut {
+                let _ = app.global_shortcut().unregister(new_shortcut.as_str());
+            }
+            return Err(error);
+        }
+        if !old_shortcut.is_empty() && old_shortcut != new_shortcut {
             let _ = app.global_shortcut().unregister(old_shortcut.as_str());
         }
-        config.insert(action, new_shortcut);
-        save_shortcut_config(&config)?;
+        config.preferred = preferred;
+        config.active.insert(action, new_shortcut.clone());
+        return Ok(new_shortcut);
     }
     #[cfg(not(desktop))]
     { let _ = (app, state, action, new_shortcut); }
-    Ok(())
+    #[cfg(not(desktop))]
+    { Err("全局快捷键仅支持桌面版".into()) }
 }
 
 #[tauri::command]
 fn get_shortcut_config(state: tauri::State<'_, ShortcutMap>) -> Result<HashMap<String, String>, String> {
-    Ok(state.lock().unwrap().clone())
+    let config = state.lock().unwrap();
+    let mut result = config.active.clone();
+    result.insert("screenshot".into(), config.active.get("screenshot").cloned().unwrap_or_default());
+    result.insert("screenshot_preferred".into(), config.preferred.get("screenshot").cloned().unwrap_or_default());
+    Ok(result)
 }
 
 // ─── 截图：优先使用随软件携带或已安装的 Flameshot ────────
@@ -972,7 +1021,11 @@ pub fn run() {
             // ─── 全局快捷键：QQ 风格侧滑 toggle ──
             let hk_app = app.handle().clone();
 
-            let shortcut_config: ShortcutMap = Arc::new(Mutex::new(load_shortcut_config()));
+            let preferred = load_shortcut_config();
+            let shortcut_config: ShortcutMap = Arc::new(Mutex::new(ShortcutBindings {
+                preferred,
+                active: HashMap::from([("toggle".into(), "Alt+C".into())]),
+            }));
             app.manage(shortcut_config.clone());
 
             #[cfg(desktop)]
@@ -994,19 +1047,19 @@ pub fn run() {
                                     .to_ascii_lowercase()
                             };
                             let pressed = normalize_shortcut(&pressed);
-                            let toggle_shortcut = normalize_shortcut(&cfg["toggle"]);
-                            let screenshot_shortcut = normalize_shortcut(&cfg["screenshot"]);
-                            let clipboard_shortcut = normalize_shortcut(&cfg["clipboard"]);
+                            let toggle_shortcut = cfg.active.get("toggle").map(|s| normalize_shortcut(s));
+                            let screenshot_shortcut = cfg.active.get("screenshot").map(|s| normalize_shortcut(s));
+                            let clipboard_shortcut = cfg.active.get("clipboard").map(|s| normalize_shortcut(s));
 
-                            if pressed == toggle_shortcut {
+                            if toggle_shortcut.as_deref() == Some(pressed.as_str()) {
                                 let app_handle = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {
                                     toggle_main_window_now(&app_handle);
                                 });
-                            } else if pressed == screenshot_shortcut {
+                            } else if screenshot_shortcut.as_deref() == Some(pressed.as_str()) {
                                 #[cfg(windows)]
                                 { launch_screenshot(); }
-                            } else if pressed == clipboard_shortcut {
+                            } else if clipboard_shortcut.as_deref() == Some(pressed.as_str()) {
                                 let app_clone = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let _ = open_clipboard_popup(app_clone).await;
@@ -1016,20 +1069,27 @@ pub fn run() {
                         .build(),
                 )?;
 
-                let cfg = shortcut_config.lock().unwrap().clone();
-                for (action, shortcut) in cfg {
-                    if action == "toggle" {
-                        if !mouse_hook::install_toggle_hotkey(app.handle()) {
-                            log::warn!(
-                                "Failed to register native Alt+C hotkey; using keyboard hook fallback"
-                            );
-                        }
-                        continue;
-                    }
-                    match app.global_shortcut().register(shortcut.as_str()) {
-                        Ok(()) => {}
-                        Err(e) => {
-                            log::warn!("Failed to register shortcut {} ({}): {}", action, shortcut, e);
+                if !mouse_hook::install_toggle_hotkey(app.handle()) {
+                    log::warn!("Failed to register native Alt+C hotkey; using keyboard hook fallback");
+                }
+                let configured = shortcut_config.lock().unwrap().preferred.clone();
+                for action in ["clipboard", "screenshot"] {
+                    let Some(preferred) = configured.get(action) else { continue };
+                    let candidates = if action == "screenshot" {
+                        screenshot_shortcut_candidates(preferred)
+                    } else {
+                        vec![preferred.clone()]
+                    };
+                    for shortcut in candidates {
+                        match app.global_shortcut().register(shortcut.as_str()) {
+                            Ok(()) => {
+                                shortcut_config.lock().unwrap().active.insert(action.into(), shortcut.clone());
+                                if shortcut != *preferred {
+                                    log::warn!("Shortcut {} is occupied; using {}", preferred, shortcut);
+                                }
+                                break;
+                            }
+                            Err(e) => log::warn!("Failed to register shortcut {} ({}): {}", action, shortcut, e),
                         }
                     }
                 }

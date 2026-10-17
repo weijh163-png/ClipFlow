@@ -39,17 +39,30 @@ export default function MainApp() {
   const [shutdownTime, setShutdownTime] = useState("")
   const [shutdownScheduled, setShutdownScheduled] = useState(false)
   const [shortcutToggle, setShortcutToggle] = useState("Alt+C")
-  const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+X")
+  const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+F11")
+  const [preferredScreenshot, setPreferredScreenshot] = useState("Ctrl+Shift+F11")
+  const [shortcutError, setShortcutError] = useState("")
   const [screenshotError, setScreenshotError] = useState("")
 
   useEffect(() => {
     invoke("get_shortcut_config").then((cfg: any) => {
       if (cfg?.toggle) setShortcutToggle(cfg.toggle)
-      if (cfg?.screenshot) setShortcutScreenshot(cfg.screenshot)
+      if (typeof cfg?.screenshot === "string") setShortcutScreenshot(cfg.screenshot)
+      if (cfg?.screenshot_preferred) setPreferredScreenshot(cfg.screenshot_preferred)
     }).catch(() => {})
   }, [])
-  const updateShortcut = (action: string, value: string) => {
-    invoke("update_global_shortcut", { action, newShortcut: value }).catch(e => console.error("快捷键更新失败:", e))
+  const updateShortcut = async (action: "toggle" | "screenshot", value: string) => {
+    try {
+      const active = await invoke<string>("update_global_shortcut", { action, newShortcut: value })
+      if (action === "toggle") setShortcutToggle(active)
+      else {
+        setShortcutScreenshot(active)
+        setPreferredScreenshot(value)
+      }
+      setShortcutError("")
+    } catch (error) {
+      setShortcutError(String(error))
+    }
   }
 
   const handleScreenshot = () => {
@@ -477,12 +490,20 @@ export default function MainApp() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <div><span className="text-[11px]">唤起/隐藏窗口</span><p className="text-[9px] text-muted-foreground/40 leading-tight">快速从后台唤出主界面</p></div>
-                  <ShortcutInput value={shortcutToggle} onChange={v => { setShortcutToggle(v); updateShortcut("toggle", v) }} />
+                  <ShortcutInput value={shortcutToggle} onChange={v => { void updateShortcut("toggle", v) }} />
                 </div>
                 <div className="flex items-center justify-between">
                   <div><span className="text-[11px]">截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">Flameshot 优先，系统截图后备</p></div>
-                  <ShortcutInput value={shortcutScreenshot} onChange={v => { setShortcutScreenshot(v); updateShortcut("screenshot", v) }} />
+                  <ShortcutInput value={shortcutScreenshot} onChange={v => { void updateShortcut("screenshot", v) }} />
                 </div>
+                {preferredScreenshot !== shortcutScreenshot && (
+                  <p className="text-[10px] text-amber-600 dark:text-amber-400" role="status">
+                    {shortcutScreenshot
+                      ? `${preferredScreenshot} 已被占用，当前使用 ${shortcutScreenshot}`
+                      : `${preferredScreenshot} 及备用键均不可用，请点击上方设置新快捷键`}
+                  </p>
+                )}
+                {shortcutError && <p className="text-[10px] text-destructive" role="alert">{shortcutError}</p>}
               </div>
             </div>
             <div className="border-t border-border/50 pt-2 mt-1">

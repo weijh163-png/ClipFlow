@@ -53,15 +53,17 @@ if (-not (Test-Path -LiteralPath (Join-Path $companion "flameshot.exe"))) { thro
 Copy-Item -LiteralPath (Join-Path $repository "third_party\flameshot\LICENSE") -Destination (Join-Path $companion "LICENSE") -Force
 Copy-Item -LiteralPath (Join-Path $repository "third_party\flameshot\NOTICE.md") -Destination (Join-Path $companion "NOTICE.md") -Force
 
-@'
+$readme = @'
 财务小秘书便携版（集成 Flameshot 截图）
 
 先退出系统托盘中的旧版，再运行“财务小秘书.exe”。
 设置 → 百宝箱 → 截图与标注，或使用设置中配置的截图快捷键。
+首次安装默认截图快捷键为 Ctrl+Shift+F11；如被占用，软件会选择备用键，并在设置 → 窗口设置中显示实际生效的按键。
 截图编辑和复制由随包附带的 Flameshot 提供；复制的图片会进入财务小秘书剪贴板历史。
 不要单独移动财务小秘书.exe，需保留旁边的 flameshot 文件夹。
 Flameshot 是独立 GPL 开源软件；许可证和源代码地址见 flameshot 文件夹。
-'@ | Set-Content -LiteralPath (Join-Path $output "使用说明.txt") -Encoding UTF8
+'@
+$readme | Set-Content -LiteralPath (Join-Path $output "使用说明.txt") -Encoding UTF8
 
 $zipPath = "$output.zip"
 Compress-Archive -LiteralPath $output -DestinationPath $zipPath
