@@ -696,15 +696,43 @@ fn get_shortcut_config(state: tauri::State<'_, ShortcutMap>) -> Result<HashMap<S
     Ok(state.lock().unwrap().clone())
 }
 
-// ─── 原生截图 ───────────────────────────────────────
+// ─── 截图：优先使用随软件携带或已安装的 Flameshot ────────
+
+#[cfg(windows)]
+fn launch_screenshot() -> &'static str {
+    let mut candidates = Vec::new();
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            candidates.push(dir.join("flameshot").join("flameshot.exe"));
+            candidates.push(dir.join("flameshot.exe"));
+        }
+    }
+    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = std::env::var_os(variable) {
+            candidates.push(std::path::PathBuf::from(dir).join("Flameshot").join("bin").join("flameshot.exe"));
+        }
+    }
+    for executable in candidates {
+        if executable.is_file() {
+            match Command::new(&executable).arg("gui").spawn() {
+                Ok(_) => return "flameshot",
+                Err(error) => log::warn!("无法启动 Flameshot {}: {}", executable.display(), error),
+            }
+        }
+    }
+    if Command::new("flameshot.exe").arg("gui").spawn().is_ok() {
+        return "flameshot";
+    }
+    clipboard_win::trigger_native_screenshot();
+    "native"
+}
 
 #[tauri::command]
-fn trigger_screenshot() -> Result<(), String> {
+fn trigger_screenshot() -> Result<String, String> {
     #[cfg(windows)]
-    clipboard_win::trigger_native_screenshot();
+    { return Ok(launch_screenshot().into()); }
     #[cfg(not(windows))]
-    { let _ = (); }
-    Ok(())
+    { Err("当前系统不支持截图".into()) }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -977,7 +1005,7 @@ pub fn run() {
                                 });
                             } else if pressed == screenshot_shortcut {
                                 #[cfg(windows)]
-                                clipboard_win::trigger_native_screenshot();
+                                { launch_screenshot(); }
                             } else if pressed == clipboard_shortcut {
                                 let app_clone = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {

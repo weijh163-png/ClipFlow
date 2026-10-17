@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
   Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, Power,
-  Layout, ChevronRight, Building2, ReceiptText,
+  Layout, ChevronRight, Building2, ReceiptText, Camera,
 } from "lucide-react"
 import { listen } from "@tauri-apps/api/event"
 import { save, open } from "@tauri-apps/plugin-dialog"
@@ -40,6 +40,7 @@ export default function MainApp() {
   const [shutdownScheduled, setShutdownScheduled] = useState(false)
   const [shortcutToggle, setShortcutToggle] = useState("Alt+C")
   const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+X")
+  const [screenshotError, setScreenshotError] = useState("")
 
   useEffect(() => {
     invoke("get_shortcut_config").then((cfg: any) => {
@@ -49,6 +50,17 @@ export default function MainApp() {
   }, [])
   const updateShortcut = (action: string, value: string) => {
     invoke("update_global_shortcut", { action, newShortcut: value }).catch(e => console.error("快捷键更新失败:", e))
+  }
+
+  const handleScreenshot = () => {
+    setScreenshotError("")
+    setSettingsOpen(false)
+    window.setTimeout(() => {
+      invoke("trigger_screenshot").catch(error => {
+        setScreenshotError(String(error))
+        setSettingsOpen(true)
+      })
+    }, 300)
   }
 
   const handleScheduleShutdown = async () => {
@@ -236,9 +248,9 @@ export default function MainApp() {
                   </div>
                 </div>
 
-                {/* ═══ 卡片2: 效率锦囊 ═══ */}
+                {/* ═══ 卡片2: 百宝箱 ═══ */}
                 <div className="rounded-xl border bg-card/60 shadow-sm">
-                  <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">效率锦囊</p>
+                  <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">百宝箱</p>
                   <div className="divide-y divide-border/20">
                     {/* 灵犀对账 — 行内点击 */}
                     <div onClick={() => invoke("open_bank_recon").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
@@ -254,6 +266,11 @@ export default function MainApp() {
                       <span className="flex items-center gap-1.5 text-[11px]"><Sparkles className="h-3 w-3 text-amber-500" />语义知识库</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
+                    <button onClick={handleScreenshot} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-[11px]"><Camera className="h-3 w-3 text-emerald-500" />截图与标注</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </button>
+                    {screenshotError && <p role="alert" className="px-4 pb-2 text-[10px] text-destructive">截图启动失败：{screenshotError}</p>}
                     {/* 批量创建文件夹 — 行内点击 */}
                     <div onClick={() => setBatchFolderOpen(true)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
                       <span className="flex items-center gap-1.5 text-[11px]"><FolderPlus className="h-3 w-3 text-blue-500" />批量创建文件夹</span>
@@ -463,7 +480,7 @@ export default function MainApp() {
                   <ShortcutInput value={shortcutToggle} onChange={v => { setShortcutToggle(v); updateShortcut("toggle", v) }} />
                 </div>
                 <div className="flex items-center justify-between">
-                  <div><span className="text-[11px]">原生截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">截取屏幕并存入剪贴板</p></div>
+                  <div><span className="text-[11px]">截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">Flameshot 优先，系统截图后备</p></div>
                   <ShortcutInput value={shortcutScreenshot} onChange={v => { setShortcutScreenshot(v); updateShortcut("screenshot", v) }} />
                 </div>
               </div>
