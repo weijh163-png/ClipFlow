@@ -24,17 +24,43 @@ static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static HOOK_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
 static KEYBOARD_HOOK_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
 static RADIAL_RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
+static SCREENSHOT_LEFT_DOWN: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_SHORTCUT_DOWN: AtomicBool = AtomicBool::new(false);
 static TOGGLE_SHORTCUT_DOWN: AtomicBool = AtomicBool::new(false);
 static TOGGLE_SHORTCUT_REGISTERED: AtomicBool = AtomicBool::new(false);
 static RADIAL_START_X: AtomicI32 = AtomicI32::new(0);
 static RADIAL_START_Y: AtomicI32 = AtomicI32::new(0);
+static SCREENSHOT_START_X: AtomicI32 = AtomicI32::new(0);
+static SCREENSHOT_START_Y: AtomicI32 = AtomicI32::new(0);
 static LAST_MOVE_EMIT_MS: AtomicU64 = AtomicU64::new(0);
 
 const MOVE_THROTTLE_MS: u64 = 16;
 const RADIAL_MENU_WIDTH: i32 = 300;
 const RADIAL_MENU_HEIGHT: i32 = 420;
 const POPUP_CURSOR_MARGIN: i32 = 8;
+
+fn is_screenshot_click(ctrl: bool, alt: bool, shift: bool) -> bool {
+    ctrl && alt && !shift
+}
+
+fn within_click_distance(start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> bool {
+    (end_x as i64 - start_x as i64).abs() <= 8
+        && (end_y as i64 - start_y as i64).abs() <= 8
+}
+
+#[cfg(test)]
+mod screenshot_shortcut_tests {
+    use super::{is_screenshot_click, within_click_distance};
+
+    #[test]
+    fn requires_exact_modifiers_and_a_click() {
+        assert!(is_screenshot_click(true, true, false));
+        assert!(!is_screenshot_click(true, true, true));
+        assert!(!is_screenshot_click(true, false, false));
+        assert!(within_click_distance(100, 100, 108, 92));
+        assert!(!within_click_distance(100, 100, 109, 100));
+    }
+}
 
 fn popup_position_near_cursor(
     app: &AppHandle,
@@ -95,6 +121,32 @@ unsafe extern "system" fn mouse_hook_callback(
 ) -> LRESULT {
     if n_code >= 0 {
         let msg = w_param.0 as u32;
+
+        if msg == WM_LBUTTONDOWN {
+            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0;
+            let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16) & 0x8000 != 0;
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
+            if is_screenshot_click(ctrl, alt, shift) && APP_HANDLE.get().is_some() {
+                let point = (&*(l_param.0 as *const MSLLHOOKSTRUCT)).pt;
+                SCREENSHOT_START_X.store(point.x, Ordering::SeqCst);
+                SCREENSHOT_START_Y.store(point.y, Ordering::SeqCst);
+                SCREENSHOT_LEFT_DOWN.store(true, Ordering::SeqCst);
+                return LRESULT(1);
+            }
+        }
+
+        if msg == WM_LBUTTONUP && SCREENSHOT_LEFT_DOWN.swap(false, Ordering::SeqCst) {
+            let point = (&*(l_param.0 as *const MSLLHOOKSTRUCT)).pt;
+            if within_click_distance(
+                SCREENSHOT_START_X.load(Ordering::SeqCst),
+                SCREENSHOT_START_Y.load(Ordering::SeqCst),
+                point.x,
+                point.y,
+            ) {
+                thread::spawn(|| { crate::launch_screenshot(); });
+            }
+            return LRESULT(1);
+        }
 
         if msg == WM_RBUTTONDOWN {
             let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0;
@@ -290,7 +342,7 @@ pub fn install_mouse_hook(app: &AppHandle) {
     match hook {
         Ok(h) => {
             HOOK_HANDLE.store(h.0, Ordering::SeqCst);
-            log::info!("Global mouse hook installed (Ctrl+Shift+RightClick / Ctrl+Alt+RightClick)");
+            log::info!("Global mouse hook installed (Ctrl+Alt+LeftClick screenshot / right-click shortcuts)");
         }
         Err(e) => {
             log::warn!("Failed to install mouse hook: {}", e);

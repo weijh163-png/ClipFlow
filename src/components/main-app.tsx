@@ -493,14 +493,18 @@ export default function MainApp() {
                   <ShortcutInput value={shortcutToggle} onChange={v => { void updateShortcut("toggle", v) }} />
                 </div>
                 <div className="flex items-center justify-between">
-                  <div><span className="text-[11px]">截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">Flameshot 优先，系统截图后备</p></div>
+                  <div><span className="text-[11px]">截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">全局点击，Flameshot 优先</p></div>
+                  <span className="text-[10px] font-mono text-muted-foreground">Ctrl+Alt+左键单击</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] text-muted-foreground">键盘备用键</span>
                   <ShortcutInput value={shortcutScreenshot} onChange={v => { void updateShortcut("screenshot", v) }} />
                 </div>
                 {preferredScreenshot !== shortcutScreenshot && (
                   <p className="text-[10px] text-amber-600 dark:text-amber-400" role="status">
                     {shortcutScreenshot
-                      ? `${preferredScreenshot} 已被占用，当前使用 ${shortcutScreenshot}`
-                      : `${preferredScreenshot} 及备用键均不可用，请点击上方设置新快捷键`}
+                      ? `键盘备用键 ${preferredScreenshot} 已被占用，当前使用 ${shortcutScreenshot}`
+                      : `键盘备用键 ${preferredScreenshot} 及候选键均不可用，请重新设置`}
                   </p>
                 )}
                 {shortcutError && <p className="text-[10px] text-destructive" role="alert">{shortcutError}</p>}
