@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 const SIDES: [&str; 5] = ["bank", "bank_book", "invoice", "income", "tax"];
+const MAX_AI_SAMPLE_ROUNDS: usize = 3;
 
 /// An adapter only rescues an unrecognized layout. It must never override a
 /// parser that recognized the file and then rejected an integrity conflict.
@@ -52,6 +53,8 @@ pub struct Preview {
     pub direction_basis: String,
     pub samples: Vec<Sample>,
     pub warnings: Vec<String>,
+    /// 0 is a local-only preview; 1..=3 identifies the accepted AI sample.
+    pub sample_round: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -332,7 +335,7 @@ pub fn parse(w:&WorkbookSnapshot,m:&Mapping)->Result<(Vec<Row>,Preview),String>{
         }
     }
     let mapped_headers=m.columns.iter().map(|(name,&c)|(name.clone(),cell(s,&h,c))).collect();
-    Ok((rows,Preview{mapping:m.clone(),mapped_headers,count,excluded,amount_cents,secondary_cents,direction_basis:basis(m).into(),samples,warnings}))
+    Ok((rows,Preview{mapping:m.clone(),mapped_headers,count,excluded,amount_cents,secondary_cents,direction_basis:basis(m).into(),samples,warnings,sample_round:0}))
 }
 
 pub fn lookup(w:&WorkbookSnapshot,side:&str)->Option<Mapping>{
@@ -351,14 +354,17 @@ pub fn lookup(w:&WorkbookSnapshot,side:&str)->Option<Mapping>{
     None
 }
 
-fn compact_sample(w:&WorkbookSnapshot)->Value{
+fn compact_sample(w:&WorkbookSnapshot,round:usize)->Value{
     let sheets=w.sheets.iter().take(4).map(|s|{
-        let len=s.rows.len();let mut indices=(0..len.min(35)).collect::<Vec<_>>();
-        for i in [len/2,len.saturating_sub(8),len.saturating_sub(1)]{if i<len&&!indices.contains(&i){indices.push(i);}}
-        indices.sort_unstable();
-        json!({"sheet":s.name,"row_start":s.row_start,"column_start":s.column_start,"rows":indices.into_iter().map(|i|json!({"row":s.row_start+i,"cells":s.rows[i].iter().take(40).enumerate().map(|(j,x)|json!({"column":s.column_start+j,"value":x})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
+        let len=s.rows.len();
+        let head=match round {0=>18,1=>50,_=>100};
+        let mut indices=(0..len.min(head)).collect::<Vec<_>>();
+        if round>=1&&len>head {indices.push(len/2);}
+        if round>=2 {for i in len.saturating_sub(12)..len {if !indices.contains(&i){indices.push(i);}}}
+        indices.sort_unstable();indices.dedup();
+        json!({"sheet":s.name,"row_start":s.row_start,"column_start":s.column_start,"total_rows":len,"rows":indices.into_iter().map(|i|json!({"row":s.row_start+i,"cells":s.rows[i].iter().take(40).enumerate().map(|(j,x)|json!({"column":s.column_start+j,"value":x.chars().take(160).collect::<String>()})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
     }).collect::<Vec<_>>();
-    json!({"file":w.filename,"sheets":sheets})
+    json!({"file":w.filename,"sample_round":round+1,"sheets":sheets})
 }
 
 fn parse_ai_mapping(response:&Value,w:&WorkbookSnapshot,side:&str)->Result<Mapping,String>{
@@ -408,22 +414,24 @@ async fn suggest_from_workbook(w:&WorkbookSnapshot,side:&str,config:&crate::deep
         _=>"date,voucher,summary,debit,credit；可选 party",
     };
     let system=format!("你是 Excel 列结构识别器，只识别表头与原始列。入口={side}。返回单个 JSON 对象，字段 sheet、header_row（Excel绝对行号）、columns（字段名到Excel绝对列号，从1开始）、reason。必须映射：{fields}。不得凭摘要决定借贷或收支方向，不得返回交易金额或虚构列。多账户、多工作表含明细时说明风险；看不清列时返回空 columns。不要Markdown。");
-    let body=json!({"model":config.model,"messages":[{"role":"system","content":system},{"role":"user","content":compact_sample(w).to_string()}],"temperature":0,"max_tokens":1600,"response_format":{"type":"json_object"}});
     let mut excluded=Vec::<String>::new();let mut failures=Vec::new();
-    for _ in 0..crate::ai_provider::routes(config).len(){
-        let response=crate::ai_provider::chat_progress_excluding(config,body.clone(),100,&excluded,&|_|{}).await?;
+    for round in 0..MAX_AI_SAMPLE_ROUNDS {
+        let body=json!({"model":config.model,"messages":[{"role":"system","content":system},{"role":"user","content":compact_sample(w,round).to_string()}],"temperature":0,"max_tokens":1600,"response_format":{"type":"json_object"},"small_format_request":true});
+        let response=tokio::time::timeout(std::time::Duration::from_secs(150),
+            crate::ai_provider::chat_progress_excluding(config,body,45,&excluded,&|_|{})).await
+            .map_err(|_|"本轮免费模型等待超过150秒，已停止；未继续上传后续取样".to_string())?
+            .map_err(|e|if failures.is_empty(){e}else{format!("{e}；此前取样校验：{}",failures.join("；"))})?;
         let model=crate::ai_provider::routed_model(&response).to_string();
         let result=parse_ai_mapping(&response,w,side).and_then(|m|parse(w,&m).map(|(_,p)|p));
         match result {
-            Ok(preview)=>return Ok(preview),
+            Ok(mut preview)=>{preview.sample_round=round+1;return Ok(preview)},
             Err(e)=>{
-                failures.push(format!("{model}：{e}"));
-                crate::ai_provider::mark_unproductive(config,&model);
-                excluded.push(model);
+                failures.push(format!("第{}次取样 {model}：{e}",round+1));
+                if config.provider=="openrouter" {crate::ai_provider::mark_unproductive(config,&model);excluded.push(model);}
             }
         }
     }
-    Err(format!("AI 模型均未给出可通过整表校验的列映射；未保存任何格式。{}",failures.join("；")))
+    Err(format!("最多3次取样均未得到可通过本地整表校验的列映射；未保存任何格式。{}",failures.join("；")))
 }
 
 #[tauri::command]
@@ -463,6 +471,15 @@ mod tests {
         assert!(cents("1.234").is_err());
         assert_eq!(direction_flag("贷方").unwrap(),"in");
         assert!(direction_flag("收款备注").is_err());
+    }
+    #[test]
+    fn format_samples_expand_at_most_three_times_without_full_upload(){
+        let mut w=workbook(vec![vec!["处理日","银行入账","银行出账"]]);
+        w.sheets[0].rows.extend((0..159).map(|n|vec![format!("2026-09-{:02}",n%30+1),"1.00".into(),String::new()]));
+        let sizes=(0..MAX_AI_SAMPLE_ROUNDS).map(|round|compact_sample(&w,round)["sheets"][0]["rows"].as_array().unwrap().len()).collect::<Vec<_>>();
+        assert_eq!(sizes,vec![18,51,112]);
+        assert_eq!(compact_sample(&w,0)["sheets"][0]["total_rows"],160);
+        assert_eq!(compact_sample(&w,2)["sheets"][0]["rows"].as_array().unwrap().last().unwrap()["row"],162);
     }
     #[test]
     fn bank_columns_override_narrative_and_keep_excel_coordinates(){
@@ -532,6 +549,7 @@ mod tests {
         let preview=ai_format_suggest(file,"bank".into(),None).await.unwrap();
         assert_eq!(preview.count,2);
         assert_eq!(preview.amount_cents,12_500);
+        assert_eq!(preview.sample_round,1);
     }
     #[tokio::test]
     #[ignore = "uses the separately configured DeepSeek backup with a synthetic workbook"]
@@ -542,6 +560,7 @@ mod tests {
         let preview=ai_format_suggest(file.clone(),"bank".into(),Some("deepseek".into())).await.unwrap();
         assert_eq!(preview.count,2);
         assert_eq!(preview.amount_cents,12_500);
+        assert_eq!(preview.sample_round,1);
         ai_format_confirm(file.clone(),preview.mapping,false).await.unwrap();
         let parsed=crate::reconciliation::parse_bank_statement(&file).unwrap();
         assert_eq!(parsed.len(),2);
@@ -558,11 +577,29 @@ mod tests {
             ensure_unrecognized(&path,&w,side).unwrap();
             let preview=suggest_from_workbook(&w,side,&config).await.unwrap();
             assert_eq!(preview.count,2,"{side}");
+            assert_eq!(preview.sample_round,1,"{side}");
             ai_format_confirm(path.clone(),preview.mapping,false).await.unwrap();
             let (entries,info)=crate::joint_reconciliation::parse(&w,side).unwrap();
             assert_eq!(entries.len(),2,"{side}");
             assert_eq!(info.count,2,"{side}");
             assert_eq!(entries[0].row,2,"{side}");
+        }
+    }
+    #[tokio::test]
+    #[ignore = "uses the default OpenRouter free queue with synthetic invoice and ledger workbooks"]
+    async fn live_synthetic_invoice_income_tax_format_openrouter(){
+        let config=crate::deepseek_client::load_ai_config();
+        assert_eq!(config.provider,"openrouter");
+        for side in ["invoice","income","tax"] {
+            let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("tmp").join(format!("ai-format-{side}-fixture.xlsx")).to_string_lossy().into_owned();
+            let w=source_workbook::read(&path).unwrap();
+            let preview=suggest_from_workbook(&w,side,&config).await.unwrap();
+            assert_eq!(preview.count,2,"{side}");
+            assert!((1..=3).contains(&preview.sample_round),"{side}");
+            ai_format_confirm(path.clone(),preview.mapping,false).await.unwrap();
+            let (entries,info)=crate::joint_reconciliation::parse(&w,side).unwrap();
+            assert_eq!(entries.len(),2,"{side}");
+            assert_eq!(info.count,2,"{side}");
         }
     }
 }

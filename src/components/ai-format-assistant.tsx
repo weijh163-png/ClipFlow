@@ -6,6 +6,7 @@ type Mapping = { side: Side; file_hash: string; sheet: string; header_row: numbe
 type Preview = {
   mapping: Mapping; mapped_headers: Record<string, string>; count: number; excluded: number;
   amount_cents: number; secondary_cents: number; direction_basis: string;
+  sample_round: number;
   samples: { row: number; date: string; voucher: string; summary: string; amount_cents: number; direction: string }[];
   warnings: string[]
 }
@@ -40,7 +41,7 @@ export function AiFormatAssistant({ file, side, onClose, onApplied }: { file: st
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}><h2 style={{ margin: 0, fontSize: 18 }}>AI 识别新格式 · {sideName[side]}</h2><button onClick={onClose} disabled={!!busy} aria-label="关闭">关闭</button></div>
       <p style={{ color: '#475569', overflowWrap: 'anywhere' }}>{file.split(/[\\/]/).pop()}</p>
       {!preview ? <><p>仅向当前 AI 服务提交工作表名称、表头及少量样本行以寻找列位置；识别后由本地程序读取并校验原文件全部明细。原始文件不会被修改。</p><button onClick={() => suggest()} disabled={!!busy} style={{ padding: '8px 14px' }}>开始云端识别</button></> : <>
-        <p><b>{preview.mapping.sheet}</b> · 表头第 {preview.mapping.header_row} 行 · 有效 {preview.count} 行{preview.excluded ? ` · 排除 ${preview.excluded} 行` : ''} · 净额 {money(preview.amount_cents)}{side === 'invoice' ? ` · 税额 ${money(preview.secondary_cents)}` : ''}</p>
+        <p><b>{preview.mapping.sheet}</b> · 第 {preview.sample_round}/3 次取样已通过本地整表校验 · 表头第 {preview.mapping.header_row} 行 · 有效 {preview.count} 行{preview.excluded ? ` · 排除 ${preview.excluded} 行` : ''} · 净额 {money(preview.amount_cents)}{side === 'invoice' ? ` · 税额 ${money(preview.secondary_cents)}` : ''}</p>
         <p>方向依据：<b>{preview.direction_basis}</b></p>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(190px,1fr))', gap: 6, margin: '12px 0' }}>{Object.entries(preview.mapping.columns).map(([field, col]) => <div key={field} style={{ background: '#f1f5f9', borderRadius: 6, padding: '6px 8px' }}>{fieldName[field] || field} ← 第 {col} 列「{preview.mapped_headers[field]}」</div>)}</div>
         <p style={{ color: '#64748b' }}>{preview.mapping.reason}</p>

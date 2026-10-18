@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_FREE_MODEL:&str="nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const FLASH_OPTION:&str="free-flash-auto";
 pub const FLASH_MODEL:&str="inclusionai/ling-3.1-flash";
+const FREE_AUTO_ROUTER:&str="openrouter/free";
 pub const FREE_PRIORITY:[&str;3]=[DEFAULT_FREE_MODEL,"nvidia/nemotron-3.5-lightning:free","thinkingmachines/inkling:free"];
 pub fn valid_selection(model:&str)->bool { model==DEFAULT_FREE_MODEL || model==FLASH_OPTION }
 pub fn routes(config:&AIConfig)->Vec<String>{
@@ -65,14 +66,33 @@ pub fn free_models(catalog: &Value, body: &Value) -> Vec<String> {
     ids
 }
 
-async fn catalog(client: &reqwest::Client) -> Result<Value,String> {
-    static CACHE: OnceLock<Mutex<Option<(Instant,Value)>>> = OnceLock::new();
-    let cache=CACHE.get_or_init(||Mutex::new(None));
-    if let Some((at,v))=cache.lock().map_err(|_|"模型缓存不可用")?.as_ref() {
+fn eligible_routes(mut preferred: Vec<String>, available: Vec<String>, small_format_request: bool) -> Vec<String> {
+    preferred.retain(|model| available.contains(model));
+    if small_format_request {preferred.insert(0,FREE_AUTO_ROUTER.into());}
+    let extra = available.into_iter().filter(|model| !preferred.contains(model)).take(2).collect::<Vec<_>>();
+    preferred.extend(extra);
+    preferred
+}
+
+async fn catalog(client: &reqwest::Client,config:&AIConfig) -> Result<Value,String> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<u64,(Instant,Value)>>> = OnceLock::new();
+    let cache=CACHE.get_or_init(||Mutex::new(std::collections::HashMap::new()));
+    let key=account(config);
+    if let Some((at,v))=cache.lock().map_err(|_|"模型缓存不可用")?.get(&key) {
         if at.elapsed()<Duration::from_secs(300) {return Ok(v.clone());}
     }
     // The user controls privacy/provider permissions in their OpenRouter account.
-    // Let the router enforce those settings instead of imposing an extra ZDR filter.
+    // Prefer the catalog filtered by that account's privacy settings and guardrails.
+    if let Ok(response)=client.get("https://openrouter.ai/api/v1/models/user")
+        .bearer_auth(&config.api_key).timeout(Duration::from_secs(20)).send().await {
+        if response.status().is_success() {
+            if let Ok(v)=response.json::<Value>().await {
+                cache.lock().map_err(|_|"模型缓存不可用")?.insert(key,(Instant::now(),v.clone()));
+                return Ok(v);
+            }
+        }
+    }
+    // The public catalog is a fallback when an account-scoped read is unavailable.
     let response=client.get("https://openrouter.ai/api/v1/models").timeout(Duration::from_secs(20)).send().await.map_err(|_e|{
         #[cfg(test)]
         eprintln!("Model catalog connection: {_e:?}");
@@ -80,7 +100,7 @@ async fn catalog(client: &reqwest::Client) -> Result<Value,String> {
     })?;
     if !response.status().is_success() {return Err("免费模型列表不可用；未切换收费服务".into());}
     let v:Value=response.json().await.map_err(|_|"免费模型列表无效")?;
-    *cache.lock().map_err(|_|"模型缓存不可用")?=Some((Instant::now(),v.clone()));
+    cache.lock().map_err(|_|"模型缓存不可用")?.insert(key,(Instant::now(),v.clone()));
     Ok(v)
 }
 
@@ -125,6 +145,7 @@ fn client(config:&AIConfig)->Result<reqwest::Client,String>{
 async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[String],progress:&(dyn Fn(&str)+Sync))->Result<(reqwest::Response,String,Vec<Value>),String>{
     validate(config)?;
     if config.api_key.trim().is_empty(){return Err("请先配置所选服务的API Key".into());}
+    let small_format_request=body.as_object_mut().and_then(|fields|fields.remove("small_format_request")).and_then(|flag|flag.as_bool()).unwrap_or(false);
     if body["messages"].to_string().len()>crate::ai_batch::context_limit(config) {
         return Err("AI_CONTEXT_LIMIT：本片上下文超过客户端容量，将缩小分片；原始数据保留".into());
     }
@@ -137,11 +158,11 @@ async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[Stri
         // Reasoning parameters vary across these providers; use their supported defaults.
         body.as_object_mut().unwrap().remove("reasoning");
         body.as_object_mut().unwrap().remove("plugins");body.as_object_mut().unwrap().remove("models");body.as_object_mut().unwrap().remove("route");
-        let directory=catalog(&client).await?;
+        let directory=catalog(&client,config).await?;
         let largest=directory["data"].as_array().into_iter().flatten().filter(|m|models.iter().any(|id|m["id"]==*id)).filter_map(|m|m["context_length"].as_u64()).max().unwrap_or(0);
         if largest>0 && estimated_context_tokens(&body)>largest as usize{return Err("AI_CONTEXT_LIMIT：整表超过可用模型上下文容量，将自动拆分；没有丢弃数据".into());}
         let available=free_models(&directory,&body);
-        models.retain(|m|available.contains(m));
+        models=eligible_routes(models,available,small_format_request);
         body["provider"]=json!({"require_parameters":true,"allow_fallbacks":true,"max_price":{"prompt":0,"completion":0}});
     }else if config.provider=="deepseek" {body["thinking"]=json!({"type":"disabled"});}
     models.retain(|m|!excluded.contains(m));
@@ -256,6 +277,12 @@ mod tests {
         c.model=FLASH_OPTION.into();assert!(validate(&c).is_ok());assert_eq!(routes(&c)[0],FLASH_MODEL);
         let catalog=json!({"data":FREE_PRIORITY.into_iter().chain([FLASH_MODEL]).map(|id|json!({"id":id,"context_length":1000000,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools","max_tokens"]})).collect::<Vec<_>>()});
         assert_eq!(free_models(&catalog,&json!({"tools":[],"max_tokens":8192,"messages":[]})).len(),4);
+    }
+    #[test] fn catalog_adds_only_two_verified_free_fallbacks_after_priority(){
+        let preferred=vec!["primary".into(),"backup".into()];
+        let available=vec!["primary".into(),"extra-a".into(),"extra-b".into(),"extra-c".into()];
+        assert_eq!(eligible_routes(preferred.clone(),available.clone(),false),vec!["primary","extra-a","extra-b"]);
+        assert_eq!(eligible_routes(preferred,available,true),vec![FREE_AUTO_ROUTER,"primary","extra-a","extra-b"]);
     }
     #[tokio::test] async fn falls_back_on_http_and_incomplete_success_without_losing_messages(){
         use std::io::{Read,Write};
