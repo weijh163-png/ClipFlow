@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import InvoiceJointReview from './components/invoice-joint-review'
@@ -120,8 +120,8 @@ const receiptStatusLabel: Record<string, string> = {
 
 const T = FINANCE_COLORS
 const S = {
-  btn: { padding: '8px 16px', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer', transition: 'all .15s', whiteSpace: 'nowrap' } as const,
-  btnSm: { padding: '4px 10px', border: 'none', borderRadius: 6, fontSize: 11, fontWeight: 500, cursor: 'pointer', transition: 'all .15s' } as const,
+  btn: { padding: '8px 16px', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer', transition: 'background-color .14s, color .14s, transform .12s', whiteSpace: 'nowrap' } as const,
+  btnSm: { padding: '4px 10px', border: 'none', borderRadius: 6, fontSize: 11, fontWeight: 500, cursor: 'pointer', transition: 'background-color .14s, color .14s, transform .12s' } as const,
   card: { background: T.card, borderRadius: 10, boxShadow: '0 1px 3px rgba(0,0,0,0.06)', overflow: 'hidden' } as const,
   input: { border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', fontSize: 12, outline: 'none', background: '#fff', width: '100%', boxSizing: 'border-box' as const } as const,
 }
@@ -148,7 +148,7 @@ function DropZone({ file, label, onFile, onError }: { file: string; label: strin
       <div onClick={handleClick} style={{
         border: file ? '1px solid #059669' : '1px dashed #D1D5DB', borderRadius: 6, padding: '8px 12px',
         cursor: busy ? 'wait' : 'pointer', background: file ? T.greenBg : '#fff', fontSize: 12,
-        color: file ? '#065F46' : T.t3, transition: 'all .15s', opacity: busy ? 0.6 : 1, wordBreak: 'break-all'
+        color: file ? '#065F46' : T.t3, transition: 'opacity .14s, background-color .14s, border-color .14s', opacity: busy ? 0.6 : 1, wordBreak: 'break-all'
       }}>
         {file ? file.split(/[/\\]/).pop() : busy ? '选择文件中...' : `点击选择 ${label}`}
       </div>
@@ -211,6 +211,18 @@ type Tab = 'joint' | 'import-inv' | 'import-bank' | 'receipts' | 'recon' | 'proj
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('joint')
+  const contentRef = useRef<HTMLDivElement>(null)
+  const previousTab = useRef<Tab>('joint')
+  useEffect(() => {
+    if (previousTab.current === tab) return
+    previousTab.current = tab
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const animation = contentRef.current?.animate(
+      [{ opacity: 0.88, transform: 'translateY(5px)' }, { opacity: 1, transform: 'translateY(0)' }],
+      { duration: 180, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' },
+    )
+    return () => animation?.cancel()
+  }, [tab])
   const [fileA, setFileA] = useState('')
   const [fileB, setFileB] = useState('')
   const [loading, setLoading] = useState(false)
@@ -1056,10 +1068,10 @@ export default function App() {
       {/* ── Tabs ── */}
       <div style={{ display: receiptPrintMode ? 'none' : 'flex', gap: 0, background: T.card, borderBottom: `1px solid ${T.border}`, padding: '0 20px', flexShrink: 0, overflowX: 'auto' }}>
         {tabDefs.filter(t=>tab!=='joint'||t.key==='joint').map(t => (
-          <button key={t.key} onClick={() => setTab(t.key)} style={{
+          <button key={t.key} className="finance-nav-tab" data-active={tab === t.key} onClick={() => setTab(t.key)} style={{
             ...S.btnSm, background: 'transparent', borderRadius: 0, padding: '10px 16px',
             color: tab === t.key ? T.brand : T.t2, fontWeight: tab === t.key ? 600 : 400,
-            borderBottom: tab === t.key ? `2px solid ${T.brand}` : '2px solid transparent',
+            borderBottom: '2px solid transparent',
             cursor: 'pointer', fontSize: 12, flexShrink: 0
           }}>{t.label}</button>
         ))}
@@ -1069,7 +1081,7 @@ export default function App() {
       </div>
 
       {/* ── Content ── */}
-      <div style={{ flex: 1, overflow: 'auto', padding: 16 }}>
+      <div ref={contentRef} className="finance-tab-content" style={{ flex: 1, overflow: 'auto', padding: 16 }}>
         {/* Toast */}
         {success && <div style={{ marginBottom: 10, padding: '10px 16px', background: T.greenBg, border: '1px solid #A7F3D0', borderRadius: 6, fontSize: 12, color: '#065F46', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><span>✅ {success}</span><button onClick={() => setSuccess('')} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14, color: '#065F46' }}>✕</button></div>}
         {error && <div style={{ marginBottom: 10, padding: '10px 16px', background: T.redBg, border: '1px solid #FCA5A5', borderRadius: 6, fontSize: 12, color: T.red, display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>

@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { invoke } from '@tauri-apps/api/core'
 import { Save, TestTube, CheckCircle, XCircle, Loader2, Settings } from 'lucide-react'
 
@@ -22,6 +23,7 @@ interface AISettingsPanelProps {
 }
 
 export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
+  const reducedMotion = useReducedMotion()
   const [config, setConfig] = useState<AIConfig>({ provider: 'openrouter', api_key: '', base_url: 'https://openrouter.ai/api/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b:free' })
   const [profiles, setProfiles] = useState<Record<string, AIConfig>>({})
   const [switching, setSwitching] = useState(false)
@@ -71,14 +73,13 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
     finally { setSwitching(false) }
   }
 
-  if (!open) return null
-
   return (
-    <div style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+    <AnimatePresence>
+    {open && <motion.div key="ai-settings" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.16 }} style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
       {/* 遮罩 */}
       <div onClick={onClose} style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.4)', backdropFilter: 'blur(4px)' }} />
       {/* 面板 */}
-      <div style={{ position: 'relative', background: 'var(--fin-card, #fffefa)', color: 'var(--fin-ink, #26322f)', borderRadius: 12, boxShadow: '0 20px 60px rgba(31,47,43,0.15)', width: 420, padding: 0, overflow: 'hidden' }}>
+      <motion.div initial={{ y: reducedMotion ? 0 : 6, scale: reducedMotion ? 1 : 0.985 }} animate={{ y: 0, scale: 1 }} transition={{ duration: reducedMotion ? 0.12 : 0.22, ease: [0.25, 1, 0.5, 1] }} style={{ position: 'relative', background: 'var(--fin-card, #fffefa)', color: 'var(--fin-ink, #26322f)', borderRadius: 12, boxShadow: '0 20px 60px rgba(31,47,43,0.15)', width: 420, padding: 0, overflow: 'hidden' }}>
         {/* 头部 */}
         <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--fin-border, #deded8)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -155,7 +156,8 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
             保存
           </button>
         </div>
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>}
+    </AnimatePresence>
   )
 }

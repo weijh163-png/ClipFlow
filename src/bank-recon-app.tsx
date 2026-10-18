@@ -62,7 +62,7 @@ function DropZone({ file, label, onFile, disabled = false }: { file: string; lab
     <div style={{ flex: 1 }}>
       <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 3, color: '#4B5563' }}>{label}</div>
       <div onClick={handleClick}
-        style={{ border: file ? '1px solid #059669' : '1px dashed #D1D5DB', borderRadius: 6, padding: '6px 10px', cursor: busy ? 'wait' : 'pointer', background: file ? '#ECFDF5' : '#FFFFFF', fontSize: 12, color: file ? '#065F46' : busy ? '#C7C9CC' : '#9CA3AF', transition: 'all .15s', opacity: busy ? 0.6 : 1 }}>
+        style={{ border: file ? '1px solid #059669' : '1px dashed #D1D5DB', borderRadius: 6, padding: '6px 10px', cursor: busy ? 'wait' : 'pointer', background: file ? '#ECFDF5' : '#FFFFFF', fontSize: 12, color: file ? '#065F46' : busy ? '#C7C9CC' : '#9CA3AF', transition: 'opacity .14s, background-color .14s, border-color .14s', opacity: busy ? 0.6 : 1 }}>
         {file ? file.split(/[/\\]/).pop() : busy ? '选择文件中...' : `点击选择 ${label}`}
       </div>
     </div>
@@ -76,7 +76,7 @@ const S = {
   stmtHdr: { background: T.card, padding: '10px 16px', fontWeight: 600, fontSize: 11, borderBottom: `1px solid ${T.border}`, color: T.t1 } as const,
   stmtRow: { padding: '10px 16px', display: 'flex', alignItems: 'center', gap: 8 } as const,
   stmtSec: { padding: '8px 16px 4px', fontSize: 10, fontWeight: 600 } as const,
-  btn: { width: '100%', padding: '8px 0', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer', transition: 'all .15s' } as const,
+  btn: { width: '100%', padding: '8px 0', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer', transition: 'background-color .14s, color .14s, transform .12s' } as const,
 }
 const mono = { fontFamily: '"JetBrains Mono", "Fira Code", "SF Mono", monospace', fontVariantNumeric: 'tabular-nums' } as const
 
@@ -489,14 +489,14 @@ export default function App() {
                 const isOpen = !collapsed.has(card.key)
                 return (
                   <div key={card.key} style={{ background: T.card, borderRadius: 10, boxShadow: T.shadow, overflow: 'hidden' }}>
-                    <div onClick={() => setCollapsed(prev => { const n = new Set(prev); if (n.has(card.key)) n.delete(card.key); else n.add(card.key); return n })}
-                      style={{ padding: '10px 16px', display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', userSelect: 'none', background: '#FAFAFA', borderBottom: isOpen ? `1px solid ${T.border}` : 'none', transition: 'background .15s' }}>
+                    <button type="button" className="finance-disclosure" aria-expanded={isOpen} onClick={() => setCollapsed(prev => { const n = new Set(prev); if (n.has(card.key)) n.delete(card.key); else n.add(card.key); return n })}
+                      style={{ width: '100%', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', userSelect: 'none', textAlign: 'left', border: 'none', background: '#FAFAFA', borderBottom: isOpen ? `1px solid ${T.border}` : 'none' }}>
                       <span style={{ fontSize: 14 }}>{card.icon}</span>
                       <span style={{ fontWeight: 600, fontSize: 12, color: T.t1, flex: 1 }}>{card.label}</span>
                       <span style={{ fontSize: 10, color: T.t3, background: '#F3F4F6', borderRadius: 9999, padding: '2px 10px', fontWeight: 500 }}>{items.length}笔 · {sortedKeys.length}组</span>
                       <span style={{ fontSize: 11, color: T.t2, fontWeight: 600, ...mono }}>¥{fmt(totalAmt)}</span>
-                      <span style={{ fontSize: 10, color: T.t3 }}>{isOpen ? '▲' : '▼'}</span>
-                    </div>
+                      <span className="finance-disclosure-caret" style={{ fontSize: 12, color: T.t3, transform: isOpen ? 'rotate(180deg)' : 'rotate(0deg)' }} aria-hidden="true">▾</span>
+                    </button>
                     {isOpen && sortedKeys.length > 0 && (
                       <div>
                         <div style={{ display: 'flex', alignItems: 'center', padding: '3px 16px', fontSize: 8, color: T.t3, borderBottom: `1px solid ${T.border}`, background: '#FAFAFA', userSelect: 'none' }}>
@@ -533,7 +533,7 @@ export default function App() {
                             return (
                               <div key={'g'+amtK} style={{ padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid #F3F4F6',
                                 background: selectedGroup === g ? '#F9FAFB' : 'transparent', ...splitStyle(splitIndices),
-                                opacity: allFixed ? 0.35 : 1, textDecoration: allFixed ? 'line-through' : 'none', transition: 'all .2s' }}
+                                opacity: allFixed ? 0.35 : 1, textDecoration: allFixed ? 'line-through' : 'none', transition: 'opacity .16s, color .16s' }}
                                 onMouseEnter={e => { if (!splitIndices.length && (!selectedGroup || selectedGroup !== g)) (e.currentTarget as HTMLElement).style.background = '#F9FAFB' }}
                                 onMouseLeave={e => { if (!splitIndices.length && (!selectedGroup || selectedGroup !== g)) (e.currentTarget as HTMLElement).style.background = 'transparent' }}>
                                 {splitBadges(splitIndices)}
@@ -620,7 +620,7 @@ export default function App() {
           </div>
           </Allotment.Pane>
           <Allotment.Pane minSize={isSidebarVisible ? 280 : 0} preferredSize={isSidebarVisible ? undefined : 0}>
-          <div style={{ height: '100%', display: 'flex', flexDirection: 'column', gap: 6, overflowY: 'auto', padding: '4px 0 4px 4px', transition: 'all .3s ease-in-out', opacity: isSidebarVisible ? 1 : 0, pointerEvents: isSidebarVisible ? 'auto' : 'none' }}>
+          <div style={{ height: '100%', display: 'flex', flexDirection: 'column', gap: 6, overflowY: 'auto', padding: '4px 0 4px 4px', transition: 'opacity .18s cubic-bezier(.25,1,.5,1)', opacity: isSidebarVisible ? 1 : 0, pointerEvents: isSidebarVisible ? 'auto' : 'none' }}>
             {/* Actions + Collapse */}
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <button onClick={() => {

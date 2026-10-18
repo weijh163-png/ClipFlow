@@ -271,6 +271,7 @@ function ItemRow({
 }) {
   return (
     <div
+      className="clipboard-popup-row"
       onMouseEnter={onMouseEnter}
       onClick={onClick}
       style={{
@@ -350,6 +351,7 @@ export default function ClipboardPopup() {
   const [undoTaskId, setUndoTaskId] = useState<string | null>(null)
   const [editing, setEditing] = useState<{ item: PopupItem; title: string; deadline: string; originalDeadline: string; dateOnly: boolean } | null>(null)
   const [theme, setTheme] = useState<ThemeName>(readTheme)
+  const [openSequence, setOpenSequence] = useState(0)
   const searchRef = useRef<HTMLInputElement>(null)
   const openedAtRef = useRef(0)
   const palette = PALETTES[theme]
@@ -382,6 +384,7 @@ export default function ClipboardPopup() {
 
   const resetForOpen = useCallback(() => {
     openedAtRef.current = Date.now()
+    setOpenSequence(value => value + 1)
     syncTheme()
     setPopupPaintVisible(true)
     setQuery("")
@@ -508,7 +511,7 @@ export default function ClipboardPopup() {
   }, [activeIdx, handleSelect, items, editing])
 
   return (
-    <div style={{
+    <div key={openSequence} className="clipboard-popup-surface" style={{
       width: "100%",
       height: "100%",
       display: "flex",

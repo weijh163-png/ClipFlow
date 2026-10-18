@@ -1,0 +1,87 @@
+/* Motion is reserved for changes of state and hierarchy, not ledger rows or typing. */
+:root {
+  --fin-ease-out: cubic-bezier(0.25, 1, 0.5, 1);
+  --fin-ease-press: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-slot="button"]:not(:disabled),
+.finance-workspace button:not(:disabled) {
+  transition: transform 120ms var(--fin-ease-press), opacity 120ms var(--fin-ease-out),
+    background-color 140ms var(--fin-ease-out), color 140ms var(--fin-ease-out),
+    border-color 140ms var(--fin-ease-out);
+}
+
+[data-slot="button"]:not(:disabled):active,
+.finance-workspace button:not(:disabled):active {
+  transform: scale(0.985);
+}
+
+[data-slot="sheet-content"][data-state="open"] {
+  animation-duration: 230ms !important;
+  animation-timing-function: var(--fin-ease-out) !important;
+}
+[data-slot="sheet-content"][data-state="closed"] {
+  animation-duration: 160ms !important;
+  animation-timing-function: var(--fin-ease-out) !important;
+}
+[data-slot="dialog-content"][data-state="open"] {
+  animation-duration: 220ms !important;
+  animation-timing-function: var(--fin-ease-out) !important;
+}
+[data-slot="dialog-content"][data-state="closed"] {
+  animation-duration: 150ms !important;
+  animation-timing-function: var(--fin-ease-out) !important;
+}
+[data-slot="sheet-overlay"], [data-slot="dialog-overlay"] {
+  animation-duration: 150ms !important;
+}
+
+.finance-workspace .finance-nav-tab::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: -2px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--fin-accent);
+  opacity: 0;
+  transform: scaleX(0.55);
+  transition: opacity 170ms var(--fin-ease-out), transform 170ms var(--fin-ease-out);
+}
+.finance-workspace .finance-nav-tab[data-active="true"]::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
+.finance-workspace .finance-disclosure-caret {
+  display: inline-block;
+  transition: transform 170ms var(--fin-ease-out);
+}
+.finance-workspace :is(.amount-fold[open], .amount-import[open], .amount-passed-row details[open]) > :not(summary) {
+  animation: fin-detail-enter 170ms var(--fin-ease-out) both;
+}
+@keyframes fin-detail-enter {
+  from { opacity: 0.78; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes fin-opacity-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes fin-opacity-out { from { opacity: 1; } to { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="button"]:not(:disabled):active,
+  .finance-workspace button:not(:disabled):active { transform: none; }
+  [data-slot="sheet-content"][data-state="open"],
+  [data-slot="dialog-content"][data-state="open"] {
+    animation: fin-opacity-in 120ms linear both !important;
+  }
+  [data-slot="sheet-content"][data-state="closed"],
+  [data-slot="dialog-content"][data-state="closed"] {
+    animation: fin-opacity-out 90ms linear both !important;
+  }
+  .finance-workspace :is(.amount-fold[open], .amount-import[open], .amount-passed-row details[open]) > :not(summary) {
+    animation: fin-opacity-in 120ms linear both;
+  }
+  .finance-workspace .finance-disclosure-caret { transition: none; }
+  .finance-workspace .joint-spinner, .animate-spin { animation: none !important; }
+}

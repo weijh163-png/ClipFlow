@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { Button } from '@/components/ui/button'
@@ -22,6 +23,7 @@ const TABS = [
 ]
 
 export default function KnowledgeApp() {
+  const reducedMotion = useReducedMotion()
   const [status, setStatus] = useState<Status | null>(null)
   const [tab, setTab] = useState('sync')
   const [text, setText] = useState('')
@@ -95,8 +97,9 @@ export default function KnowledgeApp() {
           {TABS.map(t => {
             const Icon = t.icon
             return (
-              <button key={t.key} onClick={() => setTab(t.key)}
-                className={`flex-1 flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs transition-colors ${tab === t.key ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}`}>
+              <button key={t.key} onClick={() => setTab(t.key)} aria-pressed={tab === t.key}
+                className={`relative isolate flex-1 flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs transition-colors ${tab === t.key ? 'text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>
+                {tab === t.key && <motion.span layoutId="knowledge-active-tab" className="absolute inset-0 -z-10 rounded-md bg-background shadow-sm" transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 470, damping: 38 }} />}
                 <Icon className="h-3.5 w-3.5" />{t.label}
               </button>
             )
@@ -106,6 +109,8 @@ export default function KnowledgeApp() {
 
       {/* content */}
       <div className="flex-1 overflow-y-auto px-4 py-3 min-h-0">
+        <AnimatePresence mode="wait" initial={false}>
+        <motion.div key={tab} initial={{ opacity: 0, y: reducedMotion ? 0 : 5 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: reducedMotion ? 0 : -3, transition: { duration: 0.1 } }} transition={{ duration: reducedMotion ? 0.12 : 0.18, ease: [0.25, 1, 0.5, 1] }}>
         {tab === 'sync' && (
           <div className="rounded-xl border bg-card/60 shadow-sm p-4 space-y-3">
             <div className="text-xs text-muted-foreground">
@@ -170,6 +175,8 @@ export default function KnowledgeApp() {
             </div>
           </div>
         )}
+        </motion.div>
+        </AnimatePresence>
       </div>
 
       {/* footer msg */}
