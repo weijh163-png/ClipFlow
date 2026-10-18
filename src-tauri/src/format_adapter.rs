@@ -385,13 +385,17 @@ fn ensure_unrecognized(file:&str,w:&WorkbookSnapshot,side:&str)->Result<(),Strin
 }
 
 #[tauri::command]
-pub async fn ai_format_suggest(file:String,side:String)->Result<Preview,String>{
+pub async fn ai_format_suggest(file:String,side:String,provider:Option<String>)->Result<Preview,String>{
     if !SIDES.contains(&side.as_str()){return Err("未知文件入口".into());}
     let file_for_read=file.clone();
     let w=tauri::async_runtime::spawn_blocking(move||source_workbook::read(&file_for_read)).await.map_err(|e|e.to_string())??;
     ensure_unrecognized(&file,&w,&side)?;
     if w.sheets.len()>4{return Err("工作簿含超过4个工作表，请先选择目标账户或导出单个明细表".into());}
-    let config=crate::deepseek_client::load_ai_config();
+    let config=match provider.as_deref(){
+        None=>crate::deepseek_client::load_ai_config(),
+        Some("deepseek")=>crate::deepseek_client::load_provider_config("deepseek")?,
+        _=>return Err("仅允许选择已配置的 DeepSeek Flash 备用服务".into()),
+    };
     suggest_from_workbook(&w,&side,&config).await
 }
 
@@ -525,7 +529,7 @@ mod tests {
     #[ignore = "requires an explicitly prepared synthetic Excel fixture and live AI configuration"]
     async fn live_synthetic_new_bank_format(){
         let file=std::env::var("AI_FORMAT_TEST_FILE").expect("AI_FORMAT_TEST_FILE");
-        let preview=ai_format_suggest(file,"bank".into()).await.unwrap();
+        let preview=ai_format_suggest(file,"bank".into(),None).await.unwrap();
         assert_eq!(preview.count,2);
         assert_eq!(preview.amount_cents,12_500);
     }
@@ -535,8 +539,7 @@ mod tests {
         let file=std::env::var("AI_FORMAT_TEST_FILE").expect("AI_FORMAT_TEST_FILE");
         let w=source_workbook::read(&file).unwrap();
         ensure_unrecognized(&file,&w,"bank").unwrap();
-        let config=crate::deepseek_client::load_provider_config("deepseek").unwrap();
-        let preview=suggest_from_workbook(&w,"bank",&config).await.unwrap();
+        let preview=ai_format_suggest(file.clone(),"bank".into(),Some("deepseek".into())).await.unwrap();
         assert_eq!(preview.count,2);
         assert_eq!(preview.amount_cents,12_500);
         ai_format_confirm(file.clone(),preview.mapping,false).await.unwrap();

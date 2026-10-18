@@ -18,9 +18,11 @@ export function AiFormatAssistant({ file, side, onClose, onApplied }: { file: st
   const [preview, setPreview] = useState<Preview | null>(null)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
-  const suggest = async () => {
+  const [triedBackup, setTriedBackup] = useState(false)
+  const suggest = async (provider?: 'deepseek') => {
     setBusy('AI 正在识别表头和原始列，本地随后会核验全部数据行…'); setError('')
-    try { setPreview(await invoke<Preview>('ai_format_suggest', { file, side })) }
+    if (provider) setTriedBackup(true)
+    try { setPreview(await invoke<Preview>('ai_format_suggest', { file, side, provider })) }
     catch (e) { setError(String(e)) }
     finally { setBusy('') }
   }
@@ -37,16 +39,17 @@ export function AiFormatAssistant({ file, side, onClose, onApplied }: { file: st
     <div role="dialog" aria-modal="true" aria-label="AI 新格式导入助手" style={{ width: 'min(760px, 96vw)', maxHeight: '90vh', overflow: 'auto', background: '#fff', color: '#172033', borderRadius: 14, padding: 22, boxShadow: '0 18px 48px rgba(0,0,0,.22)', fontSize: 13 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}><h2 style={{ margin: 0, fontSize: 18 }}>AI 识别新格式 · {sideName[side]}</h2><button onClick={onClose} disabled={!!busy} aria-label="关闭">关闭</button></div>
       <p style={{ color: '#475569', overflowWrap: 'anywhere' }}>{file.split(/[\\/]/).pop()}</p>
-      {!preview ? <><p>仅向当前 AI 服务提交工作表名称、表头及少量样本行以寻找列位置；识别后由本地程序读取并校验原文件全部明细。原始文件不会被修改。</p><button onClick={suggest} disabled={!!busy} style={{ padding: '8px 14px' }}>开始云端识别</button></> : <>
+      {!preview ? <><p>仅向当前 AI 服务提交工作表名称、表头及少量样本行以寻找列位置；识别后由本地程序读取并校验原文件全部明细。原始文件不会被修改。</p><button onClick={() => suggest()} disabled={!!busy} style={{ padding: '8px 14px' }}>开始云端识别</button></> : <>
         <p><b>{preview.mapping.sheet}</b> · 表头第 {preview.mapping.header_row} 行 · 有效 {preview.count} 行{preview.excluded ? ` · 排除 ${preview.excluded} 行` : ''} · 净额 {money(preview.amount_cents)}{side === 'invoice' ? ` · 税额 ${money(preview.secondary_cents)}` : ''}</p>
         <p>方向依据：<b>{preview.direction_basis}</b></p>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(190px,1fr))', gap: 6, margin: '12px 0' }}>{Object.entries(preview.mapping.columns).map(([field, col]) => <div key={field} style={{ background: '#f1f5f9', borderRadius: 6, padding: '6px 8px' }}>{fieldName[field] || field} ← 第 {col} 列「{preview.mapped_headers[field]}」</div>)}</div>
         <p style={{ color: '#64748b' }}>{preview.mapping.reason}</p>
         {preview.warnings.map((w, i) => <p key={i} style={{ color: '#9a3412' }}>{w}</p>)}
         <div style={{ overflowX: 'auto' }}><table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}><thead><tr>{['原行', '日期', '凭证/票号', '摘要', '金额', '方向'].map(x => <th key={x} style={{ textAlign: 'left', borderBottom: '1px solid #cbd5e1', padding: 6 }}>{x}</th>)}</tr></thead><tbody>{preview.samples.map(r => <tr key={r.row}><td style={{ padding: 6 }}>{r.row}</td><td>{r.date}</td><td>{r.voucher}</td><td>{r.summary}</td><td>{money(r.amount_cents)}</td><td>{r.direction}</td></tr>)}</tbody></table></div>
-        <div style={{ display: 'flex', gap: 8, marginTop: 16 }}><button onClick={() => confirm(false)} disabled={!!busy}>仅本文件使用</button><button onClick={() => confirm(true)} disabled={!!busy} style={{ background: '#2563eb', color: '#fff', padding: '8px 12px', border: 0, borderRadius: 6 }}>确认并记住此格式</button><button onClick={suggest} disabled={!!busy}>重新识别</button></div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 16 }}><button onClick={() => confirm(false)} disabled={!!busy}>仅本文件使用</button><button onClick={() => confirm(true)} disabled={!!busy} style={{ background: '#2563eb', color: '#fff', padding: '8px 12px', border: 0, borderRadius: 6 }}>确认并记住此格式</button><button onClick={() => suggest()} disabled={!!busy}>重新识别</button></div>
       </>}
       {busy && <p role="status" style={{ color: '#2563eb' }}>{busy}</p>}{error && <p role="alert" style={{ color: '#b91c1c', whiteSpace: 'pre-wrap' }}>{error}</p>}
+      {error && !triedBackup && /免费模型|模型均|OpenRouter|HTTP|连接|响应|上游/.test(error) && <button disabled={!!busy} onClick={() => suggest('deepseek')}>改用 DeepSeek Flash 备用识别（可能计费）</button>}
     </div>
   </div>
 }
