@@ -193,7 +193,7 @@ fn comparison_report(w:&WorkbookSnapshot)->bool {
             && col(r,&["金额/税额"]).is_some()
     }))
 }
-fn parse(w: &WorkbookSnapshot, side: &str) -> Result<(Vec<Entry>, FileInfo), String> {
+fn parse_native(w: &WorkbookSnapshot, side: &str) -> Result<(Vec<Entry>, FileInfo), String> {
     let mut entries = vec![];
     let mut company = String::new();
     let mut period = String::new();
@@ -453,6 +453,47 @@ fn parse(w: &WorkbookSnapshot, side: &str) -> Result<(Vec<Entry>, FileInfo), Str
             .sum(),
     };
     Ok((entries, info))
+}
+
+pub(crate) fn native_format_error(w:&WorkbookSnapshot,side:&str)->Option<String>{parse_native(w,side).err()}
+
+pub(crate) fn parse(w:&WorkbookSnapshot,side:&str)->Result<(Vec<Entry>,FileInfo),String>{
+    match parse_native(w,side){
+        Ok(result)=>Ok(result),
+        Err(original)=>{
+            if !crate::format_adapter::recognition_error(&original){return Err(original);}
+            let Some(mapping)=crate::format_adapter::lookup(w,side) else {return Err(original)};
+            let (rows,_preview)=crate::format_adapter::parse(w,&mapping)?;
+            let mut entries=Vec::new();let mut company=String::new();let mut period=String::new();
+            let account=match side {"income"=>"收入（AI识别格式，本地逐行验证）","tax"=>"销项税额（AI识别格式，本地逐行验证）",_=>""}.to_string();
+            for row in rows {
+                let s=w.sheets.iter().find(|s|s.name==row.sheet).ok_or("来源工作表不存在")?;
+                let index=row.row.checked_sub(s.row_start).ok_or("来源行号无效")?;
+                let mut e=base(side,w,s,index);
+                e.date=row.date;e.voucher=row.voucher;e.summary=row.summary;e.party=row.party;
+                e.cents=row.cents;e.tax=row.tax;e.gross=row.gross;e.debit=row.debit;e.credit=row.credit;e.account=account.clone();
+                if side=="invoice"{
+                    if !company.is_empty()&&!row.seller.is_empty()&&company!=row.seller{return Err("发票含多个销方，请分企业导入".into());}
+                    if !row.seller.is_empty(){company=row.seller;}
+                    if row.status.contains("作废"){e.excluded="作废发票（保留原行）".into();}
+                    e.red_ref=regex::Regex::new(r"被红冲.*?发票号码[：:]\s*(\d{8,30})").unwrap().captures(&e.summary).map(|c|c[1].to_string()).unwrap_or_default();
+                }else{
+                    let this_month=e.date.get(..7).unwrap_or("");
+                    if !period.is_empty()&&period!=this_month{return Err("账套明细期间不一致，请按单月导入".into());}
+                    period=this_month.into();
+                    let (party,project,memo_period)=context(&e.summary);
+                    if e.party.is_empty(){e.party=party;}e.project=project;e.period=memo_period;
+                    if side=="income"&&e.summary=="期末损益结转"{e.excluded="期末损益结转".into();}
+                    if side=="tax"&&regex::Regex::new(r"^结转\d{1,2}月销项税额").unwrap().is_match(&e.summary)&&e.debit>0&&e.credit==0{e.excluded="上期销项税结转（非本月开票）".into();}
+                }
+                entries.push(e);
+            }
+            let info=FileInfo{name:w.filename.clone(),side:side.into(),hash:w.sha256.clone(),company,period,account,
+                count:entries.iter().filter(|e|e.excluded.is_empty()).count(),excluded:entries.iter().filter(|e|!e.excluded.is_empty()).count(),
+                cents:entries.iter().filter(|e|e.excluded.is_empty()).map(|e|e.cents).sum(),tax:entries.iter().filter(|e|e.excluded.is_empty()).map(|e|e.tax).sum()};
+            Ok((entries,info))
+        }
+    }
 }
 pub(super) fn prepare(
     invoice: String,

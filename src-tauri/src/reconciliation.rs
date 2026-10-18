@@ -286,7 +286,7 @@ pub struct Rec { pub date: String, pub amount: f64, pub direction: String, pub s
 //  企业明细解析（借方/贷方 + 动态表头）
 // ═══════════════════════════════════════════════════════
 
-fn parse_enterprise(fp: &str) -> Result<Vec<Rec>, String> {
+fn parse_enterprise_native(fp: &str) -> Result<Vec<Rec>, String> {
     let snapshot = source_workbook::read(fp)?;
     let mut copied=Vec::new();let mut copied_sheets=0;
     for sheet in &snapshot.sheets {
@@ -370,6 +370,35 @@ fn parse_enterprise(fp: &str) -> Result<Vec<Rec>, String> {
     Ok(recs)
 }
 
+pub(crate) fn native_format_error(fp:&str,side:&str)->Option<String>{
+    match side {
+        "bank"=>bank_formats::read(fp).err(),
+        "bank_book"=>parse_enterprise_native(fp).err(),
+        _=>Some("不是银行文件入口".into()),
+    }
+}
+
+fn mapped_records(fp:&str,side:&str)->Result<Option<Vec<Rec>>,String>{
+    let w=source_workbook::read(fp)?;
+    let Some(mapping)=crate::format_adapter::lookup(&w,side) else {return Ok(None)};
+    let (rows,_)=crate::format_adapter::parse(&w,&mapping)?;
+    Ok(Some(rows.into_iter().map(|r|Rec{
+        date:r.date,amount:r.cents.unsigned_abs() as f64/100.0,
+        direction:r.direction,summary:r.summary,voucher_no:r.voucher,counterparty:r.party,
+        raw:r.cells.clone(),source:Some(source_workbook::RowEvidence{
+            sheet:r.sheet,row:r.row,column_start:r.column_start,headers:r.headers,cells:r.cells,direction_basis:r.direction_basis,
+        }),
+    }).collect()))
+}
+
+fn parse_enterprise(fp:&str)->Result<Vec<Rec>,String>{
+    match parse_enterprise_native(fp){
+        Ok(rows)=>Ok(rows),
+        Err(original) if crate::format_adapter::recognition_error(&original)=>mapped_records(fp,"bank_book")?.ok_or(original),
+        Err(original)=>Err(original),
+    }
+}
+
 pub fn parse_enterprise_raw(fp: &str) -> Result<Vec<Rec>, String> {
     parse_enterprise(fp)
 }
@@ -385,11 +414,30 @@ pub fn parse_bank_statement(fp: &str) -> Result<Vec<Rec>, String> {
 #[path="bank_formats.rs"]
 mod bank_formats;
 
-fn parse_bank(fp: &str) -> Result<Vec<Rec>, String> { bank_formats::read(fp).map(|(records,_)|records) }
+fn parse_bank(fp: &str) -> Result<Vec<Rec>, String> {
+    match bank_formats::read(fp){
+        Ok((records,_))=>Ok(records),
+        Err(original) if crate::format_adapter::recognition_error(&original)=>mapped_records(fp,"bank")?.ok_or(original),
+        Err(original)=>Err(original),
+    }
+}
 
 #[tauri::command]
 pub async fn inspect_bank_file(file: String) -> Result<bank_formats::ImportPreview,String> {
-    tauri::async_runtime::spawn_blocking(move || bank_formats::read(&file).map(|(_,report)|report)).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || match bank_formats::read(&file){
+        Ok((_,report))=>Ok(report),
+        Err(original)=>{
+            if !crate::format_adapter::recognition_error(&original){return Err(original);}
+            let w=source_workbook::read(&file)?;
+            let Some(mapping)=crate::format_adapter::lookup(&w,"bank") else {return Err(original)};
+            let (rows,preview)=crate::format_adapter::parse(&w,&mapping)?;
+            let income=rows.iter().filter(|r|r.cents>0).map(|r|r.cents).sum::<i64>();
+            let expense=rows.iter().filter(|r|r.cents<0).map(|r|-r.cents).sum::<i64>();
+            Ok(bank_formats::ImportPreview{format:"AI 识别后本地验证".into(),sheet:mapping.sheet,count:preview.count,
+                income_count:rows.iter().filter(|r|r.cents>0).count(),expense_count:rows.iter().filter(|r|r.cents<0).count(),
+                income:income as f64/100.0,expense:expense as f64/100.0,direction_basis:preview.direction_basis})
+        }
+    }).await.map_err(|e|e.to_string())?
 }
 
 // ═══════════════════════════════════════════════════════

@@ -27,6 +27,7 @@ mod ai_db;
 mod deepseek_client;
 mod ai_match_engine;
 mod cloud_reconciliation;
+mod format_adapter;
 mod knowledge_graph;
 use reconciliation::run_recon;
 use focus_guard::{register_clipboard_popup_hwnd, register_radial_hwnd, show_clipboard_popup_window};
@@ -816,6 +817,8 @@ pub fn run() {
             paste_snippet, trigger_screenshot, quit_app,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
             reconciliation::inspect_bank_file,
+            format_adapter::ai_format_suggest,
+            format_adapter::ai_format_confirm,
             update_global_shortcut, get_shortcut_config, open_clipboard_popup, hide_clipboard_popup, hide_radial_menu,
             focus_guard::paste_text, focus_guard::paste_existing_clipboard,
             get_clipboard_records, get_all_snippets,

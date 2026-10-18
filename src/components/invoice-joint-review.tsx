@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { writeTextFile } from '@tauri-apps/plugin-fs'
 import { AISettingsPanel } from './ai-settings-panel'
+import { AiFormatAssistant } from './ai-format-assistant'
 
 type Entry = { id:string; side:string; file:string; sheet:string; row:number; cells:string[]; date:string; voucher:string; party:string; project:string; period:string; summary:string; cents:number; tax:number; gross:number; debit:number; credit:number; account:string; red_ref:string; excluded:string }
 type Group = { id:string; dimension:string; invoice_ids:string[]; ledger_ids:string[]; reason:string; status:string; origin:string }
@@ -21,12 +22,14 @@ export default function InvoiceJointReview(){
   const [dim,setDim]=useState('income'),[query,setQuery]=useState(''),[busy,setBusy]=useState(''),[error,setError]=useState('')
   const [selected,setSelected]=useState<string[]>([]),[large,setLarge]=useState(()=>localStorage.getItem('invoice-joint-large-font')==='true')
   const [aiStatus,setAiStatus]=useState('')
+  const [formatHelp,setFormatHelp]=useState<{file:string;side:'invoice'|'income'|'tax'}|null>(null)
+  const [formatReady,setFormatReady]=useState('')
   const [autoCloud,setAutoCloud]=useState(false)
   const [clusterFilter,setClusterFilter]=useState('全部')
   useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;listen<{id:string;message:string}>('joint-ai-progress',e=>{if(e.payload.id===review?.id){setAiStatus(e.payload.message);setBusy(b=>b?e.payload.message:b)}}).then(f=>{if(disposed)f();else stop=f}).catch(()=>{});return()=>{disposed=true;stop?.()}},[review?.id])
   const [aiSettings,setAiSettings]=useState(false),[aiOpen,setAiOpen]=useState(false)
-  const run=async(label:string,action:()=>Promise<Review|null>)=>{if(busy)return;setBusy(label);setError('');try{const r=await action();if(r){setReview(r);setSelected([]);if(!r.files.some(f=>f.side===dim))setDim(r.files.some(f=>f.side==='income')?'income':'tax')}else setError('暂无已保存任务')}catch(e){setError(String(e))}finally{setBusy('')}}
-  const choose=async(side:string)=>{try{const p=await open({multiple:side!=='invoice',filters:[{name:'Excel',extensions:['xls','xlsx','xlsm','xlsb']}]});if(p)setPaths(x=>({...x,[side]:Array.isArray(p)?p:[p]}))}catch(e){setError(String(e))}}
+  const run=async(label:string,action:()=>Promise<Review|null>)=>{if(busy)return;setBusy(label);setError('');setFormatReady('');try{const r=await action();if(r){setReview(r);setSelected([]);if(!r.files.some(f=>f.side===dim))setDim(r.files.some(f=>f.side==='income')?'income':'tax')}else setError('暂无已保存任务')}catch(e){setError(String(e))}finally{setBusy('')}}
+  const choose=async(side:string)=>{try{const p=await open({multiple:side!=='invoice',filters:[{name:'Excel',extensions:['xls','xlsx','xlsm','xlsb']}]});if(p){setFormatReady('');setPaths(x=>({...x,[side]:Array.isArray(p)?p:[p]}))}}catch(e){setError(String(e))}}
   const entries=review?.entries||[]
   const byId=useMemo(()=>new Map(entries.map(e=>[e.id,e])),[entries])
   const confirmed=(review?.groups||[]).filter(g=>g.dimension===dim&&g.status==='confirmed')
@@ -71,7 +74,7 @@ export default function InvoiceJointReview(){
   return <div className={`joint-review amount-review ${large?'joint-review-large':''}`}>
     <header className="amount-heading"><div><h1>发票金额核对</h1><p>同凭证先组合 · 金额相等自动通过 · 同额时客商、项目优先</p></div><button onClick={()=>{setLarge(!large);localStorage.setItem('invoice-joint-large-font',String(!large))}}>{large?'标准字号':'大字号'}</button></header>
     <details className="amount-import" open={!review}><summary>{review?'更换文件 / 新建核对':'导入本月文件'}</summary><div className="amount-file-grid">{['invoice','income','tax'].map(side=><div key={side}><button disabled={!!busy} onClick={()=>choose(side)}>选择{inputLabels[side]}{side==='invoice'?'':'（可多选）'}</button><small>{paths[side].length?paths[side].map(p=>p.split(/[\\/]/).pop()).join('；'):'未选择'}</small><small>{side==='invoice'?'税务局或开票系统原始导出':'用友原始导出或直接复制；不选差异比对表'}</small></div>)}</div><div className="amount-import-options"><label><input type="checkbox" checked={autoCloud} onChange={e=>setAutoCloud(e.target.checked)}/> 本地完成后自动云端复核</label><button disabled={!!busy} onClick={()=>setAiSettings(true)}>AI 设置</button><small>默认只在本地核对；勾选后才上传完整数据到云端。</small></div><div className="amount-actions"><button className="amount-primary" disabled={!!busy||!paths.invoice.length||(!paths.income.length&&!paths.tax.length)} onClick={startReview}>开始核对</button><button disabled={!!busy} onClick={()=>run('恢复任务…',()=>invoke<Review|null>('joint_review_load',{id:null}))}>恢复上次任务</button></div></details>
-    {busy&&<div role="status" className="joint-progress"><span className="joint-spinner"/>{busy}</div>}{error&&<div role="alert" className="amount-error">{error}</div>}
+    {busy&&<div role="status" className="joint-progress"><span className="joint-spinner"/>{busy}</div>}{formatReady&&<div role="status" className="amount-note">{formatReady}</div>}{error&&<div role="alert" className="amount-error">{error}{/未识别到.*有效明细|缺少列/.test(error)&&<div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:8}}>{(['invoice','income','tax'] as const).flatMap(side=>paths[side].map(file=><button key={side+file} onClick={()=>setFormatHelp({file,side})}>AI 识别{inputLabels[side]}：{file.split(/[\\/]/).pop()}</button>))}</div>}</div>}
     {review&&<>
       {aiStatus&&!busy&&<p role="status" style={{fontSize:13,color:error?'#b91c1c':'#475569'}}>{error?'AI 未完成，请查看错误信息；本地结果已保留':aiStatus}</p>}<div className="amount-toolbar"><div className="amount-tabs">{['income','tax'].map(d=><button key={d} aria-pressed={dim===d} disabled={!review.files.some(f=>f.side===d)} onClick={()=>{setDim(d);setSelected([]);setQuery('')}}>{d==='income'?'收入核对':'销项税核对'}</button>)}</div><div className="amount-actions"><button disabled={!!busy} onClick={()=>run('重新组合剩余与本地自动记录…',()=>invoke<Review>('joint_rerun_local',{id:review.id}))}>重新本地核对</button><button className="amount-primary" disabled={!!busy} onClick={runAI} title="优先完整提交记录与对应原行给 1M 模型；容量不足时自动拆分，统一校验结果">AI 全量复核</button><button disabled={!!busy} onClick={exportResult}>导出</button></div></div>
       <div className="amount-stats"><div><span>账套剩余 · {buckets.size}张凭证 / {ledger.length}笔</span><strong>{money(ledgerTotal)}</strong></div><div><span>发票剩余 · {invoices.length}张</span><strong>{money(invoiceTotal)}</strong></div><div className={ledgerTotal!==invoiceTotal?'amount-warning':''}><span>未匹配净差 · 发票 − 账套</span><strong>{money(invoiceTotal-ledgerTotal)}</strong></div></div>
@@ -90,5 +93,6 @@ export default function InvoiceJointReview(){
       <details className="amount-fold"><summary>文件范围、规则说明与原始诊断</summary><p>先对应负数凭证与红字发票；同凭证优先组合，同客商或项目的完整组合优先于跨项目凑数。剩余唯一正负票金额、税额同时为零时按金额抵销，保留原红冲号码。客商和日期不是后续金额匹配门槛；同额时全名、简称相近优先，其余按来源顺序分配。原始金额与正负号保留，已通过表示金额核对通过。</p><p>重新本地核对会重建本地自动组合，保留人工和AI已确认组；已撤销的本地组会重新参与组合。</p><table><thead><tr><th>文件</th><th>有效行</th><th>排除行</th><th>净额</th></tr></thead><tbody>{review.files.map((f,i)=><tr key={i}><td>{f.name}</td><td>{f.count}</td><td>{f.excluded}</td><td>{money(f.cents)}</td></tr>)}</tbody></table>{review.notices.map((n,i)=><p key={i}>{n}</p>)}<details><summary>AI调用记录</summary><pre>{JSON.stringify(review.ai_audit,null,2)}</pre></details></details>
     </>}
     <AISettingsPanel open={aiSettings} onClose={()=>setAiSettings(false)}/>
+    {formatHelp&&<AiFormatAssistant file={formatHelp.file} side={formatHelp.side} onClose={()=>setFormatHelp(null)} onApplied={()=>{setError('');setFormatReady('新格式已通过整表校验，可重新点击“开始核对”。')}}/>}
   </div>
 }

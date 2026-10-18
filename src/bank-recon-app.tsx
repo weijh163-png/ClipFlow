@@ -9,6 +9,7 @@ import { Allotment } from 'allotment'
 import 'allotment/dist/style.css'
 import { AISettingsPanel } from '@/components/ai-settings-panel'
 import { AILogsPanel } from '@/components/ai-logs-panel'
+import { AiFormatAssistant } from '@/components/ai-format-assistant'
 
 const LS = {
   get(k: string, def: any) { try { const v = localStorage.getItem('brs_'+k); return v ? JSON.parse(v) : def } catch { return def } },
@@ -107,6 +108,7 @@ export default function App() {
   const [bankPreview, setBankPreview] = useState<any>(null)
   const [bankPreviewError, setBankPreviewError] = useState('')
   const [bankPreviewBusy, setBankPreviewBusy] = useState(false)
+  const [formatHelp, setFormatHelp] = useState<{ file: string; side: 'bank' | 'bank_book' } | null>(null)
   const bankPreviewRequest = useRef(0)
   const [loading, setLoading] = useState(false); const [result, setResult] = useState<any>(null)
   const [error, setError] = useState('')
@@ -392,7 +394,9 @@ export default function App() {
 
       {(bankPreview || bankPreviewBusy || bankPreviewError) && <div role="status" style={{ padding: '7px 20px', fontSize: 12, background: bankPreviewError ? '#FEF2F2' : '#ECFDF5', color: bankPreviewError ? '#B91C1C' : '#065F46', flexShrink: 0 }}>
         {bankPreviewBusy ? '正在本地识别银行格式并校验原始金额…' : bankPreviewError ? `银行文件识别失败：${bankPreviewError}` : `${bankPreview.format} · ${bankPreview.sheet} · ${bankPreview.count}笔：收入${bankPreview.income_count}笔 ¥${fmt(bankPreview.income)}，支出${bankPreview.expense_count}笔 ¥${fmt(bankPreview.expense)}。方向依据：${bankPreview.direction_basis}`}
+        {bankPreviewError && fileB && /未发现可识别|未找到.*表头|未找到借方\/贷方列|未能识别日期列|必须分别识别借方和贷方金额列|缺少列/.test(bankPreviewError) && <button style={{ marginLeft: 10, color: '#1d4ed8' }} onClick={() => setFormatHelp({ file: fileB, side: 'bank' })}>AI 识别此银行格式</button>}
       </div>}
+      {error && fileA && /未发现可识别|未找到.*表头|未找到借方\/贷方列|未能识别日期列|必须分别识别借方和贷方金额列|缺少列/.test(error) && <div style={{ padding: '6px 20px', fontSize: 12, background: '#eff6ff' }}>账套文件若为新格式，可让 AI 提议列映射，再由本地逐行验证。<button style={{ marginLeft: 8, color: '#1d4ed8' }} onClick={() => setFormatHelp({ file: fileA, side: 'bank_book' })}>AI 识别账套格式</button></div>}
 
       {!s ? (
         <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: T.t3, fontSize: 13 }}>选择两个文件后点击"开始对账"</div>
@@ -913,6 +917,7 @@ export default function App() {
     </div>
     <AISettingsPanel open={aiSettingsOpen} onClose={() => setAiSettingsOpen(false)} />
     <AILogsPanel open={aiLogsOpen} onClose={() => setAiLogsOpen(false)} />
+    {formatHelp && <AiFormatAssistant file={formatHelp.file} side={formatHelp.side} onClose={() => setFormatHelp(null)} onApplied={async () => { if (formatHelp.side === 'bank') await chooseBank(formatHelp.file); else setError('') }} />}
     </ErrorBoundary>
   )
 }
