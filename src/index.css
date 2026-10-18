@@ -1,4 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap');
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
@@ -10,32 +9,32 @@
 @custom-variant transparent (&:is(.transparent *));
 @custom-variant bailu (&:is(.bailu *));
 
-/* 薄雾灰 - 默认主题 (Apple 风格低饱和度灰调) */
+/* 默认财务工作台：暖白、墨色、克制青灰 */
 :root,
 .light {
-  --background: oklch(0.965 0.003 260);
-  --foreground: oklch(0.21 0.006 286);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.21 0.006 286);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.21 0.006 286);
-  --primary: oklch(0.35 0.008 260);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.94 0.003 260);
-  --secondary-foreground: oklch(0.25 0.006 286);
-  --muted: oklch(0.94 0.003 260);
-  --muted-foreground: oklch(0.5 0.01 260);
-  --accent: oklch(0.94 0.003 260);
-  --accent-foreground: oklch(0.25 0.006 286);
+  --background: #f7f6f2;
+  --foreground: #26322f;
+  --card: #fffefa;
+  --card-foreground: #26322f;
+  --popover: #fffefa;
+  --popover-foreground: #26322f;
+  --primary: #315f59;
+  --primary-foreground: #ffffff;
+  --secondary: #edeee9;
+  --secondary-foreground: #31433e;
+  --muted: #edeee9;
+  --muted-foreground: #596b66;
+  --accent: #e4eeea;
+  --accent-foreground: #315f59;
   --destructive: oklch(0.55 0.22 25);
   --destructive-foreground: oklch(0.985 0 0);
   --success: oklch(0.55 0.18 145);
   --success-foreground: oklch(0.985 0 0);
   --warning: oklch(0.65 0.18 75);
   --warning-foreground: oklch(0.985 0 0);
-  --border: oklch(0.88 0.005 260);
-  --input: oklch(0.88 0.005 260);
-  --ring: oklch(0.55 0.01 260);
+  --border: #deded8;
+  --input: #deded8;
+  --ring: #315f59;
   --radius: 0.75rem;
 }
 
@@ -218,8 +217,8 @@
 }
 
 @theme inline {
-  --font-sans: 'Geist', system-ui, -apple-system, sans-serif;
-  --font-mono: 'Geist Mono', monospace;
+  --font-sans: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --font-mono: 'Cascadia Code', 'Consolas', monospace;
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);

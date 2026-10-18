@@ -167,15 +167,15 @@ export default function MainApp() {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-background transition-colors duration-300 overflow-hidden">
+    <div className="h-screen flex flex-col bg-background text-foreground transition-colors duration-300 overflow-hidden [font-family:'Segoe_UI','Microsoft_YaHei_UI',system-ui,sans-serif]">
       {/* 自定义标题栏 */}
       <div
         data-tauri-drag-region
         className="flex items-center justify-between h-9 px-3 select-none shrink-0"
       >
         <div className="flex items-center gap-2">
-          <Sparkles className="h-3.5 w-3.5 text-primary" />
-          <span className="text-xs font-medium text-foreground">效率工具</span>
+          <ClipboardList className="h-3.5 w-3.5 text-primary" />
+          <span className="text-xs font-semibold text-foreground">财务小秘书</span>
         </div>
         <div className="flex items-center gap-0.5">
           {/* 窗口置顶 */}
@@ -194,6 +194,7 @@ export default function MainApp() {
               <Button
                 variant="ghost"
                 size="icon"
+                aria-label="打开设置"
                 className="h-7 w-7 rounded-lg hover:bg-secondary [&:not(:hover)]:opacity-50 transition-opacity"
               >
                 <Settings className="h-3.5 w-3.5" />
@@ -209,15 +210,15 @@ export default function MainApp() {
               <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-y-auto pr-1">
                 {/* ═══ 卡片1: 常规设置 ═══ */}
                 <div className="rounded-xl border bg-card/60 shadow-sm">
-                  <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">常规设置</p>
+                  <p className="text-xs text-muted-foreground px-4 pt-3 pb-1.5">常规设置</p>
                   <div className="divide-y divide-border/20">
                     {/* 换肤 */}
                     <div className="px-4 py-2.5">
                       <button
                         onClick={() => setSkinOpen(!skinOpen)}
-                        className="w-full flex items-center justify-between text-[11px] hover:opacity-80">
+                        className="w-full flex items-center justify-between text-xs hover:opacity-80">
                         <span className="flex items-center gap-1.5"><Palette className="h-3 w-3 text-muted-foreground" />换肤</span>
-                        <span className="flex items-center gap-1 text-[10px] text-muted-foreground/50">
+                        <span className="flex items-center gap-1 text-xs text-muted-foreground/50">
                           {themes[theme].name}
                           <motion.span animate={{ rotate: skinOpen ? 180 : 0 }} transition={{ duration: 0.2 }}>
                             <ChevronDown className="h-3 w-3" />
@@ -233,7 +234,7 @@ export default function MainApp() {
                                 const active = theme === t
                                 return (
                                   <motion.button key={t} whileTap={{ scale: 0.97 }} onClick={() => setTheme(t)}
-                                    className={`w-full flex items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] transition-colors ${active ? "bg-primary/10" : "hover:bg-secondary/50"}`}>
+                                    className={`w-full flex items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs transition-colors ${active ? "bg-primary/10" : "hover:bg-secondary/50"}`}>
                                     <span className="flex-1">{themes[t].name}</span>
                                     {active && <Check className="h-3 w-3 text-primary" />}
                                   </motion.button>
@@ -246,7 +247,7 @@ export default function MainApp() {
                     </div>
                     {/* 窗口设置入口 */}
                     <div onClick={() => setWindowSettingsOpen(true)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
-                      <span className="flex items-center gap-1.5 text-[11px]"><Layout className="h-3 w-3 text-muted-foreground" />窗口</span>
+                      <span className="flex items-center gap-1.5 text-xs"><Layout className="h-3 w-3 text-muted-foreground" />窗口</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
                     {[
@@ -254,7 +255,7 @@ export default function MainApp() {
                       { k: "税务申报自动提醒", v: taxAutoReminder, fn: setTaxAutoReminder },
                     ].map(item => (
                       <div key={item.k} className="px-4 py-2.5 flex items-center justify-between">
-                        <span className="text-[11px]">{item.k}</span>
+                        <span className="text-xs">{item.k}</span>
                         <Switch checked={item.v} onCheckedChange={item.fn} className="scale-75" />
                       </div>
                     ))}
@@ -263,44 +264,44 @@ export default function MainApp() {
 
                 {/* ═══ 卡片2: 百宝箱 ═══ */}
                 <div className="rounded-xl border bg-card/60 shadow-sm">
-                  <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">百宝箱</p>
+                  <p className="text-xs text-muted-foreground px-4 pt-3 pb-1.5">百宝箱</p>
                   <div className="divide-y divide-border/20">
                     {/* 灵犀对账 — 行内点击 */}
                     <div onClick={() => invoke("open_bank_recon").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
-                      <span className="flex items-center gap-1.5 text-[11px]"><Building2 className="h-3 w-3 text-blue-500" />灵犀对账</span>
+                      <span className="flex items-center gap-1.5 text-xs"><Building2 className="h-3 w-3 text-primary" />灵犀对账</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
                     {/* 发票对账 — 行内点击 */}
                     <div onClick={() => invoke("open_invoice_recon").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
-                      <span className="flex items-center gap-1.5 text-[11px]"><ReceiptText className="h-3 w-3 text-purple-500" />发票对账</span>
+                      <span className="flex items-center gap-1.5 text-xs"><ReceiptText className="h-3 w-3 text-primary" />发票对账</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
                     <div onClick={() => invoke("open_knowledge_graph").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
-                      <span className="flex items-center gap-1.5 text-[11px]"><Sparkles className="h-3 w-3 text-amber-500" />语义知识库</span>
+                      <span className="flex items-center gap-1.5 text-xs"><Sparkles className="h-3 w-3 text-primary" />语义知识库</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
                     <button onClick={handleScreenshot} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
-                      <span className="flex items-center gap-1.5 text-[11px]"><Camera className="h-3 w-3 text-emerald-500" />截图与标注</span>
+                      <span className="flex items-center gap-1.5 text-xs"><Camera className="h-3 w-3 text-primary" />截图与标注</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </button>
-                    {screenshotError && <p role="alert" className="px-4 pb-2 text-[10px] text-destructive">截图启动失败：{screenshotError}</p>}
+                    {screenshotError && <p role="alert" className="px-4 pb-2 text-xs text-destructive">截图启动失败：{screenshotError}</p>}
                     {/* 批量创建文件夹 — 行内点击 */}
                     <div onClick={() => setBatchFolderOpen(true)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
-                      <span className="flex items-center gap-1.5 text-[11px]"><FolderPlus className="h-3 w-3 text-blue-500" />批量创建文件夹</span>
+                      <span className="flex items-center gap-1.5 text-xs"><FolderPlus className="h-3 w-3 text-primary" />批量创建文件夹</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
                     {/* 定时关机 */}
                     <div className="px-4 py-2.5">
-                      <div className="flex items-center gap-1.5 mb-2"><Power className="h-3 w-3 text-orange-500" /><span className="text-[11px] font-medium">定时关机</span></div>
+                      <div className="flex items-center gap-1.5 mb-2"><Power className="h-3 w-3 text-orange-500" /><span className="text-xs font-medium">定时关机</span></div>
                       <div className="flex items-center gap-2">
                         <input type="datetime-local" value={shutdownTime}
                           onFocus={e => { if (!shutdownTime) { const now = new Date(); setShutdownTime(now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0')+'T'+String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0')) }}}
                           onChange={e => setShutdownTime(e.target.value)}
-                          className="flex-1 bg-secondary/50 text-[10px] rounded px-1.5 py-1 border border-border/50 outline-none focus:ring-1 focus:ring-primary/50 [color-scheme:dark]" />
+                          className="flex-1 bg-secondary/50 text-xs rounded px-1.5 py-1 border border-border/50 outline-none focus:ring-1 focus:ring-primary/50 [color-scheme:dark]" />
                         {shutdownScheduled ? (
-                          <Button variant="ghost" size="sm" className="h-6 text-[10px] text-destructive shrink-0 px-1.5" onClick={handleCancelShutdown}>取消</Button>
+                          <Button variant="ghost" size="sm" className="h-6 text-xs text-destructive shrink-0 px-1.5" onClick={handleCancelShutdown}>取消</Button>
                         ) : (
-                          <Button variant="default" size="sm" className="h-6 text-[10px] shrink-0 px-2" onClick={handleScheduleShutdown} disabled={!shutdownTime}>设定</Button>
+                          <Button variant="default" size="sm" className="h-6 text-xs shrink-0 px-2" onClick={handleScheduleShutdown} disabled={!shutdownTime}>设定</Button>
                         )}
                       </div>
                     </div>
@@ -309,34 +310,34 @@ export default function MainApp() {
 
                 {/* ═══ 卡片3: 数据管理 ═══ */}
                 <div className="rounded-xl border bg-card/60 shadow-sm">
-                  <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">数据管理</p>
+                  <p className="text-xs text-muted-foreground/60 uppercase tracking-wider px-4 pt-3 pb-1.5">数据管理</p>
                   <div className="divide-y divide-border/20">
                     <div className="px-4 py-2.5 flex items-center justify-between">
-                      <span className="text-[11px]">剪贴板保留条数</span>
-                      <select value={clipboardMaxItems} onChange={e => setClipboardMaxItems(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                      <span className="text-xs">剪贴板保留条数</span>
+                      <select value={clipboardMaxItems} onChange={e => setClipboardMaxItems(parseInt(e.target.value))} className="bg-secondary/50 text-xs rounded px-1.5 py-0.5 border-0 outline-none">
                         <option value={50}>50</option><option value={100}>100</option><option value={200}>200</option><option value={500}>500</option>
                       </select>
                     </div>
                     <div className="px-4 py-2.5 flex items-center justify-between">
-                      <span className="text-[11px]">保留天数</span>
-                      <select value={clipboardRetentionDays} onChange={e => setClipboardRetentionDays(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                      <span className="text-xs">保留天数</span>
+                      <select value={clipboardRetentionDays} onChange={e => setClipboardRetentionDays(parseInt(e.target.value))} className="bg-secondary/50 text-xs rounded px-1.5 py-0.5 border-0 outline-none">
                         <option value={7}>7天</option><option value={14}>14天</option><option value={30}>30天</option><option value={90}>90天</option>
                       </select>
                     </div>
                     <div className="px-4 py-2.5 flex gap-2">
-                      <Button variant="outline" size="sm" className="flex-1 h-7 text-[10px] gap-1" onClick={handleExport}><Download className="h-3 w-3" />导出</Button>
-                      <Button variant="outline" size="sm" className="flex-1 h-7 text-[10px] gap-1" onClick={handleImport}><Upload className="h-3 w-3" />导入</Button>
+                      <Button variant="outline" size="sm" className="flex-1 h-7 text-xs gap-1" onClick={handleExport}><Download className="h-3 w-3" />导出</Button>
+                      <Button variant="outline" size="sm" className="flex-1 h-7 text-xs gap-1" onClick={handleImport}><Upload className="h-3 w-3" />导入</Button>
                     </div>
                   </div>
                 </div>
 
                 {/* 关于 — 底部弱化 */}
-                <p onClick={() => setAboutOpen(true)} className="text-[10px] text-muted-foreground/30 text-center cursor-pointer hover:text-muted-foreground/50 transition-colors">
+                <p onClick={() => setAboutOpen(true)} className="text-xs text-muted-foreground/30 text-center cursor-pointer hover:text-muted-foreground/50 transition-colors">
                   关于 {APP_INFO.name}
                 </p>
                 {/* 退出程序 */}
                 <button onClick={() => invoke("quit_app")}
-                  className="w-full text-[11px] text-muted-foreground/40 hover:text-destructive transition-colors py-1">
+                  className="w-full text-xs text-muted-foreground/40 hover:text-destructive transition-colors py-1">
                   退出程序
                 </button>
               </div>
@@ -396,7 +397,7 @@ export default function MainApp() {
                 : "text-muted-foreground hover:text-foreground"
               }`}
           >
-            <span className="text-[11px] font-medium">~</span>
+            <span className="text-xs font-medium">~</span>
             短语
           </Button>
         </div>
@@ -449,7 +450,7 @@ export default function MainApp() {
             <div className="space-y-2">
               <Label>文件夹名称前缀</Label>
               <Input placeholder="例如：项目" value={folderPrefix} onChange={e => setFolderPrefix(e.target.value)} />
-              <p className="text-[10px] text-muted-foreground">将创建：{folderPrefix || "项目"}1、{folderPrefix || "项目"}2...</p>
+              <p className="text-xs text-muted-foreground">将创建：{folderPrefix || "项目"}1、{folderPrefix || "项目"}2...</p>
             </div>
             <div className="space-y-2">
               <Label>创建数量</Label>
@@ -473,54 +474,54 @@ export default function MainApp() {
               { k:"智能隐藏", d:"无操作后自动隐藏", v:smartHide, fn:setSmartHide },
             ].map(item => (
               <div key={item.k} className="flex items-center justify-between">
-                <div><p className="text-xs font-medium">{item.k}</p><p className="text-[10px] text-muted-foreground">{item.d}</p></div>
+                <div><p className="text-xs font-medium">{item.k}</p><p className="text-xs text-muted-foreground">{item.d}</p></div>
                 <Switch checked={item.v} onCheckedChange={item.fn} className="scale-75" />
               </div>
             ))}
             {smartHide && (
               <div className="flex items-center justify-between pl-4">
-                <span className="text-[10px] text-muted-foreground">无操作后隐藏</span>
-                <select value={smartHideDelay} onChange={e => setSmartHideDelay(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                <span className="text-xs text-muted-foreground">无操作后隐藏</span>
+                <select value={smartHideDelay} onChange={e => setSmartHideDelay(parseInt(e.target.value))} className="bg-secondary/50 text-xs rounded px-1.5 py-0.5 border-0 outline-none">
                   <option value={5}>5分钟</option><option value={10}>10分钟</option><option value={15}>15分钟</option><option value={30}>30分钟</option>
                 </select>
               </div>
             )}
             <div className="border-t border-border/50 pt-2 mt-1">
-              <p className="text-[10px] text-muted-foreground/60 uppercase tracking-wider mb-1.5">全局快捷键</p>
+              <p className="text-xs text-muted-foreground/60 uppercase tracking-wider mb-1.5">全局快捷键</p>
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <div><span className="text-[11px]">唤起/隐藏窗口</span><p className="text-[9px] text-muted-foreground/40 leading-tight">快速从后台唤出主界面</p></div>
+                  <div><span className="text-xs">唤起/隐藏窗口</span><p className="text-[9px] text-muted-foreground/40 leading-tight">快速从后台唤出主界面</p></div>
                   <ShortcutInput value={shortcutToggle} onChange={v => { void updateShortcut("toggle", v) }} />
                 </div>
                 <div className="flex items-center justify-between">
-                  <div><span className="text-[11px]">截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">全局点击，Flameshot 优先</p></div>
-                  <span className="text-[10px] font-mono text-muted-foreground">Ctrl+Alt+左键单击</span>
+                  <div><span className="text-xs">截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">全局点击，Flameshot 优先</p></div>
+                  <span className="text-xs font-mono text-muted-foreground">Ctrl+Alt+左键单击</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-muted-foreground">键盘备用键</span>
+                  <span className="text-xs text-muted-foreground">键盘备用键</span>
                   <ShortcutInput value={shortcutScreenshot} onChange={v => { void updateShortcut("screenshot", v) }} />
                 </div>
                 {preferredScreenshot !== shortcutScreenshot && (
-                  <p className="text-[10px] text-amber-600 dark:text-amber-400" role="status">
+                  <p className="text-xs text-amber-600 dark:text-amber-400" role="status">
                     {shortcutScreenshot
                       ? `键盘备用键 ${preferredScreenshot} 已被占用，当前使用 ${shortcutScreenshot}`
                       : `键盘备用键 ${preferredScreenshot} 及候选键均不可用，请重新设置`}
                   </p>
                 )}
-                {shortcutError && <p className="text-[10px] text-destructive" role="alert">{shortcutError}</p>}
+                {shortcutError && <p className="text-xs text-destructive" role="alert">{shortcutError}</p>}
               </div>
             </div>
             <div className="border-t border-border/50 pt-2 mt-1">
-              <p className="text-[10px] text-muted-foreground mb-1">剪贴板</p>
+              <p className="text-xs text-muted-foreground mb-1">剪贴板</p>
               <div className="flex items-center justify-between">
-                <span className="text-[10px] text-muted-foreground">最大保留条数</span>
-                <select value={clipboardMaxItems} onChange={e => setClipboardMaxItems(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                <span className="text-xs text-muted-foreground">最大保留条数</span>
+                <select value={clipboardMaxItems} onChange={e => setClipboardMaxItems(parseInt(e.target.value))} className="bg-secondary/50 text-xs rounded px-1.5 py-0.5 border-0 outline-none">
                   <option value={50}>50条</option><option value={100}>100条</option><option value={200}>200条</option><option value={500}>500条</option>
                 </select>
               </div>
               <div className="flex items-center justify-between mt-1">
-                <span className="text-[10px] text-muted-foreground">保留天数</span>
-                <select value={clipboardRetentionDays} onChange={e => setClipboardRetentionDays(parseInt(e.target.value))} className="bg-secondary/50 text-[10px] rounded px-1.5 py-0.5 border-0 outline-none">
+                <span className="text-xs text-muted-foreground">保留天数</span>
+                <select value={clipboardRetentionDays} onChange={e => setClipboardRetentionDays(parseInt(e.target.value))} className="bg-secondary/50 text-xs rounded px-1.5 py-0.5 border-0 outline-none">
                   <option value={7}>7天</option><option value={14}>14天</option><option value={30}>30天</option><option value={90}>90天</option>
                 </select>
               </div>

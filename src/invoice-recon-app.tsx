@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import InvoiceJointReview from './components/invoice-joint-review'
+import { FINANCE_COLORS } from './finance-theme'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   PieChart, Pie, Cell, Legend
@@ -117,12 +118,7 @@ const receiptStatusLabel: Record<string, string> = {
 
 // ═══════════════════════════════════════════ Theme ═══
 
-const T = {
-  bg: '#F8F9FA', card: '#FFFFFF', border: '#E5E7EB',
-  t1: '#111827', t2: '#6B7280', t3: '#9CA3AF',
-  brand: '#2563EB', green: '#059669', amber: '#D97706', red: '#DC2626',
-  greenBg: '#ECFDF5', amberBg: '#FFFBEB', redBg: '#FEF2F2', blueBg: '#EFF6FF',
-}
+const T = FINANCE_COLORS
 const S = {
   btn: { padding: '8px 16px', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: 'pointer', transition: 'all .15s', whiteSpace: 'nowrap' } as const,
   btnSm: { padding: '4px 10px', border: 'none', borderRadius: 6, fontSize: 11, fontWeight: 500, cursor: 'pointer', transition: 'all .15s' } as const,
@@ -1022,28 +1018,28 @@ export default function App() {
 
   // ═══════════════════════════ RENDER ═══════════════════
 
-  const tabDefs: { key: Tab; label: string; icon: string }[] = [
-    { key: 'joint', label: '收入 / 销项税金额核对', icon: '🔎' },
-    { key: 'import-inv', label: '发票导入', icon: '📄' },
-    { key: 'import-bank', label: '银行导入', icon: '🏦' },
-    { key: 'receipts', label: '到账总表', icon: '📋' },
-    { key: 'recon', label: '对账结果', icon: '🔗' },
-    { key: 'project', label: '项目管理', icon: '🗂' },
-    { key: 'tax', label: '销项税额核销', icon: '🧾' },
-    { key: 'batches', label: '导入批次', icon: '📦' },
-    { key: 'stats', label: '开票统计', icon: '📊' },
-    { key: 'ar', label: '应收统计', icon: '💰' },
+  const tabDefs: { key: Tab; label: string }[] = [
+    { key: 'joint', label: '收入 / 销项税金额核对' },
+    { key: 'import-inv', label: '发票导入' },
+    { key: 'import-bank', label: '银行导入' },
+    { key: 'receipts', label: '到账总表' },
+    { key: 'recon', label: '对账结果' },
+    { key: 'project', label: '项目管理' },
+    { key: 'tax', label: '销项税额核销' },
+    { key: 'batches', label: '导入批次' },
+    { key: 'stats', label: '开票统计' },
+    { key: 'ar', label: '应收统计' },
   ]
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', fontFamily: '-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif', background: T.bg, color: T.t1 }}>
+    <div className="finance-workspace" style={{ display: 'flex', flexDirection: 'column', height: '100vh', background: T.bg, color: T.t1 }}>
       {/* ── Header ── */}
       <div style={{ background: T.card, flexShrink: 0, borderBottom: `1px solid ${T.border}`, padding: '8px 20px', display: receiptPrintMode ? 'none' : 'flex', alignItems: 'center', gap: 12 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-          <div style={{ width: 28, height: 28, borderRadius: 7, background: 'linear-gradient(135deg, #2563EB, #7C3AED)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 13, fontWeight: 700, color: '#fff' }}>票</div>
+          <div style={{ width: 28, height: 28, borderRadius: 7, background: T.brand, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 13, fontWeight: 700, color: '#fff' }}>票</div>
           <div>
             <span style={{ fontWeight: 650, fontSize: 14 }}>发票对账工具</span>
-            <span style={{ fontSize: 10, color: T.t3, marginLeft: 8 }}>导入·对账·统计·管理报表</span>
+            <span style={{ fontSize: 11, color: T.t3, marginLeft: 8 }}>账套与发票明细核对</span>
           </div>
         </div>
         <div style={{ flex: 1 }} />
@@ -1065,7 +1061,7 @@ export default function App() {
             color: tab === t.key ? T.brand : T.t2, fontWeight: tab === t.key ? 600 : 400,
             borderBottom: tab === t.key ? `2px solid ${T.brand}` : '2px solid transparent',
             cursor: 'pointer', fontSize: 12, flexShrink: 0
-          }}>{t.icon} {t.label}</button>
+          }}>{t.label}</button>
         ))}
         {tab==='joint'&&<details style={{padding:'10px 16px',fontSize:12,color:T.t3}}><summary style={{cursor:'pointer'}}>其他发票工具</summary><div style={{display:'flex',flexWrap:'wrap',gap:6,padding:'12px 0'}}>{tabDefs.filter(t=>t.key!=='joint').map(t=><button key={t.key} style={S.btnSm} onClick={()=>setTab(t.key)}>{t.label}</button>)}</div></details>}
         <div style={{ flex: 1 }} />

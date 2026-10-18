@@ -78,12 +78,12 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
       {/* 遮罩 */}
       <div onClick={onClose} style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.4)', backdropFilter: 'blur(4px)' }} />
       {/* 面板 */}
-      <div style={{ position: 'relative', background: '#fff', borderRadius: 16, boxShadow: '0 20px 60px rgba(0,0,0,0.15)', width: 420, padding: 0, overflow: 'hidden' }}>
+      <div style={{ position: 'relative', background: 'var(--fin-card, #fffefa)', color: 'var(--fin-ink, #26322f)', borderRadius: 12, boxShadow: '0 20px 60px rgba(31,47,43,0.15)', width: 420, padding: 0, overflow: 'hidden' }}>
         {/* 头部 */}
-        <div style={{ padding: '16px 20px', borderBottom: '1px solid #f3f4f6', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--fin-border, #deded8)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Settings size={16} color="#6366f1" />
-            <span style={{ fontWeight: 600, fontSize: 14, color: '#111827' }}>AI 设置</span>
+            <Settings size={16} color="var(--fin-accent, #315f59)" />
+            <span style={{ fontWeight: 600, fontSize: 14, color: 'var(--fin-ink, #26322f)' }}>AI 设置</span>
           </div>
           <button onClick={onClose} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 18, color: '#9CA3AF' }}>✕</button>
         </div>
@@ -117,7 +117,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
                 onChange={e => setConfig(prev => ({ ...prev, [field.key]: e.target.value }))}
                 placeholder={field.placeholder}
                 style={{ width: '100%', padding: '8px 12px', border: '1px solid #E5E7EB', borderRadius: 8, fontSize: 12, outline: 'none', boxSizing: 'border-box' }}
-                onFocus={e => (e.target.style.borderColor = '#6366f1')}
+                onFocus={e => (e.target.style.borderColor = 'var(--fin-accent, #315f59)')}
                 onBlur={e => (e.target.style.borderColor = '#E5E7EB')}
               />
             </div>
@@ -143,14 +143,14 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
           {saved && <div style={{ fontSize: 11, color: '#059669', marginBottom: 8 }}>✅ 配置已保存</div>}
         </div>
         {/* 底部按钮 */}
-        <div style={{ padding: '12px 20px', borderTop: '1px solid #f3f4f6', display: 'flex', gap: 8 }}>
+        <div style={{ padding: '12px 20px', borderTop: '1px solid var(--fin-border, #deded8)', display: 'flex', gap: 8 }}>
           <button onClick={handleTest} disabled={testing || saving || switching}
             style={{ flex: 1, padding: '8px 0', border: '1px solid #E5E7EB', borderRadius: 8, background: '#fff', fontSize: 12, fontWeight: 600, cursor: testing ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, color: '#374151' }}>
             {testing ? <Loader2 size={14} className="animate-spin" /> : <TestTube size={14} />}
             测试连接
           </button>
           <button onClick={handleSave} disabled={saving || testing || switching}
-            style={{ flex: 1, padding: '8px 0', border: 'none', borderRadius: 8, background: '#6366f1', color: '#fff', fontSize: 12, fontWeight: 600, cursor: saving ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+            style={{ flex: 1, padding: '8px 0', border: 'none', borderRadius: 8, background: 'var(--fin-accent, #315f59)', color: '#fff', fontSize: 12, fontWeight: 600, cursor: saving ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
             {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
             保存
           </button>

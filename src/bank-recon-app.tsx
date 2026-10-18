@@ -10,6 +10,7 @@ import 'allotment/dist/style.css'
 import { AISettingsPanel } from '@/components/ai-settings-panel'
 import { AILogsPanel } from '@/components/ai-logs-panel'
 import { AiFormatAssistant } from '@/components/ai-format-assistant'
+import { FINANCE_COLORS } from './finance-theme'
 
 const LS = {
   get(k: string, def: any) { try { const v = localStorage.getItem('brs_'+k); return v ? JSON.parse(v) : def } catch { return def } },
@@ -69,14 +70,7 @@ function DropZone({ file, label, onFile, disabled = false }: { file: string; lab
 }
 
 // ── 极简金融工作台设计系统 ──
-const T = {
-  bg: '#F8F9FA', card: '#FFFFFF', border: '#F3F4F6',
-  t1: '#111827', t2: '#6B7280', t3: '#9CA3AF',
-  brand: '#1F2937', green: '#059669', greenBg: '#ECFDF5',
-  amber: '#D97706', amberBg: '#FFFBEB', red: '#DC2626', redBg: '#FEF2F2',
-  blue: '#2563EB', blueBg: '#EFF6FF',
-  shadow: '0 10px 30px rgba(0,0,0,0.04)',
-}
+const T = FINANCE_COLORS
 const S = {
   stmt: { borderRadius: 12, overflow: 'hidden', fontSize: 10, background: T.card, boxShadow: T.shadow } as const,
   stmtHdr: { background: T.card, padding: '10px 16px', fontWeight: 600, fontSize: 11, borderBottom: `1px solid ${T.border}`, color: T.t1 } as const,
@@ -127,7 +121,7 @@ export default function App() {
   const [aiLogsOpen, setAiLogsOpen] = useState(false)
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [activeSplit, setActiveSplit] = useState<number | null>(null)
-  const [autoCloud, setAutoCloud] = useState<boolean>(LS.get('autoCloud', true))
+  const [autoCloud, setAutoCloud] = useState<boolean>(LS.get('autoCloud', false))
   const [cloud, setCloud] = useState<any>(null)
   const [cloudBusy, setCloudBusy] = useState(false)
   const [cloudProgress, setCloudProgress] = useState('')
@@ -353,16 +347,16 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif', background: T.bg }}>
+    <div className="finance-workspace" style={{ display: 'flex', flexDirection: 'column', height: '100vh', background: T.bg }}>
       {/* ── 顶部标题栏 ── */}
       <div style={{ background: T.card, flexShrink: 0, borderBottom: `1px solid ${T.border}` }}>
         <div style={{ padding: '10px 20px', display: 'flex', alignItems: 'center', gap: 16 }}>
           {/* Logo + 标题 */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-            <div style={{ width: 30, height: 30, borderRadius: 8, background: 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 50%, #A855F7 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 14, fontWeight: 700, color: '#fff', flexShrink: 0 }}>灵</div>
+            <div style={{ width: 30, height: 30, borderRadius: 8, background: T.brand, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 14, fontWeight: 700, color: '#fff', flexShrink: 0 }}>灵</div>
             <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.2 }}>
               <span style={{ fontWeight: 650, fontSize: 15, color: T.t1, letterSpacing: '0.01em' }}>灵犀对账</span>
-              <span style={{ fontSize: 10, color: T.t3, fontWeight: 400 }}>基于AI语义匹配的企业银行对账工作台</span>
+              <span style={{ fontSize: 11, color: T.t3, fontWeight: 400 }}>银行流水与账套明细核对</span>
             </div>
           </div>
           {/* 文件选择 + 操作 */}
@@ -371,15 +365,15 @@ export default function App() {
             <DropZone disabled={loading || cloudBusy} file={fileB} label="来源B：银行对账单" onFile={chooseBank} />
             <button onClick={run} disabled={loading || cloudBusy || bankPreviewBusy || !!bankPreviewError || !fileA || !fileB} style={{ background: loading ? '#D1D5DB' : T.brand, color: '#fff', border: 'none', borderRadius: 6, padding: '8px 24px', fontSize: 12, fontWeight: 600, cursor: loading ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>{loading ? '匹配中...' : '开始对账'}</button>
             {error && <span style={{ color: T.red, fontSize: 11, flexShrink: 0 }}>{error}</span>}
-            <button onClick={() => setAiSettingsOpen(true)} style={{ background: '#F3F4F6', border: '1px solid #E5E7EB', borderRadius: 6, padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, color: '#6B7280' }}>⚙️ AI</button>
-            <button onClick={() => setAiLogsOpen(true)} style={{ background: '#F3F4F6', border: '1px solid #E5E7EB', borderRadius: 6, padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, color: '#6B7280' }}>📋 日志</button>
+            <button onClick={() => setAiSettingsOpen(true)} style={{ background: T.blueBg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, color: T.t2 }}>AI 设置</button>
+            <button onClick={() => setAiLogsOpen(true)} style={{ background: T.blueBg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, color: T.t2 }}>调用记录</button>
           </div>
         </div>
         {/* 数据信息栏 */}
-        <div style={{ padding: '4px 20px 8px 56px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 11, color: T.t3 }}>
-          <label style={{ color: T.t2 }}><input type="checkbox" disabled={loading || cloudBusy} checked={autoCloud} onChange={e => { setAutoCloud(e.target.checked); LS.set('autoCloud', e.target.checked) }} />本地完成后自动全量云端分析</label>
-          <label>规则适用企业/账户 <input aria-label="规则适用企业或账户" value={learningScope} disabled={loading || cloudBusy} placeholder="如：科桥-中行3965" onChange={e => { setLearningScope(e.target.value); LS.set('learningScope', e.target.value) }} style={{ width: 160 }} /></label>
-          <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={runCloud}>AI原表全量复核</button>
+        <div style={{ padding: '6px 20px 10px 56px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 12, color: T.t3 }}>
+          <label style={{ color: T.t2, display: 'flex', alignItems: 'center', gap: 5 }}><input type="checkbox" disabled={loading || cloudBusy} checked={autoCloud} onChange={e => { setAutoCloud(e.target.checked); LS.set('autoCloud', e.target.checked) }} />本地完成后自动云端复核</label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>规则适用企业/账户 <input aria-label="规则适用企业或账户" value={learningScope} disabled={loading || cloudBusy} placeholder="如：科桥-中行3965" onChange={e => { setLearningScope(e.target.value); LS.set('learningScope', e.target.value) }} style={{ width: 160, border: `1px solid ${T.border}`, borderRadius: 6, background: T.card, padding: '4px 8px', color: T.t1 }} /></label>
+          <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={runCloud} style={{ background: T.blueBg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 10px', color: T.brand, fontSize: 12, cursor: 'pointer' }}>AI 原表全量复核</button>
           <span>交易明细及复核所需原表内容发送至所配置的 AI 服务商；金额和方向保持不变</span>
           {!result && cloudBusy && <span role="status">{cloudProgress || '正在复核原始文件…'}</span>}
           {LS.get('lastCloudSession', '') && <button disabled={loading || cloudBusy} onClick={restoreCloud}>恢复上次云端任务</button>}

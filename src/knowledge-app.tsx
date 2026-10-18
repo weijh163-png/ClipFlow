@@ -84,8 +84,8 @@ export default function KnowledgeApp() {
           <h1 className="text-sm font-medium">语义知识库</h1>
         </div>
         <div className="flex items-center gap-2">
-          {status && <span className="text-[11px] text-muted-foreground">实体 {status.node_count} · 关系 {status.edge_count}</span>}
-          {status && !status.has_api_key && <Badge variant="secondary" className="text-[10px]">未配 key · 正则兜底</Badge>}
+          {status && <span className="text-xs text-muted-foreground">实体 {status.node_count} · 关系 {status.edge_count}</span>}
+          {status && !status.has_api_key && <Badge variant="secondary" className="text-xs">未配 key · 正则兜底</Badge>}
         </div>
       </div>
 
@@ -108,7 +108,7 @@ export default function KnowledgeApp() {
       <div className="flex-1 overflow-y-auto px-4 py-3 min-h-0">
         {tab === 'sync' && (
           <div className="rounded-xl border bg-card/60 shadow-sm p-4 space-y-3">
-            <div className="text-[11px] text-muted-foreground">
+            <div className="text-xs text-muted-foreground">
               {status?.last_sync
                 ? `上次同步：${new Date(status.last_sync.at * 1000).toLocaleString()}`
                 : '把剪贴板历史与对账数据抽取成知识图谱（对方单位、项目、金额、日期等实体）。'}
@@ -122,7 +122,7 @@ export default function KnowledgeApp() {
 
         {tab === 'file' && (
           <div className="rounded-xl border bg-card/60 shadow-sm p-4 space-y-3">
-            <div className="text-[11px] text-muted-foreground">选择 .xlsx 或 .docx 文档，抽取其中的实体与关系入图。</div>
+            <div className="text-xs text-muted-foreground">选择 .xlsx 或 .docx 文档，抽取其中的实体与关系入图。</div>
             <Button onClick={importFiles} disabled={!!busy} className="w-full gap-1.5" size="sm">
               <FolderPlus className="h-3.5 w-3.5" />
               {busy === 'file' ? '导入中…' : '导入 Excel / Word'}
@@ -175,7 +175,7 @@ export default function KnowledgeApp() {
       {/* footer msg */}
       {msg && (
         <div className="px-4 pb-3 shrink-0">
-          <div className={`text-[11px] px-3 py-2 rounded-lg ${msg.kind === 'ok' ? 'bg-secondary/50 text-foreground' : 'bg-destructive/10 text-destructive'}`}>{msg.text}</div>
+          <div className={`text-xs px-3 py-2 rounded-lg ${msg.kind === 'ok' ? 'bg-secondary/50 text-foreground' : 'bg-destructive/10 text-destructive'}`}>{msg.text}</div>
         </div>
       )}
     </div>

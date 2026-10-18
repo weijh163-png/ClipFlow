@@ -48,12 +48,12 @@ export function AILogsPanel({ open, onClose }: AILogsPanelProps) {
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
       <div onClick={onClose} style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.4)', backdropFilter: 'blur(4px)' }} />
-      <div style={{ position: 'relative', background: '#fff', borderRadius: 16, boxShadow: '0 20px 60px rgba(0,0,0,0.15)', width: 680, height: 520, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <div style={{ position: 'relative', background: 'var(--fin-card, #fffefa)', color: 'var(--fin-ink, #26322f)', borderRadius: 12, boxShadow: '0 20px 60px rgba(31,47,43,0.15)', width: 680, height: 520, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         {/* 头部 */}
-        <div style={{ padding: '12px 20px', borderBottom: '1px solid #f3f4f6', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
+        <div style={{ padding: '12px 20px', borderBottom: '1px solid var(--fin-border, #deded8)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <FileText size={16} color="#6366f1" />
-            <span style={{ fontWeight: 600, fontSize: 14, color: '#111827' }}>AI 日志</span>
+            <FileText size={16} color="var(--fin-accent, #315f59)" />
+            <span style={{ fontWeight: 600, fontSize: 14, color: 'var(--fin-ink, #26322f)' }}>AI 日志</span>
             <span style={{ fontSize: 11, color: '#9CA3AF' }}>({filtered.length})</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -87,7 +87,7 @@ export function AILogsPanel({ open, onClose }: AILogsPanelProps) {
                     <td style={{ padding: '6px 12px' }}>
                       <span style={{ background: lc.bg, color: lc.text, borderRadius: 4, padding: '2px 6px', fontSize: 10, fontWeight: 600 }}>{log.level}</span>
                     </td>
-                    <td style={{ padding: '6px 12px', color: '#6366f1', fontWeight: 500 }}>{log.module}</td>
+                    <td style={{ padding: '6px 12px', color: 'var(--fin-accent, #315f59)', fontWeight: 500 }}>{log.module}</td>
                     <td style={{ padding: '6px 12px', color: '#374151', maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={log.message}>{log.message}</td>
                   </tr>
                 )

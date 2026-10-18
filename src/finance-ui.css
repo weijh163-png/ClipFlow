@@ -1,0 +1,94 @@
+.finance-workspace {
+  --fin-bg: var(--background, #f7f6f2);
+  --fin-card: var(--card, #fffefa);
+  --fin-border: var(--border, #deded8);
+  --fin-ink: var(--foreground, #26322f);
+  --fin-muted: var(--muted-foreground, #596b66);
+  --fin-subtle: #5f716b;
+  --fin-accent: var(--primary, #315f59);
+  --fin-success: #286d52;
+  --fin-warning: #9a6527;
+  --fin-danger: #b34845;
+  --fin-link: #416b74;
+  --fin-success-bg: #ecf5ee;
+  --fin-warning-bg: #fbf3e7;
+  --fin-danger-bg: #fbefed;
+  --fin-info-bg: #edf3f2;
+  background: var(--fin-bg);
+  color: var(--fin-ink);
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.finance-workspace :is(button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--fin-accent);
+  outline-offset: 2px;
+}
+
+.finance-workspace :is(button, input, select, textarea) { font-family: inherit; }
+.finance-workspace :is(button, input:not([type=checkbox]):not([type=radio]), select) { min-height: 30px; }
+.finance-workspace :is(input[type=checkbox], input[type=radio]) { accent-color: var(--fin-accent); vertical-align: middle; }
+.finance-workspace button:not(:disabled) { transition: background-color .14s ease, border-color .14s ease, color .14s ease; }
+.finance-workspace button:disabled { cursor: not-allowed; }
+.finance-workspace :is(table, .joint-amount, .amount-number) { font-variant-numeric: tabular-nums; }
+.finance-workspace :is(td, th) { font-size: max(12px, 1em) !important; line-height: 1.45; }
+.finance-workspace [style*="font-size: 8px"],
+.finance-workspace [style*="font-size: 9px"],
+.finance-workspace [style*="font-size: 10px"] { font-size: 11px !important; }
+
+.finance-workspace .joint-review { background: transparent; color: var(--fin-ink); border-radius: 0; font-family: inherit; }
+.finance-workspace :is(.joint-review h3, .amount-section-heading h2) { color: var(--fin-ink); }
+.finance-workspace :is(.joint-page-heading p, .joint-review details details > summary, .amount-import > summary, .amount-file-grid small, .amount-import-options small, .amount-scope) { color: var(--fin-muted); }
+.finance-workspace :is(.joint-font-switch button, .amount-review button:not(.amount-primary)) { color: var(--fin-ink); border-color: var(--fin-border); }
+.finance-workspace :is(.joint-font-switch button[aria-pressed=true], .amount-tabs button[aria-pressed=true]) { background: var(--fin-card); color: var(--fin-accent); }
+.finance-workspace :is(.joint-review button:not(:disabled):hover) { box-shadow: 0 0 0 2px rgba(49,95,89,.14); }
+.finance-workspace :is(.joint-review :is(button, input, select, summary):focus-visible) { outline-color: var(--fin-accent); }
+.finance-workspace :is(.joint-review tbody tr:hover) { background: var(--fin-info-bg); }
+.finance-workspace .joint-page-heading h1,
+.finance-workspace .amount-heading h1 { color: var(--fin-ink); }
+.finance-workspace .joint-eyebrow,
+.finance-workspace .amount-note,
+.finance-workspace .amount-heading p { color: var(--fin-muted); }
+.finance-workspace :is(.joint-metric, .amount-import, .amount-stats > div, .amount-pending-grid > section, .cloud-review) {
+  background: var(--fin-card); border-color: var(--fin-border); box-shadow: 0 1px 2px rgba(31, 47, 43, .035);
+}
+.finance-workspace :is(.amount-review td, .amount-review th, .amount-voucher, .amount-passed-row, .amount-fold, .joint-difference) { border-color: var(--fin-border); }
+.finance-workspace :is(.amount-review td small, .amount-stats span, .joint-metric-values span, .amount-fold, .amount-evidence, .amount-voucher-title small) { color: var(--fin-muted); }
+.finance-workspace :is(.amount-review input[type=checkbox]) { accent-color: var(--fin-accent); }
+.finance-workspace :is(.amount-review pre, .joint-review pre) { background: var(--fin-info-bg); color: var(--fin-ink); }
+.finance-workspace :is(.amount-pending-grid h3, .amount-review th, .joint-review th, .amount-voucher-title) {
+  background: var(--fin-info-bg); color: var(--fin-ink); border-color: var(--fin-border);
+}
+.finance-workspace :is(.amount-tabs, .joint-font-switch) { background: var(--fin-info-bg); border-color: var(--fin-border); }
+.finance-workspace :is(.amount-primary, .cloud-review button.cloud-primary) {
+  background: var(--fin-accent) !important; border-color: var(--fin-accent) !important; color: white !important;
+}
+.finance-workspace .amount-ai-panel { background: var(--fin-info-bg); border-color: var(--fin-border); }
+.finance-workspace .amount-ai-panel .amount-section-heading strong { color: var(--fin-accent); }
+.finance-workspace :is(.joint-progress) { background: var(--fin-info-bg); border-color: var(--fin-border); color: var(--fin-accent); }
+.finance-workspace :is(.joint-spinner) { border-color: var(--fin-border); border-top-color: var(--fin-accent); }
+.finance-workspace :is(.amount-stats strong, .joint-metric strong, .joint-amount, .amount-number, .cloud-side-heading strong) { color: var(--fin-ink); }
+.finance-workspace .amount-clusters button[aria-pressed=true] { background: var(--fin-info-bg); border-color: var(--fin-accent); color: var(--fin-accent); }
+.finance-workspace .cloud-match { border-color: var(--fin-border); border-left-color: var(--fin-accent); }
+.finance-workspace .cloud-overview b { color: var(--fin-accent); }
+.finance-workspace :is(.cloud-review-heading > strong, .cloud-side-heading strong, .cloud-transaction-meta b, .cloud-voucher, .cloud-ledger-summary) { color: var(--fin-ink); }
+.finance-workspace :is(.cloud-muted, .cloud-transaction-meta, .cloud-transaction-note, .cloud-secondary, .cloud-evidence, .cloud-learning) { color: var(--fin-muted); }
+.finance-workspace :is(.cloud-status, .cloud-side-heading, .cloud-transaction + .cloud-transaction, .cloud-secondary) { border-color: var(--fin-border); }
+.finance-workspace .cloud-status { background: var(--fin-card); color: var(--fin-ink); }
+.finance-workspace :is(.amount-warning, .amount-stats .amount-warning) { background: var(--fin-warning-bg); border-color: #e8d6bc; }
+
+html.forest .finance-workspace {
+  --fin-subtle: #9baea4;
+  --fin-success: #81c99d;
+  --fin-warning: #e4b778;
+  --fin-danger: #ed918b;
+  --fin-link: #8bbbc0;
+  --fin-success-bg: #1d362a;
+  --fin-warning-bg: #3b2d20;
+  --fin-danger-bg: #3d2828;
+  --fin-info-bg: #233730;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .finance-workspace button { transition: none; }
+}
