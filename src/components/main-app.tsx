@@ -17,6 +17,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
 import { ClipboardHistory, useClipboardRecorder } from "@/components/clipboard-history"
+import { AISettingsPanel } from "@/components/ai-settings-panel"
 import { SnippetsPanel } from "@/components/snippets-panel"
 import TaskManager from "@/components/task-manager"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
@@ -34,6 +35,7 @@ export default function MainApp() {
   const reducedMotion = useReducedMotion()
   const [activeModule, setActiveModule] = useState<ActiveModule>("todo")
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false)
   const [skinOpen, setSkinOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
   const [windowSettingsOpen, setWindowSettingsOpen] = useState(false)
@@ -104,7 +106,7 @@ export default function MainApp() {
   }
 
   const { theme, setTheme } = useTheme()
-  const { clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
+  const { clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, aiClipboardEnabled, setAiClipboardEnabled, aiFormEnabled, setAiFormEnabled, aiClipboardVisible, setAiClipboardVisible, taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
   useSmartHide({ enabled: smartHide, delayMinutes: smartHideDelay,
     onIdle: () => { invoke("hide_main_window").catch(() => {}) },
     onActive: () => { invoke("show_main_window").catch(() => {}) },
@@ -306,6 +308,25 @@ export default function MainApp() {
                         )}
                       </div>
                     </div>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border bg-card/60 shadow-sm">
+                  <p className="text-xs text-muted-foreground px-4 pt-3 pb-1.5">AI 效率工具</p>
+                  <div className="divide-y divide-border/20">
+                    <div className="px-4 py-2.5 flex items-center justify-between gap-2">
+                      <div><p className="text-xs">AI 魔术剪贴板</p><p className="text-[10px] text-muted-foreground">手动整理、提取、回复与去敏</p></div>
+                      <Switch checked={aiClipboardEnabled} onCheckedChange={value => { setAiClipboardEnabled(value); if (!value && !aiFormEnabled) setAiClipboardVisible(false) }} className="scale-75" />
+                    </div>
+                    <div className="px-4 py-2.5 flex items-center justify-between gap-2">
+                      <div><p className="text-xs">AI 填表助手</p><p className="text-[10px] text-muted-foreground">根据选中内容生成可核对的草稿</p></div>
+                      <Switch checked={aiFormEnabled} onCheckedChange={value => { setAiFormEnabled(value); if (!value && !aiClipboardEnabled) setAiClipboardVisible(false) }} className="scale-75" />
+                    </div>
+                    <div className="px-4 py-2.5 flex items-center justify-between gap-2">
+                      <span className="text-xs">剪切板显示 AI 按钮</span>
+                      <Switch checked={aiClipboardVisible && (aiClipboardEnabled || aiFormEnabled)} disabled={!aiClipboardEnabled && !aiFormEnabled} onCheckedChange={setAiClipboardVisible} className="scale-75" />
+                    </div>
+                    <button className="w-full px-4 py-2.5 text-left text-xs text-primary hover:bg-secondary/30" onClick={() => { setSettingsOpen(false); setAiSettingsOpen(true) }}>配置 AI 服务</button>
                   </div>
                 </div>
 
@@ -522,6 +543,7 @@ export default function MainApp() {
         </DialogContent>
       </Dialog>
       <TaskReminder />
+      <AISettingsPanel open={aiSettingsOpen} onClose={() => setAiSettingsOpen(false)} />
       <AboutDialog open={aboutOpen} onOpenChange={setAboutOpen} />
     </div>
   )

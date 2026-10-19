@@ -13,6 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { toast } from "sonner"
 import { useSettings } from "@/lib/settings-context"
+import { ClipboardAiDialog, clipboardAiLabels, type ClipboardAiAction } from "@/components/clipboard-ai-dialog"
 import { formatFileSize, formatTimeAgo } from "@/lib/utils"
 
 // ─── 类型 ──────────────────────────────────────────
@@ -129,7 +130,8 @@ export function ClipboardHistory() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [deleteRequest, setDeleteRequest] = useState<{ ids: string[]; all: boolean } | null>(null)
   const [deleting, setDeleting] = useState(false)
-  const { showCategoryCount, clipboardMaxItems } = useSettings()
+  const [aiSelection, setAiSelection] = useState<{ action: ClipboardAiAction; source: string } | null>(null)
+  const { showCategoryCount, clipboardMaxItems, aiClipboardEnabled, aiFormEnabled, aiClipboardVisible, setAiClipboardVisible } = useSettings()
   const maxItems = clipboardMaxItems || 100
 
   const refresh = useCallback(() => {
@@ -248,7 +250,7 @@ export function ClipboardHistory() {
         <div className="relative flex-1"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" /><Input placeholder={useRegex ? "正则搜索..." : "搜索剪切板..."} value={searchQuery} onChange={e => setSearchQuery(e.target.value)} className="pl-9 pr-12 bg-secondary/50 border-0 focus-visible:ring-1" /></div>
         <button onClick={() => setUseRegex(!useRegex)} className={`text-[10px] shrink-0 px-1.5 py-0.5 rounded ${useRegex ? "bg-primary/15 text-primary font-medium" : "text-muted-foreground/50 hover:text-muted-foreground"}`}>.*</button>
       </div>
-      <div className="flex gap-1.5 mb-2 flex-wrap items-center">{(Object.keys(filterLabels) as FilterType[]).map(ft => (<Button key={ft} variant={filter===ft?"default":"ghost"} size="sm" onClick={()=>setFilter(ft)} className="h-7 text-xs px-2.5">{filterLabels[ft]}{showCategoryCount&&<Badge variant="secondary" className="h-4 text-[10px] px-1 ml-1">{counts[ft]}</Badge>}</Button>))}<div className="flex-1"/><Button variant="ghost" size="sm" onClick={() => { setBatchMode(!batchMode); setSelectedIds(new Set()) }} className="h-7 text-[10px] px-2">{batchMode ? "取消" : "批量"}</Button></div>
+      <div className="flex gap-1.5 mb-2 flex-wrap items-center">{(Object.keys(filterLabels) as FilterType[]).map(ft => (<Button key={ft} variant={filter===ft?"default":"ghost"} size="sm" onClick={()=>setFilter(ft)} className="h-7 text-xs px-2.5">{filterLabels[ft]}{showCategoryCount&&<Badge variant="secondary" className="h-4 text-[10px] px-1 ml-1">{counts[ft]}</Badge>}</Button>))}<div className="flex-1"/>{(aiClipboardEnabled || aiFormEnabled) && <Button variant="ghost" size="sm" onClick={() => setAiClipboardVisible(!aiClipboardVisible)} className="h-7 text-[10px] px-2">{aiClipboardVisible ? "隐藏 AI" : "显示 AI"}</Button>}<Button variant="ghost" size="sm" onClick={() => { setBatchMode(!batchMode); setSelectedIds(new Set()) }} className="h-7 text-[10px] px-2">{batchMode ? "取消" : "批量"}</Button></div>
       {batchMode && (
         <div className="flex gap-1 mb-2 flex-wrap items-center">
           <span className="text-[10px] text-muted-foreground">已选{selectedIds.size}项</span>
@@ -275,11 +277,14 @@ export function ClipboardHistory() {
                     <div className="flex h-5 w-5 items-center justify-center rounded-md bg-secondary text-muted-foreground">{item.type==="image"?<ImageIcon className="h-3.5 w-3.5"/>:item.type==="file"?<FileIcon className="h-3.5 w-3.5"/>:<FileText className="h-3.5 w-3.5"/>}</div>
                     {suggestClipboardTask({ ...item, timestamp: item.timestamp.getTime() }).suggested && <Badge className="h-4 text-[10px] gap-0.5"><Sparkles className="h-2.5 w-2.5"/>可创建待办</Badge>}
                   </div>
-                  <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="flex items-center gap-0.5">
+                    {aiClipboardVisible && (aiClipboardEnabled || aiFormEnabled) && (item.type === "text" || item.type === "form") && <DropdownMenu><DropdownMenuTrigger asChild onClick={e => e.stopPropagation()}><Button variant="ghost" size="sm" className="h-6 px-1.5 text-[10px] text-primary" aria-label="AI 操作菜单"><Sparkles className="mr-0.5 h-3 w-3" />AI</Button></DropdownMenuTrigger><DropdownMenuContent align="end">{aiClipboardEnabled && (["table", "extract", "reply", "redact"] as ClipboardAiAction[]).map(action => <DropdownMenuItem key={action} onClick={e => { e.stopPropagation(); setAiSelection({ action, source: item.content }) }}>{clipboardAiLabels[action]}</DropdownMenuItem>)}{aiFormEnabled && <DropdownMenuItem onClick={e => { e.stopPropagation(); setAiSelection({ action: "form", source: item.content }) }}>{clipboardAiLabels.form}</DropdownMenuItem>}</DropdownMenuContent></DropdownMenu>}
+                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
                     {item.type !== "image" && <Button variant="ghost" size="sm" className="h-6 text-[10px]" disabled={creatingId === item.id} onClick={e=>{e.stopPropagation();if (createdIds.has(item.id)) { void findOpenTaskForClipboard({ ...item, timestamp: item.timestamp.getTime() }).then(task => task ? emit("view-todo-task", task.id) : refresh()).catch(error => toast.error(String(error))) } else void createFromItem(item)}}>{creatingId === item.id ? "创建中" : createdIds.has(item.id) ? "查看待办" : "创建待办"}</Button>}
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={e=>{e.stopPropagation();handleTogglePin(item.id)}}><Pin className={`h-3 w-3 ${item.pinned?"fill-primary text-primary":""}`}/></Button>
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={e=>{e.stopPropagation();handleCopy(item)}}><Copy className="h-3 w-3"/></Button>
                     <DropdownMenu><DropdownMenuTrigger asChild onClick={e=>e.stopPropagation()}><Button variant="ghost" size="icon" className="h-6 w-6"><MoreHorizontal className="h-3 w-3"/></Button></DropdownMenuTrigger><DropdownMenuContent align="end">{item.type !== "image" && <DropdownMenuItem onClick={()=>setFormDialog({open:true,smartForm:processSmartForm(item),itemId:item.id})}>编辑后创建待办</DropdownMenuItem>}{item.type !== "image" && createdIds.has(item.id) && <DropdownMenuItem onClick={()=>void createFromItem(item, undefined, true)}>另建一项</DropdownMenuItem>}<DropdownMenuItem onClick={()=>handleDelete(item.id)}><Trash2 className="mr-2 h-3.5 w-3.5 text-destructive"/>删除</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
+                    </div>
                   </div>
                 </div>
                 {item.type==="image" ? <div className="rounded-lg overflow-hidden border border-border/50 cursor-pointer hover:opacity-80" onClick={e=>{e.stopPropagation();setPreviewImage(item.content)}} onContextMenu={e=>e.preventDefault()}><img src={item.content} alt="" className="w-full h-28 object-cover" loading="lazy" onContextMenu={e=>e.preventDefault()}/></div>
@@ -328,6 +333,7 @@ export function ClipboardHistory() {
         </div>
       )}
       {formDialog.open && formDialog.smartForm && <SmartFormDialog open={formDialog.open} onClose={()=>setFormDialog({open:false,smartForm:null as unknown as SmartFormData,itemId:""})} smartForm={formDialog.smartForm} onConfirm={handleSmartFormConfirm}/>}
+      <ClipboardAiDialog action={aiSelection?.action ?? null} source={aiSelection?.source ?? ""} onClose={() => setAiSelection(null)} />
       <Dialog open={!!editItem} onOpenChange={() => setEditItem(null)}>
         <DialogContent className="max-w-sm"><DialogHeader><DialogTitle className="text-sm">编辑文本</DialogTitle></DialogHeader>
           <textarea value={editText} onChange={e => setEditText(e.target.value)} className="w-full bg-secondary/30 rounded-lg p-2 text-sm resize-none h-32 border border-border/50 focus:outline-none focus:ring-1 focus:ring-primary/50" />

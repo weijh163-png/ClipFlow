@@ -19,6 +19,7 @@ mod joint_reconciliation;
 mod yonyou_paste;
 mod ai_review_budget;
 mod ai_provider;
+mod clipboard_ai;
 mod ai_batch;
 mod focus_guard;
 mod mouse_hook;
@@ -886,6 +887,7 @@ pub fn run() {
             ai_match_engine::ai_load_config,
             ai_match_engine::ai_load_provider_config,
             ai_match_engine::ai_save_config,
+            clipboard_ai::clipboard_ai_transform,
             ai_match_engine::ai_get_stats,
             ai_match_engine::ai_test_connection,
             ai_match_engine::ai_get_logs,

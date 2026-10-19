@@ -17,6 +17,9 @@ interface SettingsContextType {
   smartHideDelay: number; setSmartHideDelay: (v: number) => void
   clipboardMaxItems: number; setClipboardMaxItems: (v: number) => void
   clipboardRetentionDays: number; setClipboardRetentionDays: (v: number) => void
+  aiClipboardEnabled: boolean; setAiClipboardEnabled: (v: boolean) => void
+  aiFormEnabled: boolean; setAiFormEnabled: (v: boolean) => void
+  aiClipboardVisible: boolean; setAiClipboardVisible: (v: boolean) => void
   autoLaunch: boolean; setAutoLaunch: (v: boolean) => void
   taxAutoReminder: boolean; setTaxAutoReminder: (v: boolean) => void
   viewModePreference: Record<string, "list" | "quadrant">
@@ -47,6 +50,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [smartHideDelay, setSmartHideDelay] = useState(() => readNum("app-smart-hide-delay", 10))
   const [clipboardMaxItems, setClipboardMaxItems] = useState(() => readNum("app-clipboard-max-items", 100))
   const [clipboardRetentionDays, setClipboardRetentionDays] = useState(() => readNum("app-clipboard-retention-days", 30))
+  const [aiClipboardEnabled, setAiClipboardEnabled] = useState(() => readBool("app-ai-clipboard-enabled", false))
+  const [aiFormEnabled, setAiFormEnabled] = useState(() => readBool("app-ai-form-enabled", false))
+  const [aiClipboardVisible, setAiClipboardVisible] = useState(() => readBool("app-ai-clipboard-visible", false))
   const [autoLaunch, setAutoLaunch] = useState(() => readBool("app-auto-launch", false))
   const [taxAutoReminder, setTaxAutoReminder] = useState(() => readBool("app-tax-auto-reminder", true))
   const [viewModePreference, setViewModePreference] = useState<Record<string, "list" | "quadrant">>(() => readJson("app-view-mode-pref", {}))
@@ -75,6 +81,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   useEffect(() => { try { localStorage.setItem("app-smart-hide-delay", String(smartHideDelay)) } catch (_) {} }, [smartHideDelay])
   useEffect(() => { try { localStorage.setItem("app-clipboard-max-items", String(clipboardMaxItems)) } catch (_) {} }, [clipboardMaxItems])
   useEffect(() => { try { localStorage.setItem("app-clipboard-retention-days", String(clipboardRetentionDays)) } catch (_) {} }, [clipboardRetentionDays])
+  useEffect(() => { try { localStorage.setItem("app-ai-clipboard-enabled", String(aiClipboardEnabled)) } catch (_) {} }, [aiClipboardEnabled])
+  useEffect(() => { try { localStorage.setItem("app-ai-form-enabled", String(aiFormEnabled)) } catch (_) {} }, [aiFormEnabled])
+  useEffect(() => { try { localStorage.setItem("app-ai-clipboard-visible", String(aiClipboardVisible)) } catch (_) {} }, [aiClipboardVisible])
   useEffect(() => {
     try { localStorage.setItem("app-auto-launch", String(autoLaunch)) } catch (_) {}
     import("@tauri-apps/plugin-autostart").then(m => {
@@ -91,7 +100,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <SettingsContext.Provider value={{ clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, autoLaunch, setAutoLaunch, showCategoryCount, setShowCategoryCount, alwaysOnTop, setAlwaysOnTop, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay, taxAutoReminder, setTaxAutoReminder, viewModePreference, setViewMode, globalDefaultTaxLinks, setGlobalDefaultTaxLinks }}>
+    <SettingsContext.Provider value={{ clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, aiClipboardEnabled, setAiClipboardEnabled, aiFormEnabled, setAiFormEnabled, aiClipboardVisible, setAiClipboardVisible, autoLaunch, setAutoLaunch, showCategoryCount, setShowCategoryCount, alwaysOnTop, setAlwaysOnTop, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay, taxAutoReminder, setTaxAutoReminder, viewModePreference, setViewMode, globalDefaultTaxLinks, setGlobalDefaultTaxLinks }}>
       {children}
     </SettingsContext.Provider>
   )

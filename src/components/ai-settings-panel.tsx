@@ -79,7 +79,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
       {/* 遮罩 */}
       <div onClick={onClose} style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.4)', backdropFilter: 'blur(4px)' }} />
       {/* 面板 */}
-      <motion.div initial={{ y: reducedMotion ? 0 : 6, scale: reducedMotion ? 1 : 0.985 }} animate={{ y: 0, scale: 1 }} transition={{ duration: reducedMotion ? 0.12 : 0.22, ease: [0.25, 1, 0.5, 1] }} style={{ position: 'relative', background: 'var(--fin-card, #fffefa)', color: 'var(--fin-ink, #26322f)', borderRadius: 12, boxShadow: '0 20px 60px rgba(31,47,43,0.15)', width: 420, padding: 0, overflow: 'hidden' }}>
+      <motion.div initial={{ y: reducedMotion ? 0 : 6, scale: reducedMotion ? 1 : 0.985 }} animate={{ y: 0, scale: 1 }} transition={{ duration: reducedMotion ? 0.12 : 0.22, ease: [0.25, 1, 0.5, 1] }} style={{ position: 'relative', background: 'var(--fin-card, #fffefa)', color: 'var(--fin-ink, #26322f)', borderRadius: 12, boxShadow: '0 20px 60px rgba(31,47,43,0.15)', width: 'min(420px, calc(100vw - 24px))', maxHeight: 'calc(100vh - 24px)', padding: 0, overflowY: 'auto' }}>
         {/* 头部 */}
         <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--fin-border, #deded8)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
