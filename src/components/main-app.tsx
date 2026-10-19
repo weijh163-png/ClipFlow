@@ -361,50 +361,50 @@ export default function MainApp() {
 
       {/* 模块切换标签 */}
       <div className="px-3 pb-2 shrink-0">
-        <div className="inline-flex w-full rounded-xl bg-secondary/50 p-1 border border-border/50">
+        <div className="inline-flex w-full rounded-xl bg-secondary/50 p-1 backdrop-blur-sm border border-border/50">
           <Button
             variant="ghost"
             size="sm"
             onClick={() => setActiveModule("clipboard")}
             aria-pressed={activeModule === "clipboard"}
-            className={`relative isolate flex-1 gap-1.5 rounded-lg text-xs transition-colors ${activeModule === "clipboard" ? "text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all ${activeModule === "clipboard" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
           >
-            {activeModule === "clipboard" && <motion.span layoutId="main-active-module" className="absolute inset-0 -z-10 rounded-lg bg-background shadow-sm" transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 470, damping: 38 }} />}
-            <ClipboardList className="h-3.5 w-3.5" />剪切板
+            <ClipboardList className="h-3.5 w-3.5" />
+            剪切板
           </Button>
           <Button
             variant="ghost"
             size="sm"
             onClick={() => setActiveModule("todo")}
             aria-pressed={activeModule === "todo"}
-            className={`relative isolate flex-1 gap-1.5 rounded-lg text-xs transition-colors ${activeModule === "todo" ? "text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all ${activeModule === "todo" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
           >
-            {activeModule === "todo" && <motion.span layoutId="main-active-module" className="absolute inset-0 -z-10 rounded-lg bg-background shadow-sm" transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 470, damping: 38 }} />}
-            <CheckSquare className="h-3.5 w-3.5" />待办
+            <CheckSquare className="h-3.5 w-3.5" />
+            待办
           </Button>
           <Button
             variant="ghost"
             size="sm"
             onClick={() => setActiveModule("snippets")}
             aria-pressed={activeModule === "snippets"}
-            className={`relative isolate flex-1 gap-1.5 rounded-lg text-xs transition-colors ${activeModule === "snippets" ? "text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all ${activeModule === "snippets" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
           >
-            {activeModule === "snippets" && <motion.span layoutId="main-active-module" className="absolute inset-0 -z-10 rounded-lg bg-background shadow-sm" transition={reducedMotion ? { duration: 0 } : { type: "spring", stiffness: 470, damping: 38 }} />}
-            <span className="text-xs font-medium">~</span>短语
+            <span className="text-xs font-medium">~</span>
+            短语
           </Button>
         </div>
       </div>
 
       {/* 主内容区 */}
       <div className="flex-1 overflow-hidden px-3 pb-3">
-        <AnimatePresence mode="wait" initial={false}>
+        <AnimatePresence mode="wait">
           {activeModule === "clipboard" ? (
             <motion.div
               key="clipboard"
-              initial={{ opacity: 0, y: reducedMotion ? 0 : 5 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: reducedMotion ? 0 : -3, transition: { duration: 0.11 } }}
-              transition={{ duration: reducedMotion ? 0.12 : 0.18, ease: [0.25, 1, 0.5, 1] }}
+              initial={{ opacity: 0, x: reducedMotion ? 0 : -20 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: reducedMotion ? 0 : 20 }}
+              transition={{ duration: 0.15 }}
               className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm"
             >
               <ClipboardHistory />
@@ -412,10 +412,10 @@ export default function MainApp() {
           ) : activeModule === "snippets" ? (
             <motion.div
               key="snippets"
-              initial={{ opacity: 0, y: reducedMotion ? 0 : 5 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: reducedMotion ? 0 : -3, transition: { duration: 0.11 } }}
-              transition={{ duration: reducedMotion ? 0.12 : 0.18, ease: [0.25, 1, 0.5, 1] }}
+              initial={{ opacity: 0, x: reducedMotion ? 0 : 20 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: reducedMotion ? 0 : -20 }}
+              transition={{ duration: 0.15 }}
               className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm"
             >
               <SnippetsPanel />
@@ -423,10 +423,10 @@ export default function MainApp() {
           ) : (
             <motion.div
               key="todo"
-              initial={{ opacity: 0, y: reducedMotion ? 0 : 5 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: reducedMotion ? 0 : -3, transition: { duration: 0.11 } }}
-              transition={{ duration: reducedMotion ? 0.12 : 0.18, ease: [0.25, 1, 0.5, 1] }}
+              initial={{ opacity: 0, x: reducedMotion ? 0 : 20 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: reducedMotion ? 0 : -20 }}
+              transition={{ duration: 0.15 }}
               className="h-full overflow-auto"
             >
               <TaskManager />

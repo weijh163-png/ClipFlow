@@ -1,11 +1,11 @@
 import { useState, useEffect, useCallback, useMemo } from "react"
-import { motion, AnimatePresence } from "framer-motion"
 import { Copy, FileText, Image as ImageIcon, Trash2, Pin, Clock, Search, MoreHorizontal, X, FileIcon, Sparkles, ExternalLink } from "lucide-react"
 import { listen, emit } from "@tauri-apps/api/event"
 import { invoke } from "@tauri-apps/api/core"
-import { loadClipboard, saveClipboardItem, deleteClipboardItem, createTaskFromClipboard, loadOpenTaskSourceKeys, deleteTaskFromDb, findOpenTaskForClipboard } from "@/lib/db"
+import { loadClipboard, loadClipboardIds, saveClipboardItem, deleteClipboardItem, deleteClipboardItems, clearClipboardHistory, toggleClipboardPins, createTaskFromClipboard, loadOpenTaskSourceKeys, deleteTaskFromDb, findOpenTaskForClipboard } from "@/lib/db"
 import { suggestClipboardTask, clipboardTaskKey } from "@/lib/clipboard-task"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -127,6 +127,8 @@ export function ClipboardHistory() {
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; item: ClipboardItem } | null>(null)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [deleteRequest, setDeleteRequest] = useState<{ ids: string[]; all: boolean } | null>(null)
+  const [deleting, setDeleting] = useState(false)
   const { showCategoryCount, clipboardMaxItems } = useSettings()
   const maxItems = clipboardMaxItems || 100
 
@@ -194,6 +196,52 @@ export function ClipboardHistory() {
 
   const counts = useMemo(() => items.reduce((c, i) => { c.all++; if (suggestClipboardTask({ ...i, timestamp: i.timestamp.getTime() }).suggested) c.form++; if (i.type === "image") c.image++; else if (i.type === "file") c.file++; else c.text++; return c }, { all: 0, text: 0, image: 0, file: 0, form: 0 }), [items])
 
+  const selectAll = useCallback(() => {
+    void loadClipboardIds().then(ids => {
+      setBatchMode(true)
+      setSelectedIds(new Set(ids))
+    }).catch(error => toast.error(`全选失败：${String(error)}`))
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.key.toLowerCase() !== "a") return
+      if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable], [role="textbox"]')) return
+      if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) return
+      event.preventDefault()
+      selectAll()
+    }
+    document.addEventListener("keydown", onKeyDown)
+    return () => document.removeEventListener("keydown", onKeyDown)
+  }, [selectAll])
+
+  const requestClearAll = () => {
+    void loadClipboardIds().then(ids => {
+      if (ids.length) setDeleteRequest({ ids, all: true })
+    }).catch(error => toast.error(`读取剪切板失败：${String(error)}`))
+  }
+
+  const confirmDelete = async () => {
+    if (!deleteRequest || deleting) return
+    setDeleting(true)
+    try {
+      if (deleteRequest.all) await clearClipboardHistory()
+      else await deleteClipboardItems(deleteRequest.ids)
+      const removed = new Set(deleteRequest.ids)
+      setItems(previous => deleteRequest.all ? [] : previous.filter(item => !removed.has(item.id)))
+      setSelectedIds(new Set())
+      setBatchMode(false)
+      setDeleteRequest(null)
+      void emit("clipboard-recorded").catch(() => {})
+      toast.success(deleteRequest.all ? "剪切板历史已清空" : `已删除 ${deleteRequest.ids.length} 条记录`)
+    } catch (error) {
+      refresh()
+      toast.error(`删除失败：${String(error)}`)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
   return (
     <div className="flex h-full flex-col">
       <div className="mb-2 flex gap-1 items-center">
@@ -201,18 +249,22 @@ export function ClipboardHistory() {
         <button onClick={() => setUseRegex(!useRegex)} className={`text-[10px] shrink-0 px-1.5 py-0.5 rounded ${useRegex ? "bg-primary/15 text-primary font-medium" : "text-muted-foreground/50 hover:text-muted-foreground"}`}>.*</button>
       </div>
       <div className="flex gap-1.5 mb-2 flex-wrap items-center">{(Object.keys(filterLabels) as FilterType[]).map(ft => (<Button key={ft} variant={filter===ft?"default":"ghost"} size="sm" onClick={()=>setFilter(ft)} className="h-7 text-xs px-2.5">{filterLabels[ft]}{showCategoryCount&&<Badge variant="secondary" className="h-4 text-[10px] px-1 ml-1">{counts[ft]}</Badge>}</Button>))}<div className="flex-1"/><Button variant="ghost" size="sm" onClick={() => { setBatchMode(!batchMode); setSelectedIds(new Set()) }} className="h-7 text-[10px] px-2">{batchMode ? "取消" : "批量"}</Button></div>
-      {batchMode && selectedIds.size > 0 && (
+      {batchMode && (
         <div className="flex gap-1 mb-2 flex-wrap items-center">
           <span className="text-[10px] text-muted-foreground">已选{selectedIds.size}项</span>
-          <Button variant="destructive" size="sm" className="h-6 text-[10px]" onClick={() => { selectedIds.forEach(id => handleDelete(id)); setSelectedIds(new Set()) }}>删除所选</Button>
-          <Button variant="outline" size="sm" className="h-6 text-[10px]" onClick={() => { selectedIds.forEach(id => handleTogglePin(id)); setSelectedIds(new Set()) }}>切换置顶</Button>
-          <Button variant="ghost" size="sm" className="h-6 text-[10px]" onClick={() => setSelectedIds(new Set())}>清空选择</Button>
+          <Button variant="outline" size="sm" className="h-6 text-[10px]" onClick={selectAll}>全选 Ctrl+A</Button>
+          <Button variant="destructive" size="sm" className="h-6 text-[10px]" disabled={!selectedIds.size} onClick={() => setDeleteRequest({ ids: [...selectedIds], all: false })}>删除所选</Button>
+          <div className="flex w-full items-center gap-1">
+            <Button variant="outline" size="sm" className="h-6 text-[10px]" disabled={!selectedIds.size} onClick={() => { void toggleClipboardPins([...selectedIds]).then(() => { setSelectedIds(new Set()); refresh() }).catch(error => toast.error(`切换置顶失败：${String(error)}`)) }}>切换置顶</Button>
+            <Button variant="ghost" size="sm" className="h-6 text-[10px]" onClick={() => setSelectedIds(new Set())}>清空选择</Button>
+            <div className="flex-1" />
+            <Button variant="ghost" size="sm" className="h-6 text-[10px] text-destructive" onClick={requestClearAll}>全部清空</Button>
+          </div>
         </div>
       )}
       <div className="flex-1 w-full overflow-y-auto min-h-0 -mx-1 px-1">
-        <AnimatePresence mode="popLayout">
           {filteredItems.map(item => (
-            <motion.div key={item.id} initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95 }} transition={{ duration: 0.15 }} className="group mb-2">
+            <div key={item.id} className="group mb-2">
               <div className="flex items-start gap-1">
                 {batchMode && <div className="pt-2.5 shrink-0"><Checkbox checked={selectedIds.has(item.id)} onCheckedChange={c => { const n = new Set(selectedIds); c ? n.add(item.id) : n.delete(item.id); setSelectedIds(n) }} className="scale-75" /></div>}
                 <div className="flex-1 min-w-0" onClick={() => batchMode ? (selectedIds.has(item.id) ? (setSelectedIds(prev => { const n = new Set(prev); n.delete(item.id); return n })) : (setSelectedIds(prev => new Set(prev).add(item.id)))) : handleCopy(item)} onDoubleClick={() => { if (item.type !== "image") { setEditItem(item); setEditText(item.content) } }} onContextMenu={e => { e.preventDefault(); if (!batchMode) setContextMenu({ x: e.clientX, y: e.clientY, item }) }}>
@@ -238,9 +290,8 @@ export function ClipboardHistory() {
               </div>
               </div>
               </div>
-            </motion.div>
+            </div>
           ))}
-        </AnimatePresence>
         {filteredItems.length===0 && <div className="flex flex-col items-center justify-center py-12 text-muted-foreground"><Copy className="mb-3 h-10 w-10 opacity-30"/><p className="text-sm">暂无剪切板记录</p></div>}
       </div>
       <div className="flex justify-between items-center pt-2 border-t border-border/30 text-[10px] text-muted-foreground/50 shrink-0">
@@ -286,6 +337,18 @@ export function ClipboardHistory() {
           </div>
         </DialogContent>
       </Dialog>
+      <AlertDialog open={!!deleteRequest} onOpenChange={open => { if (!open && !deleting) setDeleteRequest(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{deleteRequest?.all ? "清空全部剪切板历史？" : "删除所选剪切板记录？"}</AlertDialogTitle>
+            <AlertDialogDescription>将永久删除 {deleteRequest?.ids.length ?? 0} 条记录{deleteRequest?.all ? "，包括置顶和当前筛选外的记录" : ""}，此操作不可撤销。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+            <AlertDialogAction disabled={deleting} onClick={event => { event.preventDefault(); void confirmDelete() }} className="bg-destructive text-white hover:bg-destructive/90">确认删除</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }

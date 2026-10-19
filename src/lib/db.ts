@@ -303,6 +303,12 @@ export async function loadClipboard(): Promise<ClipboardItem[]> {
   return rows.map(r => ({ ...r, pinned: r.pinned === 1, filePath: r.file_path, fileName: r.file_name, fileSize: r.file_size, smartForm: r.smart_form }))
 }
 
+export async function loadClipboardIds(): Promise<string[]> {
+  const d = await getDb()
+  const rows: { id: string }[] = await d.select("SELECT id FROM clipboard_items")
+  return rows.map(row => row.id)
+}
+
 export async function saveClipboardItem(item: ClipboardItem): Promise<void> {
   const d = await getDb()
   await d.execute(
@@ -314,6 +320,27 @@ export async function saveClipboardItem(item: ClipboardItem): Promise<void> {
 export async function deleteClipboardItem(id: string): Promise<void> {
   const d = await getDb()
   await d.execute("DELETE FROM clipboard_items WHERE id = $1", [id])
+}
+
+export async function deleteClipboardItems(ids: string[]): Promise<void> {
+  const d = await getDb()
+  for (let start = 0; start < ids.length; start += 400) {
+    const chunk = ids.slice(start, start + 400)
+    await d.execute(`DELETE FROM clipboard_items WHERE id IN (${chunk.map(() => "?").join(",")})`, chunk)
+  }
+}
+
+export async function toggleClipboardPins(ids: string[]): Promise<void> {
+  const d = await getDb()
+  for (let start = 0; start < ids.length; start += 400) {
+    const chunk = ids.slice(start, start + 400)
+    await d.execute(`UPDATE clipboard_items SET pinned = 1 - pinned WHERE id IN (${chunk.map(() => "?").join(",")})`, chunk)
+  }
+}
+
+export async function clearClipboardHistory(): Promise<void> {
+  const d = await getDb()
+  await d.execute("DELETE FROM clipboard_items")
 }
 
 export async function deleteClipboardItemByContent(content: string): Promise<void> {
