@@ -1,7 +1,7 @@
 // Windows 原生剪贴板操作：CF_HDROP 文件检测、粘贴模拟、截图触发
 
 use windows_sys::Win32::System::DataExchange::*;
-use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::UI::Shell::DragQueryFileW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::Win32::Foundation::*;
@@ -23,14 +23,8 @@ pub struct FileInfo {
 
 // ─── DROPFILES 结构（Win32 标准，不依赖 shell 头） ───
 
-#[cfg(windows)]
-#[repr(C)]
-struct DropFiles {
-    p_files: u32,
-    pt_x: i32,
-    pt_y: i32,
-    f_nc: i32,
-    f_wide: i32,
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 // ─── CF_HDROP 文件提取（仅 Windows） ──────────────
@@ -49,81 +43,71 @@ pub fn get_clipboard_files() -> Option<Vec<FileInfo>> {
             return None;
         }
 
-        let gmem = GlobalLock(handle) as *const u8;
-        if gmem.is_null() {
+        let mut files = Vec::new();
+        // Let Shell parse DROPFILES. Walking its double-NUL list by hand read
+        // beyond the last filename and turned unrelated memory into records.
+        let count = DragQueryFileW(handle, u32::MAX, std::ptr::null_mut(), 0);
+        if count > 1000 {
             CloseClipboard();
             return None;
         }
-
-        let dropfiles = &*(gmem as *const DropFiles);
-        let offset = dropfiles.p_files as usize;
-        let f_wide = dropfiles.f_wide != 0;
-
-        let file_list_ptr = gmem.add(offset);
-        let mut files = Vec::new();
-        let mut pos = 0usize;
-
-        loop {
-            if f_wide {
-                let ptr = file_list_ptr.add(pos * 2) as *const u16;
-                // 空终止符 → 结束
-                if *ptr == 0 {
-                    pos += 1;
-                    if *file_list_ptr.add(pos * 2) as *const u16 == std::ptr::null()
-                        || *((file_list_ptr.add(pos * 2)) as *const u16) == 0
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                let start = pos;
-                while *((file_list_ptr.add(pos * 2)) as *const u16) != 0 {
-                    pos += 1;
-                }
-                let len = pos - start;
-                let slice = std::slice::from_raw_parts(file_list_ptr.add(start * 2) as *const u16, len);
-                if let Ok(path) = String::from_utf16(slice) {
-                    if !path.is_empty() {
-                        files.push(build_file_info(&path));
-                    }
-                }
-                // skip the null we stopped at
-                pos += 1;
-            } else {
-                let ptr = file_list_ptr.add(pos) as *const u8;
-                if *ptr == 0 {
-                    pos += 1;
-                    if *file_list_ptr.add(pos) == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                let start = pos;
-                while *file_list_ptr.add(pos) != 0 {
-                    pos += 1;
-                }
-                let len = pos - start;
-                let slice = std::slice::from_raw_parts(file_list_ptr.add(start), len);
-                if let Ok(path) = String::from_utf8(slice.to_vec()) {
-                    if !path.is_empty() {
-                        files.push(build_file_info(&path));
-                    }
-                }
-                pos += 1;
-            }
-
-            if pos > 65536 {
-                break; // safety guard
-            }
+        for index in 0..count {
+            let len = DragQueryFileW(handle, index, std::ptr::null_mut(), 0);
+            if len == 0 || len > 32_767 { continue; }
+            let mut buffer = vec![0u16; len as usize + 1];
+            let written = DragQueryFileW(handle, index, buffer.as_mut_ptr(), buffer.len() as u32);
+            if written == 0 { continue; }
+            let path = String::from_utf16_lossy(&buffer[..written as usize]);
+            if valid_clipboard_file_path(&path) { files.push(build_file_info(&path)); }
         }
-
-        GlobalUnlock(handle);
         CloseClipboard();
 
         if files.is_empty() {
             None
         } else {
             Some(files)
+        }
+    }
+}
+
+fn valid_clipboard_file_path(path: &str) -> bool {
+    path.len() >= 3 && path.len() <= 32_767 && !path.chars().any(char::is_control)
+        && (path.as_bytes().get(1) == Some(&b':') && path.as_bytes().get(2) == Some(&b'\\')
+            || path.starts_with("\\\\"))
+}
+
+#[cfg(test)]
+mod clipboard_file_tests {
+    use super::valid_clipboard_file_path;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+
+    #[test]
+    fn rejects_memory_fragments_and_keeps_real_windows_paths() {
+        assert!(valid_clipboard_file_path("C:\\工作\\报表.xlsx"));
+        assert!(valid_clipboard_file_path("\\\\server\\share\\报表.xlsx"));
+        for fragment in ["`", "\t", "abc", "C:\\bad\nname"] {
+            assert!(!valid_clipboard_file_path(fragment));
+        }
+    }
+
+    #[test]
+    fn shell_stops_at_exact_file_count_in_double_nul_drop_list() {
+        let mut utf16: Vec<u16> = "C:\\工作\\一.xlsx\0D:\\报表\\二.xls\0\0".encode_utf16().collect();
+        let size = 20 + utf16.len() * 2;
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, size);
+            assert!(!memory.is_null());
+            let bytes = GlobalLock(memory) as *mut u8;
+            assert!(!bytes.is_null());
+            std::ptr::write_unaligned(bytes as *mut u32, 20);
+            std::ptr::write_unaligned(bytes.add(16) as *mut i32, 1);
+            std::ptr::copy_nonoverlapping(utf16.as_mut_ptr() as *const u8, bytes.add(20), utf16.len() * 2);
+            GlobalUnlock(memory);
+            assert_eq!(DragQueryFileW(memory, u32::MAX, std::ptr::null_mut(), 0), 2);
+            assert_eq!(DragQueryFileW(memory, 2, std::ptr::null_mut(), 0), 0);
+            GlobalFree(memory);
         }
     }
 }
@@ -190,6 +174,17 @@ pub fn trigger_native_screenshot() {
         keybd_event(VK_S, 0, KEYEVENTF_KEYUP, 0);
         keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
         keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+pub fn wait_for_screenshot_keys_released() {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        let down = unsafe {
+            [0x11, 0x10, 0x12].iter().any(|&key| GetAsyncKeyState(key) as u16 & 0x8000 != 0)
+        };
+        if !down { return; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 

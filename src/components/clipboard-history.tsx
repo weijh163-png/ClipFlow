@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react"
+import { useState, useEffect, useCallback, useMemo, useRef } from "react"
 import { Copy, FileText, Image as ImageIcon, Trash2, Pin, Clock, Search, MoreHorizontal, X, FileIcon, Sparkles, ExternalLink } from "lucide-react"
 import { listen, emit } from "@tauri-apps/api/event"
 import { invoke } from "@tauri-apps/api/core"
@@ -130,18 +130,23 @@ export function ClipboardHistory() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [deleteRequest, setDeleteRequest] = useState<{ ids: string[]; all: boolean } | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const refreshVersion = useRef(0)
+  const clearingHistory = useRef(false)
   const [aiSelection, setAiSelection] = useState<{ action: ClipboardAiAction; source: string } | null>(null)
   const { showCategoryCount, clipboardMaxItems, aiClipboardEnabled, aiFormEnabled, aiClipboardVisible, setAiClipboardVisible } = useSettings()
   const maxItems = clipboardMaxItems || 100
 
   const refresh = useCallback(() => {
+    if (clearingHistory.current) return
+    const version = ++refreshVersion.current
     Promise.all([loadClipboard(), loadOpenTaskSourceKeys()]).then(async ([rows, keys]) => {
       const mapped: ClipboardItem[] = rows.map(r=>({ id: r.id, content: r.content, type: (r.type==="text"||r.type==="image"||r.type==="file"||r.type==="form") ? r.type as ClipboardItem["type"] : "text", timestamp: new Date(r.timestamp), pinned: r.pinned, filePath: r.filePath, fileName: r.fileName, fileSize: r.fileSize, smartForm: r.smartForm?JSON.parse(r.smartForm):undefined }))
-      setItems(mapped)
       const linked = await Promise.all(mapped.map(async item => ({ id: item.id, key: await clipboardTaskKey({ ...item, timestamp: item.timestamp.getTime() }) })))
+      if (clearingHistory.current || version !== refreshVersion.current) return
+      setItems(mapped)
       setCreatedIds(new Set(linked.filter(item => keys.has(item.key)).map(item => item.id)))
       setDbLoaded(true)
-    }).catch(e => { console.error("Clipboard load failed:", e); setDbLoaded(true) })
+    }).catch(e => { if (version === refreshVersion.current) { console.error("Clipboard load failed:", e); setDbLoaded(true) } })
   }, [])
 
   useEffect(() => { refresh() }, [refresh])
@@ -225,6 +230,8 @@ export function ClipboardHistory() {
 
   const confirmDelete = async () => {
     if (!deleteRequest || deleting) return
+    clearingHistory.current = true
+    refreshVersion.current++
     setDeleting(true)
     try {
       if (deleteRequest.all) await clearClipboardHistory()
@@ -234,12 +241,12 @@ export function ClipboardHistory() {
       setSelectedIds(new Set())
       setBatchMode(false)
       setDeleteRequest(null)
-      void emit("clipboard-recorded").catch(() => {})
       toast.success(deleteRequest.all ? "剪切板历史已清空" : `已删除 ${deleteRequest.ids.length} 条记录`)
     } catch (error) {
-      refresh()
       toast.error(`删除失败：${String(error)}`)
     } finally {
+      clearingHistory.current = false
+      refresh()
       setDeleting(false)
     }
   }

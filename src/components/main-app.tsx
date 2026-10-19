@@ -42,8 +42,8 @@ export default function MainApp() {
   const [shutdownTime, setShutdownTime] = useState("")
   const [shutdownScheduled, setShutdownScheduled] = useState(false)
   const [shortcutToggle, setShortcutToggle] = useState("Alt+C")
-  const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+F11")
-  const [preferredScreenshot, setPreferredScreenshot] = useState("Ctrl+Shift+F11")
+  const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+X")
+  const [preferredScreenshot, setPreferredScreenshot] = useState("Ctrl+Shift+X")
   const [shortcutError, setShortcutError] = useState("")
   const [screenshotError, setScreenshotError] = useState("")
 

@@ -143,7 +143,7 @@ unsafe extern "system" fn mouse_hook_callback(
                 point.x,
                 point.y,
             ) {
-                thread::spawn(|| { crate::launch_screenshot(); });
+                crate::launch_screenshot_from_hotkey();
             }
             return LRESULT(1);
         }

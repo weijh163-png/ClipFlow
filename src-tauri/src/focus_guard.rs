@@ -1,7 +1,8 @@
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::ptr;
 
 pub static PASTING: AtomicBool = AtomicBool::new(false);
+pub static LAST_INTERNAL_CLIPBOARD_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_os = "windows")]
 static LAST_FOREGROUND_HWND: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(ptr::null_mut());
@@ -312,6 +313,8 @@ pub fn paste_text(app: AppHandle, text: String) -> Result<(), String> {
         PASTING.store(false, Ordering::SeqCst);
         return Err(e.to_string());
     }
+    #[cfg(target_os = "windows")]
+    LAST_INTERNAL_CLIPBOARD_SEQUENCE.store(crate::clipboard_win::clipboard_sequence_number(), Ordering::SeqCst);
 
     let handle = app.clone();
     std::thread::spawn(move || {

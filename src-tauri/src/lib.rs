@@ -48,7 +48,7 @@ const POPUP_CURSOR_MARGIN: i32 = 8;
 fn default_shortcut_config() -> HashMap<String, String> {
     HashMap::from([
         ("toggle".into(), "Alt+C".into()),
-        ("screenshot".into(), "Ctrl+Shift+F11".into()),
+        ("screenshot".into(), "Ctrl+Shift+X".into()),
         ("clipboard".into(), "Ctrl+Shift+V".into()),
     ])
 }
@@ -103,9 +103,9 @@ mod shortcut_tests {
 
     #[test]
     fn keeps_preference_first_without_duplicate_fallbacks() {
-        let candidates = screenshot_shortcut_candidates("Ctrl+Shift+F11");
+        let candidates = screenshot_shortcut_candidates("Ctrl+Shift+X");
         assert_eq!(candidates, [
-            "Ctrl+Shift+F11", "Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F12",
+            "Ctrl+Shift+X", "Ctrl+Shift+F11", "Ctrl+Alt+Shift+F11", "Ctrl+Alt+Shift+F12",
         ]);
         assert_eq!(screenshot_shortcut_candidates("Ctrl+Shift+X")[0], "Ctrl+Shift+X");
         for candidate in candidates {
@@ -750,14 +750,30 @@ fn get_shortcut_config(state: tauri::State<'_, ShortcutMap>) -> Result<HashMap<S
 // ─── 截图：优先使用随软件携带或已安装的 Flameshot ────────
 
 #[cfg(windows)]
-fn launch_screenshot() -> &'static str {
+fn flameshot_near_executable(current_exe: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(dir) = current_exe.parent() {
-            candidates.push(dir.join("flameshot").join("flameshot.exe"));
-            candidates.push(dir.join("flameshot.exe"));
+    if let Some(dir) = current_exe.parent() {
+        candidates.push(dir.join("flameshot").join("flameshot.exe"));
+        candidates.push(dir.join("flameshot.exe"));
+        // A moved EXE can still find an extracted portable folder nearby.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with("财务小秘书-flameshot-") { continue; }
+                let folder = entry.path();
+                candidates.push(folder.join("flameshot").join("flameshot.exe"));
+                candidates.push(folder.join(&name).join("flameshot").join("flameshot.exe"));
+            }
         }
     }
+    candidates
+}
+
+#[cfg(windows)]
+fn launch_screenshot() -> &'static str {
+    let mut candidates = std::env::current_exe()
+        .ok().map(|exe| flameshot_near_executable(&exe)).unwrap_or_default();
     for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(dir) = std::env::var_os(variable) {
             candidates.push(std::path::PathBuf::from(dir).join("Flameshot").join("bin").join("flameshot.exe"));
@@ -765,7 +781,7 @@ fn launch_screenshot() -> &'static str {
     }
     for executable in candidates {
         if executable.is_file() {
-            match Command::new(&executable).arg("gui").spawn() {
+            match Command::new(&executable).current_dir(executable.parent().unwrap()).arg("gui").spawn() {
                 Ok(_) => return "flameshot",
                 Err(error) => log::warn!("无法启动 Flameshot {}: {}", executable.display(), error),
             }
@@ -776,6 +792,30 @@ fn launch_screenshot() -> &'static str {
     }
     clipboard_win::trigger_native_screenshot();
     "native"
+}
+
+#[cfg(all(test, windows))]
+mod screenshot_path_tests {
+    use super::flameshot_near_executable;
+
+    #[test]
+    fn finds_extracted_companion_even_if_main_exe_was_moved() {
+        let root = std::env::temp_dir().join(format!("xiaomishu-screenshot-{}", uuid::Uuid::new_v4()));
+        let nested = root.join("财务小秘书-flameshot-test").join("财务小秘书-flameshot-test").join("flameshot");
+        std::fs::create_dir_all(&nested).unwrap();
+        let expected = nested.join("flameshot.exe");
+        let paths = flameshot_near_executable(&root.join("财务小秘书.exe"));
+        assert!(paths.contains(&expected));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn launch_screenshot_from_hotkey() {
+    thread::spawn(|| {
+        clipboard_win::wait_for_screenshot_keys_released();
+        launch_screenshot();
+    });
 }
 
 #[tauri::command]
@@ -1063,7 +1103,7 @@ pub fn run() {
                                 });
                             } else if screenshot_shortcut.as_deref() == Some(pressed.as_str()) {
                                 #[cfg(windows)]
-                                { launch_screenshot(); }
+                                { launch_screenshot_from_hotkey(); }
                             } else if clipboard_shortcut.as_deref() == Some(pressed.as_str()) {
                                 let app_clone = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {
@@ -1110,6 +1150,8 @@ pub fn run() {
 
             thread::spawn(move || {
                 let mut last_clipboard_key = String::new();
+                // An existing OS clipboard value is not a new copy on startup.
+                let mut last_sequence = clipboard_win::clipboard_sequence_number();
                 thread::sleep(Duration::from_millis(500));
                 loop {
                     // Windows 变化通知立即处理；通知失效时仍每 2 秒轮询一次。
@@ -1120,7 +1162,12 @@ pub fn run() {
                         }
                     }
 
-                    if focus_guard::PASTING.load(Ordering::SeqCst) {
+                    let sequence = clipboard_win::clipboard_sequence_number();
+                    if sequence != 0 && sequence == last_sequence { continue; }
+                    if focus_guard::PASTING.load(Ordering::SeqCst)
+                        || sequence != 0 && sequence == focus_guard::LAST_INTERNAL_CLIPBOARD_SEQUENCE.load(Ordering::SeqCst)
+                    {
+                        last_sequence = sequence;
                         continue;
                     }
 
@@ -1128,6 +1175,7 @@ pub fn run() {
                     #[cfg(windows)]
                     {
                         if let Some(files) = clipboard_win::get_clipboard_files() {
+                            if sequence != 0 && clipboard_win::clipboard_sequence_number() != sequence { continue; }
                             let fp = files.iter()
                                 .map(|f| f.path.clone())
                                 .collect::<Vec<_>>()
@@ -1143,8 +1191,9 @@ pub fn run() {
                                     files: Some(files),
                                 }) {
                                     last_clipboard_key = key;
+                                    last_sequence = sequence;
                                 }
-                            }
+                            } else { last_sequence = sequence; }
                             continue;
                         }
                     }
@@ -1166,6 +1215,7 @@ pub fn run() {
                             .to_string();
 
                         if !cleaned.is_empty() {
+                            if sequence != 0 && clipboard_win::clipboard_sequence_number() != sequence { continue; }
                             let key = format!("text:{cleaned}");
                             if last_clipboard_key != key {
                                 if record_clipboard_change(&handle, ClipboardPayload {
@@ -1174,13 +1224,15 @@ pub fn run() {
                                     files: None,
                                 }) {
                                     last_clipboard_key = key;
+                                    last_sequence = sequence;
                                 }
-                            }
+                            } else { last_sequence = sequence; }
                             continue;
                         }
                     }
 
                     if let Ok(image_data) = clipboard.get_image() {
+                        if sequence != 0 && clipboard_win::clipboard_sequence_number() != sequence { continue; }
                         let fp = format!("{}x{}-{:?}", image_data.width, image_data.height,
                             &image_data.bytes.iter().take(64).collect::<Vec<_>>());
                         let key = format!("image:{fp}");
@@ -1200,8 +1252,9 @@ pub fn run() {
                             };
                             if payload.is_some_and(|payload| record_clipboard_change(&handle, payload)) {
                                 last_clipboard_key = key;
+                                last_sequence = sequence;
                             }
-                        }
+                        } else { last_sequence = sequence; }
                         continue;
                     }
 
