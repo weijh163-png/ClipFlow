@@ -3,23 +3,28 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog"
 import { readFile } from "@tauri-apps/plugin-fs"
 import { open as openUrl } from "@tauri-apps/plugin-shell"
 import { Bold, Heading2, Image as ImageIcon, Italic, List, ListChecks, ListOrdered, Redo2, Undo2, X } from "lucide-react"
-import { NoteTaskDialog } from "@/components/note-task-dialog"
+import { NoteBatchDialog, type BatchPayload, type BatchResult } from "@/components/note-batch-dialog"
 import { createNoteTask, errorText, loadNoteTaskLinks, openNoteTask } from "@/lib/note-todo"
 import type { NoteTaskLink } from "@/lib/notes"
 import {
-  blockTitle, continuationOf, createBlock, formatReminderLabel,
-  itemKeysIn, isListItem, newItemKey, nextOrderedNumber, parseInline, parseNote, serializeNote,
-  type BlockKind, type NoteBlock,
+  buildNoteMenu, menuStateFor, rangeTaskIds, selectedTaskBlocks,
+  type NoteMenuAction, type NoteMenuState,
+} from "@/lib/note-menu"
+import {
+  blockTitle, continuationOf, createBlock, itemKeysIn, isListItem, newItemKey,
+  nextOrderedNumber, parseInline, parseNote, serializeNote, type BlockKind, type NoteBlock,
 } from "@/lib/note-markdown"
 
 type FocusTarget = { id: string; caret: number | "end" }
 
-interface MenuState { blockId: string; x: number; y: number }
-interface DialogState { blockId: string; existing?: NoteTaskLink }
+interface MenuState { blockId: string; x: number; y: number; image: boolean; state: NoteMenuState }
 
 /**
- * 便签正文编辑区：按行渲染 Markdown 块，勾选清单直接点击、回车续行，
- * 右键清单项可加入现有待办提醒。正文仍以 Markdown 文本保存。
+ * 便签正文编辑区。
+ *
+ * 右键菜单对照 PaperTodo @773a7cb 的 Note 菜单（格式 9 项 + 文本 3 项），
+ * 只在「格式」组末尾追加一个动态槽位：未选中清单任务时插入待办任务，
+ * 选中一项或多项时同一位置变成加入小秘书待办提醒。
  */
 export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensureSaved, onError, activeInputRef }: {
   content: string
@@ -33,14 +38,17 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
 }) {
   const [blocks, setBlocks] = useState<NoteBlock[]>(() => parseNote(content))
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
   const [menu, setMenu] = useState<MenuState | null>(null)
-  const [dialog, setDialog] = useState<DialogState | null>(null)
+  const [batch, setBatch] = useState<NoteBlock[] | null>(null)
   const [links, setLinks] = useState<Map<string, NoteTaskLink>>(new Map())
-  const [notice, setNotice] = useState<{ text: string; taskId: string } | null>(null)
+  const [notice, setNotice] = useState<{ text: string; taskId?: string } | null>(null)
 
   const serializedRef = useRef(content)
   const blocksRef = useRef(blocks)
   const editingIdRef = useRef<string | null>(null)
+  const selectedRef = useRef(selected)
+  const anchorRef = useRef<string | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const pendingFocus = useRef<FocusTarget | null>(null)
   const historyRef = useRef<string[]>([])
@@ -53,6 +61,9 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     serializedRef.current = content
     setBlocks(parseNote(content))
   }, [content])
+
+  const undoRef = useRef<() => void>(() => {})
+  const redoRef = useRef<() => void>(() => {})
 
   const commit = useCallback((next: NoteBlock[], immediate = false) => {
     const serialized = serializeNote(next)
@@ -86,19 +97,21 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     onChange(next, true)
   }, [onChange])
 
-  const undoRef = useRef(undo)
-  const redoRef = useRef(redo)
-
-  // 输入框事件之外的最新值：统一在渲染提交后同步，避免渲染期写 ref。
+  // 渲染提交后同步最新值，供事件回调使用（避免渲染期写 ref）
   useEffect(() => {
     blocksRef.current = blocks
     editingIdRef.current = editingId
+    selectedRef.current = selected
     undoRef.current = undo
     redoRef.current = redo
-  }, [blocks, editingId, undo, redo])
+  }, [blocks, editingId, selected, undo, redo])
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSelected(new Set())
+        anchorRef.current = null
+      }
       if (!(event.ctrlKey || event.metaKey)) return
       const target = event.target as HTMLElement | null
       const tag = target?.tagName
@@ -241,10 +254,9 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     return found >= 0 ? found : list.length - 1
   }
 
-  const applyKind = (kind: BlockKind) => {
+  const applyKind = (kind: BlockKind, targetId?: string) => {
     const list = blocksRef.current
-    const id = editingIdRef.current
-    const found = id ? list.findIndex(block => block.id === id) : -1
+    const found = targetId ? list.findIndex(block => block.id === targetId) : -1
     if (found < 0) {
       // 没有光标时：复用末尾空行，否则在末尾新建一条并聚焦
       const last = list[list.length - 1]
@@ -277,22 +289,125 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     startEdit(next[found].id, "end")
   }
 
-  const wrapInline = (marker: string) => {
-    const id = editingIdRef.current
+  /** 给指定块套行内标记；不在编辑态时包裹整段文字，避免菜单点了没反应。 */
+  const wrapInline = (marker: string, targetId?: string) => {
+    const id = targetId ?? editingIdRef.current
     if (!id) return
-    const element = inputFor(id)
     const block = blocksRef.current.find(item => item.id === id)
-    if (!element || !block) return
-    const start = element.selectionStart
-    const end = element.selectionEnd
-    const selected = block.text.slice(start, end)
-    const wrapped = selected.length > marker.length * 2 && selected.startsWith(marker) && selected.endsWith(marker)
+    if (!block) return
+    const element = editingIdRef.current === id ? inputFor(id) : null
+    const start = element ? element.selectionStart : 0
+    const end = element ? element.selectionEnd : block.text.length
+    const picked = block.text.slice(start, end)
+    const wrapped = picked.length > marker.length * 2 &&
+      picked.startsWith(marker) && picked.endsWith(marker)
     const text = wrapped
-      ? `${block.text.slice(0, start)}${selected.slice(marker.length, selected.length - marker.length)}${block.text.slice(end)}`
-      : `${block.text.slice(0, start)}${marker}${selected}${marker}${block.text.slice(end)}`
+      ? `${block.text.slice(0, start)}${picked.slice(marker.length, picked.length - marker.length)}${block.text.slice(end)}`
+      : `${block.text.slice(0, start)}${marker}${picked}${marker}${block.text.slice(end)}`
     snapshot()
     commit(blocksRef.current.map(item => item.id === id ? { ...item, text } : item))
-    startEdit(id, wrapped ? start : start + marker.length + selected.length)
+    startEdit(id, wrapped ? start : start + marker.length + picked.length)
+  }
+
+  /** 代码块：拆成 ``` / 内容 / ``` 三行，正文里是可移植的 Markdown。 */
+  const wrapCodeBlock = (targetId: string) => {
+    const list = blocksRef.current
+    const index = list.findIndex(block => block.id === targetId)
+    if (index < 0) return
+    const block = list[index]
+    const fenceOpen = createBlock("paragraph", "```")
+    const body = createBlock("paragraph", block.text)
+    const fenceClose = createBlock("paragraph", "```")
+    const next = [...list.slice(0, index), fenceOpen, body, fenceClose, ...list.slice(index + 1)]
+    snapshot()
+    commit(next)
+    startEdit(body.id, 0)
+  }
+
+  const insertLink = (targetId: string) => {
+    const block = blocksRef.current.find(item => item.id === targetId)
+    if (!block) return
+    const element = editingIdRef.current === targetId ? inputFor(targetId) : null
+    const start = element ? element.selectionStart : block.text.length
+    const end = element ? element.selectionEnd : block.text.length
+    const labelText = block.text.slice(start, end) || "链接文字"
+    const text = `${block.text.slice(0, start)}[${labelText}](https://)${block.text.slice(end)}`
+    snapshot()
+    commit(blocksRef.current.map(item => item.id === targetId ? { ...item, text } : item))
+    startEdit(targetId, start + labelText.length + 3)
+  }
+
+  const selectAllIn = (targetId: string) => {
+    const element = inputFor(targetId)
+    if (element) { element.focus(); element.select(); return }
+    // 阅读态下“全选”选中全部清单任务，便于批量加入待办
+    const ids = blocksRef.current.filter(block => block.kind === "task").map(block => block.id)
+    if (!ids.length) return
+    setSelected(new Set(ids))
+    anchorRef.current = ids[0]
+  }
+
+  const insertTaskAt = (targetId: string) => {
+    const list = blocksRef.current
+    const index = list.findIndex(block => block.id === targetId)
+    if (index < 0) return
+    const block = list[index]
+    if (block.kind === "blank" || (block.kind === "paragraph" && !block.text.trim())) {
+      const next = [...list]
+      next[index] = { ...block, kind: "task", checked: false }
+      snapshot()
+      commit(next)
+      startEdit(next[index].id, "end")
+      return
+    }
+    const element = editingIdRef.current === targetId ? inputFor(targetId) : null
+    const start = element ? element.selectionStart : block.text.length
+    const end = element ? element.selectionEnd : block.text.length
+    const task = { ...createBlock("task"), text: block.text.slice(end) }
+    const next = [...list]
+    next[index] = { ...block, text: block.text.slice(0, start) + block.text.slice(end) }
+    next.splice(index + 1, 0, task)
+    snapshot()
+    commit(next)
+    startEdit(task.id, 0)
+  }
+
+  const copyText = async (targetId: string) => {
+    const chosen = selectedTaskBlocks(blocksRef.current, selectedRef.current)
+    const block = blocksRef.current.find(item => item.id === targetId)
+    const value = chosen.length
+      ? chosen.map(item => blockTitle(item)).join("\n")
+      : block ? blockTitle(block) : ""
+    if (!value) return
+    await navigator.clipboard.writeText(value).catch(error => onError(errorText(error)))
+  }
+
+  const pasteInto = async (targetId: string) => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (!text) return
+      const list = blocksRef.current
+      const index = list.findIndex(block => block.id === targetId)
+      if (index < 0) return
+      const element = editingIdRef.current === targetId ? inputFor(targetId) : null
+      if (element && !text.includes("\n")) {
+        const start = element.selectionStart
+        const end = element.selectionEnd
+        const block = list[index]
+        const nextText = block.text.slice(0, start) + text + block.text.slice(end)
+        snapshot()
+        commit(list.map(item => item.id === targetId ? { ...item, text: nextText } : item))
+        startEdit(targetId, start + text.length)
+        return
+      }
+      const pasted = parseNote(text.replace(/\r\n/g, "\n"))
+      const next = [...list]
+      next.splice(index + 1, 0, ...pasted)
+      snapshot()
+      commit(next, true)
+    } catch (error) {
+      onError(`读取剪贴板失败，请用 Ctrl+V 粘贴：${errorText(error)}`)
+    }
   }
 
   const insertImage = useCallback((src: string, alt: string) => {
@@ -343,73 +458,154 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     snapshot()
     commit(next, true)
   }
+
+  const selectRow = (event: React.MouseEvent, block: NoteBlock) => {
+    if (block.kind !== "task") {
+      setSelected(new Set())
+      anchorRef.current = null
+      return
+    }
+    if (event.shiftKey && anchorRef.current) {
+      setSelected(new Set(rangeTaskIds(blocksRef.current, anchorRef.current, block.id)))
+      return
+    }
+    setSelected(previous => {
+      const next = new Set(previous)
+      if (next.has(block.id)) next.delete(block.id)
+      else next.add(block.id)
+      return next
+    })
+    anchorRef.current = block.id
+  }
+
   const openMenu = (event: React.MouseEvent, block: NoteBlock) => {
-    if (block.kind === "blank") return
     event.preventDefault()
-    const width = 200
-    const height = 132
+    const state = menuStateFor(blocksRef.current, selectedRef.current, block.id)
+    const image = block.kind === "image"
+    const height = image ? 64 : 13 * 23 + 2 * 20 + 9 + 8
     setMenu({
       blockId: block.id,
-      x: Math.max(4, Math.min(event.clientX, window.innerWidth - width)),
-      y: Math.max(4, Math.min(event.clientY, window.innerHeight - height)),
+      x: Math.max(4, Math.min(event.clientX, window.innerWidth - 208)),
+      y: Math.max(4, Math.min(event.clientY, Math.max(4, window.innerHeight - height))),
+      image,
+      state,
     })
-    if (block.kind !== "image") void refreshLinks()
+    if (!image) void refreshLinks()
+  }
+
+  const openBatch = () => {
+    const tasks = selectedTaskBlocks(blocksRef.current, selectedRef.current)
+    if (!tasks.length) return
+    setBatch(tasks)
   }
 
   const removeBlock = (block: NoteBlock) => {
     const list = blocksRef.current
+    if (list.length <= 1) return
     snapshot()
-    const next = list.length <= 1 ? [createBlock("paragraph")] : list.filter(item => item.id !== block.id)
-    commit(next, true)
+    commit(list.filter(item => item.id !== block.id), true)
     setMenu(null)
   }
 
-  const openTaskDialog = (block: NoteBlock, existing?: NoteTaskLink) => {
-    setMenu(null)
-    setDialog({ blockId: block.id, existing })
+  const copyImage = async (block: NoteBlock) => {
+    const src = block.src ?? ""
+    try {
+      const blob = await (await fetch(src)).blob()
+      await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })])
+    } catch {
+      onError("当前环境不支持直接复制图片，可先删除再重新插入")
+    }
   }
 
-  const submitTask = async (title: string, time: Date, allowDuplicate: boolean) => {
-    const state = dialog
-    const block = state ? blocksRef.current.find(item => item.id === state.blockId) : undefined
-    if (!block) throw new Error("清单项已不存在，请重新选择")
-    let marker = block.marker
-    if (!marker) {
-      marker = newItemKey()
+  const submitBatch = async (payload: BatchPayload[]): Promise<BatchResult[]> => {
+    const list = blocksRef.current
+    const markerById = new Map<string, string>()
+    let next = list
+    for (const row of payload) {
+      const block = next.find(item => item.id === row.key)
+      if (!block) continue
+      let marker = block.marker
+      if (!marker) {
+        marker = newItemKey()
+        next = next.map(item => item.id === block.id ? { ...item, marker } : item)
+      }
+      markerById.set(row.key, marker)
+    }
+    if (next !== list) {
       snapshot()
-      commit(blocksRef.current.map(item => item.id === block.id ? { ...item, marker } : item), true)
+      commit(next, true)
     }
     await ensureSaved()
-    const task = await createNoteTask({ noteId, noteTitle, itemKey: marker, title, time, allowDuplicate })
-    setLinks(previous => new Map(previous).set(marker as string, {
-      note_id: noteId, item_key: marker as string, task_id: task.id, title: task.title, created_at: Date.now(),
-    }))
-    setNotice({ text: `已加入待办：${task.title} · ${formatReminderLabel(time)}`, taskId: task.id })
-    setDialog(null)
+
+    const results: BatchResult[] = []
+    for (const row of payload) {
+      const marker = markerById.get(row.key)
+      if (!marker) {
+        results.push({ key: row.key, ok: false, error: "清单项已不存在，请重新选择" })
+        continue
+      }
+      try {
+        const task = await createNoteTask({
+          noteId, noteTitle, itemKey: marker, title: row.title, time: row.time, allowDuplicate: row.allowDuplicate,
+        })
+        setLinks(previous => new Map(previous).set(marker as string, {
+          note_id: noteId, item_key: marker as string, task_id: task.id, title: task.title, created_at: Date.now(),
+        }))
+        results.push({ key: row.key, ok: true, taskId: task.id })
+      } catch (error) {
+        results.push({ key: row.key, ok: false, error: errorText(error) })
+      }
+    }
+    return results
+  }
+
+  const runAction = (action: NoteMenuAction) => {
+    const current = menu
+    setMenu(null)
+    if (!current) return
+    switch (action) {
+      case "bold": wrapInline("**", current.blockId); break
+      case "italic": wrapInline("*", current.blockId); break
+      case "strike": wrapInline("~~", current.blockId); break
+      case "heading": applyKind("heading", current.blockId); break
+      case "quote": applyKind("quote", current.blockId); break
+      case "list": applyKind("bullet", current.blockId); break
+      case "code": wrapCodeBlock(current.blockId); break
+      case "link": insertLink(current.blockId); break
+      case "image": void pickImage(); break
+      case "insertTask": insertTaskAt(current.blockId); break
+      case "addTodo": openBatch(); break
+      case "copy": void copyText(current.blockId); break
+      case "paste": void pasteInto(current.blockId); break
+      case "selectAll": selectAllIn(current.blockId); break
+    }
   }
 
   const menuBlock = menu ? blocks.find(block => block.id === menu.blockId) : null
-  const menuLink = menuBlock?.marker ? links.get(menuBlock.marker) : undefined
-  const dialogBlock = dialog ? blocks.find(block => block.id === dialog.blockId) : null
-  const activeBlock = editingId ? blocks.find(block => block.id === editingId) : undefined
+  const batchItems = batch ? batch.map(block => {
+    const link = block.marker ? links.get(block.marker) : undefined
+    return {
+      key: block.id,
+      title: blockTitle(block),
+      linked: link ? { taskId: link.task_id, title: link.title } : undefined,
+    }
+  }) : []
+  const editingKind = editingId ? blocks.find(block => block.id === editingId)?.kind ?? null : null
 
   return <div className="note-body-wrap flex min-h-0 flex-1 flex-col">
-    <div className="note-toolbar" role="toolbar" aria-label="插入与格式">
-      <button type="button" className={`note-tool ${activeBlock?.kind === "bullet" ? "is-on" : ""}`} title="项目列表"
-        aria-label="插入项目列表" aria-pressed={activeBlock?.kind === "bullet"}
-        onMouseDown={event => event.preventDefault()} onClick={() => applyKind("bullet")}><List className="h-3.5 w-3.5" /></button>
-      <button type="button" className={`note-tool ${activeBlock?.kind === "ordered" ? "is-on" : ""}`} title="编号列表"
-        aria-label="插入编号列表" aria-pressed={activeBlock?.kind === "ordered"}
-        onMouseDown={event => event.preventDefault()} onClick={() => applyKind("ordered")}><ListOrdered className="h-3.5 w-3.5" /></button>
-      <button type="button" className={`note-tool note-tool-wide ${activeBlock?.kind === "task" ? "is-on" : ""}`} title="插入勾选清单：点击方框即可勾选"
-        aria-label="插入勾选清单" aria-pressed={activeBlock?.kind === "task"}
-        onMouseDown={event => event.preventDefault()} onClick={() => applyKind("task")}>
+    {/* 桌面独立纸片不显示格式工具栏，也不预留高度；主界面编辑器保留完整工具栏 */}
+    {!floating && <div className="note-toolbar" role="toolbar" aria-label="插入与格式">
+      <button type="button" className={`note-tool ${editingKind === "bullet" ? "is-on" : ""}`} title="项目列表"
+        aria-label="插入项目列表" onMouseDown={event => event.preventDefault()} onClick={() => applyKind("bullet")}><List className="h-3.5 w-3.5" /></button>
+      <button type="button" className={`note-tool ${editingKind === "ordered" ? "is-on" : ""}`} title="编号列表"
+        aria-label="插入编号列表" onMouseDown={event => event.preventDefault()} onClick={() => applyKind("ordered")}><ListOrdered className="h-3.5 w-3.5" /></button>
+      <button type="button" className={`note-tool note-tool-wide ${editingKind === "task" ? "is-on" : ""}`} title="插入勾选清单：点击方框即可勾选"
+        aria-label="插入勾选清单" onMouseDown={event => event.preventDefault()} onClick={() => applyKind("task")}>
         <ListChecks className="h-3.5 w-3.5" /><span className="note-tool-text">清单</span>
       </button>
       <span className="note-tool-divider" aria-hidden="true" />
-      <button type="button" className={`note-tool ${activeBlock?.kind === "heading" ? "is-on" : ""}`} title="标题"
-        aria-label="设为标题" aria-pressed={activeBlock?.kind === "heading"}
-        onMouseDown={event => event.preventDefault()} onClick={() => applyKind("heading")}><Heading2 className="h-3.5 w-3.5" /></button>
+      <button type="button" className={`note-tool ${editingKind === "heading" ? "is-on" : ""}`} title="标题"
+        aria-label="设为标题" onMouseDown={event => event.preventDefault()} onClick={() => applyKind("heading")}><Heading2 className="h-3.5 w-3.5" /></button>
       <button type="button" className="note-tool" title="加粗" aria-label="加粗"
         onMouseDown={event => event.preventDefault()} onClick={() => wrapInline("**")}><Bold className="h-3.5 w-3.5" /></button>
       <button type="button" className="note-tool" title="斜体" aria-label="斜体"
@@ -421,13 +617,20 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
         onMouseDown={event => event.preventDefault()} onClick={undo}><Undo2 className="h-3.5 w-3.5" /></button>
       <button type="button" className="note-tool" title="重做" aria-label="重做"
         onMouseDown={event => event.preventDefault()} onClick={redo}><Redo2 className="h-3.5 w-3.5" /></button>
-    </div>
+    </div>}
     <div ref={bodyRef} className={`note-body min-h-0 flex-1 overflow-y-auto ${floating ? "note-body-floating" : ""}`}>
       {blocks.map((block, index) => <div key={block.id}
-        className={`note-block note-block-${block.kind} ${block.checked ? "is-checked" : ""}`}
+        className={`note-block note-block-${block.kind} ${block.checked ? "is-checked" : ""} ${selected.has(block.id) ? "is-selected" : ""}`}
         data-kind={block.kind}
         onContextMenu={event => openMenu(event, block)}
-        onClick={() => { if (block.kind !== "image" && editingId !== block.id) startEdit(block.id, "end") }}>
+        onClick={event => {
+          if (block.kind === "image") return
+          const target = event.target as HTMLElement
+          if (target.tagName === "TEXTAREA" || target.tagName === "INPUT") return
+          if (event.ctrlKey || event.metaKey || event.shiftKey) { selectRow(event, block); return }
+          if (selectedRef.current.size) { setSelected(new Set()); anchorRef.current = null }
+          if (editingId !== block.id) startEdit(block.id, "end")
+        }}>
         {block.kind === "task" && <input type="checkbox" className="note-check" checked={block.checked}
           aria-label={block.checked ? "标记为未完成" : "标记为已完成"}
           onChange={() => toggleTask(block)} onClick={event => event.stopPropagation()} />}
@@ -451,29 +654,32 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     </div>
     {notice && <div className="note-notice" role="status">
       <span className="min-w-0 flex-1 truncate">{notice.text}</span>
-      <button type="button" className="note-notice-action" onClick={() => void openNoteTask(notice.taskId)}>查看</button>
+      {notice.taskId && <button type="button" className="note-notice-action" onClick={() => void openNoteTask(notice.taskId as string)}>查看</button>}
       <button type="button" className="note-notice-close" aria-label="关闭提示" onClick={() => setNotice(null)}><X className="h-3 w-3" /></button>
     </div>}
     {menu && menuBlock && <div ref={menuRef} className="note-menu" role="menu" style={{ left: menu.x, top: menu.y }}>
-      {menuBlock.kind === "image"
-        ? <button type="button" role="menuitem" className="note-menu-item" onClick={() => removeBlock(menuBlock)}>删除图片</button>
-        : menuLink
-          ? <>
-              <button type="button" role="menuitem" className="note-menu-item"
-                onClick={() => { void openNoteTask(menuLink.task_id).catch(error => onError(errorText(error))); setMenu(null) }}>查看关联待办</button>
-              <button type="button" role="menuitem" className="note-menu-item"
-                onClick={() => openTaskDialog(menuBlock, menuLink)}>再次添加待办提醒</button>
-              <p className="note-menu-hint">已添加过提醒</p>
-            </>
-          : <button type="button" role="menuitem" className="note-menu-item"
-              onClick={() => openTaskDialog(menuBlock)}>加入财务小秘书待办提醒</button>}
+      {menu.image
+        ? <>
+            <button type="button" role="menuitem" className="note-menu-item"
+              onClick={() => { void copyImage(menuBlock); setMenu(null) }}>复制图片</button>
+            <button type="button" role="menuitem" className="note-menu-item is-danger" onClick={() => removeBlock(menuBlock)}>删除图片引用</button>
+          </>
+        : buildNoteMenu(menu.state).map((entry, index) => {
+            if (entry.kind === "header") return <div key={index} className="note-menu-header">{entry.label}</div>
+            if (entry.kind === "separator") return <div key={index} className="note-menu-sep" role="separator" />
+            return <button key={index} type="button" role="menuitem" className={`note-menu-item ${entry.dynamic ? "is-dynamic" : ""}`}
+              onClick={() => runAction(entry.action as NoteMenuAction)}>{entry.label}</button>
+          })}
     </div>}
-    {dialog && dialogBlock && <NoteTaskDialog
-      defaultTitle={blockTitle(dialogBlock)}
-      existingTitle={dialog.existing?.title}
-      floating={floating}
-      onCancel={() => setDialog(null)}
-      onSubmit={submitTask} />}
+    {batch && <NoteBatchDialog items={batchItems} floating={floating}
+      onCancel={() => setBatch(null)}
+      onSubmit={submitBatch}
+      onOpenTask={taskId => { void openNoteTask(taskId).catch(error => onError(errorText(error))) }}
+      onCreated={count => {
+        setBatch(null)
+        setSelected(new Set())
+        setNotice({ text: `已加入 ${count} 条待办提醒` })
+      }} />}
   </div>
 }
 
@@ -490,6 +696,7 @@ function renderInline(text: string) {
   return parseInline(text).map((token, index) => {
     if (token.kind === "bold") return <strong key={index}>{token.text}</strong>
     if (token.kind === "italic") return <em key={index}>{token.text}</em>
+    if (token.kind === "strike") return <s key={index}>{token.text}</s>
     if (token.kind === "code") return <code key={index} className="note-code">{token.text}</code>
     if (token.kind === "link") {
       if (!/^https?:\/\//i.test(token.href)) return <span key={index}>{token.text}</span>

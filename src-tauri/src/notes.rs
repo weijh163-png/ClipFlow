@@ -397,7 +397,112 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub async fn open_window(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+/// 屏幕工作区：x, y, 宽, 高, 缩放比。
+type WorkArea = (i32, i32, i32, i32, f64);
+
+fn monitor_work_area(app: &tauri::AppHandle, point: (f64, f64)) -> Option<WorkArea> {
+    let monitors = app.available_monitors().ok()?;
+    let monitor = monitors.into_iter().find(|m| {
+        let p = m.position();
+        let s = m.size();
+        point.0 >= p.x as f64 && point.0 < (p.x + s.width as i32) as f64
+            && point.1 >= p.y as f64 && point.1 < (p.y + s.height as i32) as f64
+    })?;
+    let area = monitor.work_area();
+    Some((area.position.x, area.position.y, area.size.width as i32, area.size.height as i32,
+        monitor.scale_factor()))
+}
+
+/// 与已有便签窗口错开：PaperTodo 用 40 边距、22 步长、被占满后回卷一次。
+fn nudge_point(mut x: i32, mut y: i32, w: i32, h: i32, area: WorkArea, others: &[(i32, i32)]) -> (i32, i32) {
+    let (ax, ay, aw, ah, scale) = area;
+    let margin = (40.0 * scale).round() as i32;
+    let step = (22.0 * scale).round().max(1.0) as i32;
+    let min_x = ax + margin;
+    let max_x = (ax + aw - w - margin).max(min_x);
+    let min_y = ay + margin;
+    let max_y = (ay + ah - h - margin).max(min_y);
+    let occupied = |x: i32, y: i32| others.iter().any(|(ox, oy)| (x - ox).abs() < 5 && (y - oy).abs() < 5);
+    let mut wrapped = false;
+    let mut attempts = 0;
+    while occupied(x, y) && attempts <= others.len() {
+        x += step;
+        y += step;
+        if x > max_x || y > max_y {
+            if wrapped { break; }
+            wrapped = true;
+            x = min_x;
+            y = min_y;
+        }
+        attempts += 1;
+    }
+    (x, y)
+}
+
+fn nudge_away_from_notes(app: &tauri::AppHandle, skip: &str, x: i32, y: i32,
+    w: i32, h: i32, area: WorkArea) -> (i32, i32) {
+    let skip_label = format!("note-{skip}");
+    let others: Vec<(i32, i32)> = app.webview_windows().into_iter()
+        .filter(|(label, _)| label.starts_with("note-") && label != &skip_label)
+        .filter_map(|(_, window)| window.outer_position().ok().map(|p| (p.x, p.y)))
+        .collect();
+    nudge_point(x, y, w, h, area, &others)
+}
+
+/// 新建便签的位置：优先沿用已保存位置；从另一张便签新建时偏移 30；
+/// 其余情况按 PaperTodo 的光标居中规则（8 像素边距）再避让已有窗口。
+fn planned_position(app: &tauri::AppHandle, id: &str, note: &Note, width: u32, height: u32,
+    from: Option<&str>) -> Option<(i32, i32)> {
+    if let (Some(x), Some(y)) = (note.x, note.y) {
+        let visible = app.available_monitors().unwrap_or_default().iter().any(|m| {
+            let p = m.position();
+            let s = m.size();
+            x + 80 > p.x && y + 60 > p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
+        });
+        if visible { return Some((x, y)); }
+    }
+
+    let (mut x, mut y, mut scale_hint) = (None, None, 1.0);
+    if let Some(source_id) = from {
+        if let Some(source) = app.get_webview_window(&format!("note-{source_id}")) {
+            if let (Ok(position), Ok(scale)) = (source.outer_position(), source.scale_factor()) {
+                let step = (30.0 * scale).round() as i32;
+                x = Some(position.x + step);
+                y = Some(position.y + step);
+                scale_hint = scale;
+            }
+        }
+    }
+
+    let (x, y) = match (x, y) {
+        (Some(x), Some(y)) => (x, y),
+        _ => {
+            let cursor = app.cursor_position().ok()?;
+            let (ax, ay, aw, ah, scale) = monitor_work_area(app, (cursor.x, cursor.y))?;
+            let w = (width as f64 * scale).round() as i32;
+            let h = (height as f64 * scale).round() as i32;
+            let margin = (8.0 * scale).round() as i32;
+            let min_x = ax + margin;
+            let max_x = (ax + aw - w - margin).max(min_x);
+            let min_y = ay + margin;
+            let max_y = (ay + ah - h - margin).max(min_y);
+            scale_hint = scale;
+            (
+                ((cursor.x - w as f64 / 2.0).round() as i32).clamp(min_x, max_x),
+                ((cursor.y - h as f64 / 2.0).round() as i32).clamp(min_y, max_y),
+            )
+        }
+    };
+
+    let area = monitor_work_area(app, (x as f64, y as f64))
+        .or_else(|| monitor_work_area(app, (0.0, 0.0)))
+        .unwrap_or((0, 0, 1920, 1080, scale_hint));
+    let w = (width as f64 * area.4).round() as i32;
+    let h = (height as f64 * area.4).round() as i32;
+    Some(nudge_away_from_notes(app, id, x, y, w, h, area))
+}
+
+pub async fn open_window(app: &tauri::AppHandle, id: &str, from: Option<&str>) -> Result<(), String> {
     if !valid_id(id) { return Err("便签标识无效".into()); }
     if is_collapsed(app, id) {
         notes_set_hover_collapsed(app.clone(), id.to_owned(), false).await?;
@@ -405,6 +510,10 @@ pub async fn open_window(app: &tauri::AppHandle, id: &str) -> Result<(), String>
     let conn = open_db(app)?;
     let note = load(&conn, id)?;
     drop(conn);
+    // 新建便签的落点按 PaperTodo 规则计算：已保存位置 → 源窗口 +30 → 光标居中 + 避让
+    let width = note.width.unwrap_or(320).clamp(240, 900);
+    let height = note.height.unwrap_or(360).clamp(180, 900);
+    let placement = planned_position(app, id, &note, width, height, from);
     // Adapted from ikohnt/Sticky-Note: schedule WebView2 creation on the
     // event loop; a synchronous command can leave the new window blank.
     let handle = app.clone();
@@ -418,8 +527,6 @@ pub async fn open_window(app: &tauri::AppHandle, id: &str) -> Result<(), String>
                 window.set_focus().map_err(|e| e.to_string())?;
                 return Ok(());
             }
-            let width = note.width.unwrap_or(320).clamp(240, 900);
-            let height = note.height.unwrap_or(260).clamp(180, 900);
             let window = tauri::WebviewWindowBuilder::new(&handle, label,
                 tauri::WebviewUrl::App(format!("note.html?id={note_id}").into()))
                 .title(if note.title.trim().is_empty() { "便签" } else { &note.title })
@@ -427,12 +534,8 @@ pub async fn open_window(app: &tauri::AppHandle, id: &str) -> Result<(), String>
                 .min_inner_size(240.0, 180.0).center().decorations(false)
                 .resizable(true).skip_taskbar(true).always_on_top(note.pinned)
                 .build().map_err(|e| format!("打开便签失败：{e}"))?;
-            if let (Some(x), Some(y)) = (note.x, note.y) {
-                let fits = window.available_monitors().unwrap_or_default().iter().any(|m| {
-                    let p = m.position(); let s = m.size();
-                    x + 80 > p.x && y + 60 > p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
-                });
-                if fits { window.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?; }
+            if let Some((x, y)) = placement {
+                window.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
             }
             Ok(())
         })();
@@ -446,7 +549,9 @@ pub async fn open_window(app: &tauri::AppHandle, id: &str) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn notes_open_window(app: tauri::AppHandle, id: String) -> Result<(), String> { open_window(&app, &id).await }
+pub async fn notes_open_window(app: tauri::AppHandle, id: String, from: Option<String>) -> Result<(), String> {
+    open_window(&app, &id, from.as_deref()).await
+}
 
 #[tauri::command]
 pub async fn notes_set_hover_collapsed(app: tauri::AppHandle, id: String, collapsed: bool) -> Result<bool, String> {
@@ -549,7 +654,7 @@ pub async fn restore_detached(app: &tauri::AppHandle) {
         Ok(ids)
     })().unwrap_or_default();
     for id in ids {
-        if let Err(error) = open_window(app, &id).await { log::warn!("恢复便签 {id} 失败：{error}"); }
+        if let Err(error) = open_window(app, &id, None).await { log::warn!("恢复便签 {id} 失败：{error}"); }
     }
 }
 
@@ -669,6 +774,19 @@ mod tests {
         assert_eq!(saved.created_at, 101);
         assert_eq!(saved.updated_at, 101);
         assert!(persist_note_update(&conn, &draft, 102).is_err());
+    }
+
+    #[test]
+    fn new_note_avoids_existing_notes_with_paper_todo_offsets() {
+        let area: WorkArea = (0, 0, 1920, 1080, 1.0);
+        // 没有重叠时不动
+        assert_eq!(nudge_point(400, 300, 320, 360, area, &[]), (400, 300));
+        // 与已有窗口重合时按 22 像素逐次错开
+        assert_eq!(nudge_point(400, 300, 320, 360, area, &[(400, 300)]), (422, 322));
+        assert_eq!(nudge_point(400, 300, 320, 360, area, &[(400, 300), (422, 322)]), (444, 344));
+        // 到边界回卷到 40 像素边距内一次
+        let wrapped = nudge_point(1540, 660, 320, 360, area, &[(1540, 660)]);
+        assert_eq!(wrapped, (40, 40));
     }
 
     #[test]

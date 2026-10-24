@@ -127,7 +127,7 @@ export default function NoteApp() {
             style={{ backgroundColor: choice.dot }}
             onClick={() => { if (note) void setNoteColor(note.id, color).then(setNote).catch(e => setError(String(e))) }} />)}
         <button className="note-window-action" title="新建便签" aria-label="新建便签"
-          onClick={() => void createNote().then(created => openNoteWindow(created.id)).catch(e => setError(String(e)))}><Plus className="h-3.5 w-3.5" /></button>
+          onClick={() => void createNote().then(created => openNoteWindow(created.id, id)).catch(e => setError(String(e)))}><Plus className="h-3.5 w-3.5" /></button>
         <button className="note-window-action" title={note?.pinned ? "取消置顶" : "置顶便签"} aria-label={note?.pinned ? "取消置顶" : "置顶便签"}
           onClick={() => { if (note) void setNoteOptions(note.id, !note.pinned, note.auto_hide).then(setNote).catch(e => setError(String(e))) }}>
           {note?.pinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}</button>

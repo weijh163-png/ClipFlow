@@ -88,13 +88,51 @@
   border-radius: 8px; background: #fff; color: #2b2b2b;
   border: 1px solid rgba(0, 0, 0, .12);
   box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  max-height: calc(100vh - 8px); overflow-y: auto;
 }
+.note-menu-header {
+  padding: 3px 8px 2px; font-size: 10px; letter-spacing: .04em;
+  color: #9a9a9a; user-select: none;
+}
+.note-menu-sep { height: 1px; margin: 4px 2px; background: rgba(0, 0, 0, .09); }
 .note-menu-item {
-  display: block; width: 100%; padding: 6px 8px; border-radius: 5px;
+  display: block; width: 100%; padding: 5px 8px; border-radius: 5px;
   text-align: left; font-size: 12px; cursor: pointer; color: inherit;
 }
 .note-menu-item:hover { background: rgba(0, 0, 0, .06); }
+.note-menu-item.is-dynamic { font-weight: 600; }
+.note-menu-item.is-danger { color: #b3261e; }
 .note-menu-hint { padding: 2px 8px 4px; font-size: 11px; color: #9a6a1f; }
+.note-block.is-selected {
+  background: color-mix(in srgb, currentColor 13%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, currentColor 55%, transparent);
+}
+
+/* 批量加入待办确认窗 */
+.note-batch { max-width: 320px; }
+.note-dialog-count { font-size: 11px; color: #666; margin-bottom: 6px; }
+.note-batch-rows { max-height: 42vh; overflow-y: auto; margin-bottom: 6px; }
+.note-batch-row {
+  display: flex; align-items: flex-start; gap: 6px;
+  padding: 4px 0; border-bottom: 1px solid rgba(0, 0, 0, .06);
+}
+.note-batch-row > input { margin-top: 6px; accent-color: #b8862b; }
+.note-batch-main { flex: 1; min-width: 0; }
+.note-batch-main > input {
+  width: 100%; height: 24px; padding: 0 6px; font-size: 12px;
+  color: #2b2b2b; background: #fff; border: 1px solid #dcdcdc; border-radius: 5px; outline: none;
+}
+.note-batch-main > input:focus { border-color: #c08a2a; }
+.note-batch-linked {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-top: 3px; font-size: 10px; color: #a15c00;
+}
+.note-batch-link { text-decoration: underline; text-underline-offset: 2px; color: #8a5a00; }
+.note-batch-warn { color: #b3261e; }
+.note-batch-error { margin-top: 2px; font-size: 10px; color: #b3261e; }
+.note-batch-state { flex-shrink: 0; padding-top: 5px; font-size: 10px; color: #888; }
+.note-batch-state.is-done { color: #1f6b3a; }
+.note-batch-state.is-failed { color: #b3261e; }
 
 /* 加入待办后的轻提示 */
 .note-notice {

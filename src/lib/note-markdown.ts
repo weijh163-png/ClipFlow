@@ -201,10 +201,11 @@ export type InlineToken =
   | { kind: "text"; text: string }
   | { kind: "bold"; text: string }
   | { kind: "italic"; text: string }
+  | { kind: "strike"; text: string }
   | { kind: "code"; text: string }
   | { kind: "link"; text: string; href: string }
 
-const INLINE = /\*\*([^*]+)\*\*|\*([^*\n]+)\*|`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)/g
+const INLINE = /\*\*([^*]+)\*\*|\*([^*\n]+)\*|~~([^~]+)~~|`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)/g
 
 /** 仅用于展示的轻量行内 Markdown，不改动正文。 */
 export function parseInline(text: string): InlineToken[] {
@@ -215,8 +216,9 @@ export function parseInline(text: string): InlineToken[] {
     if (match.index > cursor) tokens.push({ kind: "text", text: text.slice(cursor, match.index) })
     if (match[1] !== undefined) tokens.push({ kind: "bold", text: match[1] })
     else if (match[2] !== undefined) tokens.push({ kind: "italic", text: match[2] })
-    else if (match[3] !== undefined) tokens.push({ kind: "code", text: match[3] })
-    else tokens.push({ kind: "link", text: match[4], href: match[5] })
+    else if (match[3] !== undefined) tokens.push({ kind: "strike", text: match[3] })
+    else if (match[4] !== undefined) tokens.push({ kind: "code", text: match[4] })
+    else tokens.push({ kind: "link", text: match[5], href: match[6] })
     cursor = match.index + match[0].length
   }
   if (cursor < text.length) tokens.push({ kind: "text", text: text.slice(cursor) })

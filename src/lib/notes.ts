@@ -37,7 +37,8 @@ export const setNoteColor = (id: string, color: NoteColor) =>
   invoke<Note>("notes_set_color", { id, color })
 export const setNoteOpacity = (id: string, opacity: number) =>
   invoke<Note>("notes_set_opacity", { id, opacity })
-export const openNoteWindow = (id: string) => invoke<void>("notes_open_window", { id })
+export const openNoteWindow = (id: string, from?: string) =>
+  invoke<void>("notes_open_window", { id, from: from ?? null })
 
 export const NOTE_COLORS = {
   yellow: { label: "奶油黄", paper: "#fff8dd", ink: "#423a26", dot: "#e4bc6d" },
