@@ -24,6 +24,7 @@ export default function AiReplyApp() {
   const [showHow, setShowHow] = useState(false)
   const [consent, setConsent] = useState(() => localStorage.getItem("ai-reply-consent") === "1")
   const [sourceOpen, setSourceOpen] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
   const requestId = useRef(0)
   const noteMode = payload?.source === "note"
   const noteAction = payload?.action ?? "note_key_points"
@@ -49,12 +50,25 @@ export default function AiReplyApp() {
   }, [text, target, noteMode, noteAction])
 
   const load = useCallback(async () => {
-    const value = await invoke<Payload | null>("ai_reply_payload").catch(() => null)
-    if (!value) return
-    setPayload(value)
-    setText(value.text)
-    setResult(null); setNoteResult(null); setError("")
-    setTarget("")
+    // 偶发竞态：窗口可能在 payload 写入前完成加载，重试几次再判定失败
+    let lastError = ""
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const value = await invoke<Payload | null>("ai_reply_payload").catch(error => { lastError = String(error); return null })
+      if (value) {
+        setPayload(value)
+        setText(value.text)
+        setResult(null); setNoteResult(null); setError(""); setTarget("")
+        setLoadFailed(false)
+        return
+      }
+      await new Promise(resolve => window.setTimeout(resolve, 250))
+    }
+    setLoadFailed(true)
+    try {
+      const { writeTextFile } = await import("@tauri-apps/plugin-fs")
+      const { appDataDir } = await import("@tauri-apps/api/path")
+      await writeTextFile(`${await appDataDir()}ai-reply-error.log`, `[${new Date().toISOString()}] ai_reply_payload 连续 5 次返回空；最后一次错误：${lastError || "（返回 null，无错误）"}\n`, { append: true })
+    } catch { /* 忽略诊断日志失败 */ }
   }, [])
 
   useEffect(() => {
@@ -83,7 +97,13 @@ export default function AiReplyApp() {
 
   const acceptConsent = () => { localStorage.setItem("ai-reply-consent", "1"); setConsent(true) }
 
-  if (!payload) return <div className="h-screen w-screen bg-background" />
+  if (!payload) return <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-background p-6 text-center text-xs text-muted-foreground">
+    <p>{loadFailed ? "没能读取到要处理的文字。" : "正在打开…"}</p>
+    <div className="flex gap-2">
+      <button className="rounded-md border border-border px-3 py-1" onClick={() => void load()}>重试</button>
+      <button className="rounded-md border border-border px-3 py-1" onClick={close}>关闭</button>
+    </div>
+  </div>
 
   if (!consent) return <div className="flex h-screen w-screen flex-col bg-background text-foreground">
     <header data-tauri-drag-region className="flex h-9 shrink-0 items-center justify-between border-b border-border/60 px-3">

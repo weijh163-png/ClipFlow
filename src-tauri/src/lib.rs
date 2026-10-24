@@ -34,7 +34,7 @@ mod format_adapter;
 mod knowledge_graph;
 mod batch_print;
 mod light_screenshot;
-mod decision_council;
+pub mod decision_council;
 use reconciliation::run_recon;
 use focus_guard::{register_clipboard_popup_hwnd, register_radial_hwnd, show_clipboard_popup_window};
 
@@ -487,7 +487,7 @@ fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String
         let _ = app.emit("ai-reply-payload", ());
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(&app, "ai-reply", tauri::WebviewUrl::App("ai-reply.html".into()))
+    tauri::WebviewWindowBuilder::new(&app, "ai-reply", tauri::WebviewUrl::App("index.html?window=ai-reply".into()))
         .title("AI 回复")
         .inner_size(500.0, 680.0).min_inner_size(360.0, 440.0)
         .decorations(false).center()
@@ -911,6 +911,8 @@ pub fn run() {
             // AI 决策委员会（独立模块，只新增命令，不改动既有 AI 路由）
             decision_council::dc_open,
             decision_council::dc_model_status,
+            decision_council::dc_set_preference,
+            decision_council::dc_get_preferences,
             decision_council::dc_list_roles,
             decision_council::dc_save_role,
             decision_council::dc_delete_role,
@@ -1007,6 +1009,8 @@ pub fn run() {
             cloud_reconciliation::cloud_recon_toggle_rule,
             cloud_reconciliation::alias_learning::cloud_recon_learn_alias,
             cloud_reconciliation::cloud_recon_local_matches,
+            cloud_reconciliation::cloud_recon_cancel,
+            cloud_reconciliation::cloud_recon_unfinished,
             // V5.0：免费候补发现与合格池
             ai_free_pool::ai_free_pool_status,
             ai_free_pool::ai_free_pool_configure,
@@ -1049,6 +1053,12 @@ pub fn run() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 notes::restore_detached(&notes_app).await;
             });
+            // V6.1：应用重启后清理"库中 RUNNING 但无活引擎"的僵尸会话，
+            // 标记为可从检查点恢复的失败，避免既不能开始也不能恢复。
+            let stale = decision_council::engine::recover_stale_sessions();
+            if stale > 0 {
+                log::info!("决策委员会：清理 {stale} 个中断会话（可从检查点继续）");
+            }
             #[cfg(windows)]
             batch_print::repair_shell_target();
             if !initial_print_files.is_empty() {

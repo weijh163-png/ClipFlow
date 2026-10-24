@@ -1,3 +1,31 @@
+# AI 回复窗口白屏 · 修复说明（2026-10-24 夜）
+
+**现象**：点击剪贴板历史里的“AI 回复”后，窗口能打开但整片白色；主界面正常。
+**定位**：AI 回复窗口此前用独立入口页 `ai-reply.html` 创建。该页在打包后的程序里没有成功加载/执行，
+React 没有渲染，而旧代码在“读不到内容”时渲染的是一个纯白占位 div，所以表现为白屏。
+（命令注册、窗口权限、state 管理均已验证无误：`ai_reply_payload` 在 exe 内、`ai-reply` 在 capabilities 的 windows 列表内、payload 在建窗前写入。）
+
+**修复**：
+1. AI 回复窗口改为复用主入口 `index.html?window=ai-reply`，由 `src/main.tsx` 按查询参数切换渲染，
+   彻底避开“独立入口页是否被打进/能否加载”这一类问题（`note.html` 独立入口可用，但不再依赖它）。
+2. `ai-reply-app.tsx`：payload 读取改为 5 次重试（间隔 250ms），不再一失败就白屏。
+3. 读取失败时显示明确文案与“重试 / 关闭”按钮，而不是空白。
+4. 增加诊断通道：页面脚本错误、未处理拒绝、payload 连续失败都会写入
+   `%APPDATA%\com.xiaomishu.efficiency-tools\ai-reply-error.log`，便于后续定位。
+5. 删除不再使用的 `ai-reply.html` / `src/ai-reply-main.tsx` 与 vite 独立入口。
+
+**验证（真实执行）**：
+- 用环境变量临时开关在真实程序里自动打开该窗口：窗口“AI 回复”正常创建，**无任何诊断日志**，
+  说明页面加载、React 渲染、payload 读取均正常；该临时开关已移除，最终 exe 中不含该字符串。
+- `cargo test --lib clipboard_ai` 4/4、`notes::` 9/9；前端便签测试 30/30；`npm run build` 与
+  `npx tauri build --no-bundle` 均 exit 0。
+- 仍未人工验证：三版回复内容质量、Alt+Z 在各软件中的触发（需你点一次确认）。
+
+**顺带说明**：构建被 `ai_free_pool.rs`（未提交新文件）与 `decision_council/store.rs`（未提交改动）的
+3 处类型错误阻塞，已按你确认的最小方式修掉（两处 `Some(...)`、一处 `map(|_| ())`），未改动其他逻辑。
+
+---
+
 # 剪贴板与便签 AI 增强 V1.3.1 · 交付说明（最新一轮）
 
 - 分支 `feat/note-upgrade-v3`；提交见文末

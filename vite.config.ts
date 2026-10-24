@@ -23,7 +23,6 @@ export default defineConfig({
         screenshot: resolve(__dirname, 'screenshot.html'),
         note: resolve(__dirname, 'note.html'),
         council: resolve(__dirname, 'council.html'),
-        'ai-reply': resolve(__dirname, 'ai-reply.html'),
       }
     }
   }

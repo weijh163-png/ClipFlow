@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub fn db_path() -> PathBuf {
     crate::ai_db::app_data_dir().join("decision_council.db")
@@ -253,6 +253,32 @@ CREATE TABLE IF NOT EXISTS dc_eval_results (
     )
     .map_err(|e| format!("创建决策数据表失败：{e}"))?;
 
+    // V6.1 迁移：dc_sessions.checkpoint（最近一个完整完成的阶段）与
+    // dc_sessions.angles（分诊出的分析角度，供检查点恢复时重建提案配对）。
+    // 幂等：列已存在则跳过；老库升级不丢任何既有数据。
+    let has_checkpoint: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('dc_sessions') WHERE name='checkpoint'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_checkpoint == 0 {
+        conn.execute("ALTER TABLE dc_sessions ADD COLUMN checkpoint TEXT", [])
+            .map_err(|e| format!("新增检查点列失败：{e}"))?;
+    }
+    let has_angles: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('dc_sessions') WHERE name='angles'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_angles == 0 {
+        conn.execute("ALTER TABLE dc_sessions ADD COLUMN angles TEXT", [])
+            .map_err(|e| format!("新增分析角度列失败：{e}"))?;
+    }
+
     let current: Option<String> = conn
         .query_row("SELECT value FROM dc_meta WHERE key='schema_version'", [], |r| r.get(0))
         .optional()
@@ -345,6 +371,39 @@ pub fn session_status(conn: &Connection, session_id: &str) -> Result<(String, St
         .optional()
         .map_err(|e| format!("读取会话状态失败：{e}"))?;
     row.ok_or_else(|| "会话不存在".to_string())
+}
+
+/// 读取最近一个完整完成的阶段（V6.1 检查点恢复）。
+pub fn checkpoint(conn: &Connection, session_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT checkpoint FROM dc_sessions WHERE id=?1",
+        [session_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|s| !s.is_empty())
+}
+
+pub fn set_checkpoint(conn: &Connection, session_id: &str, stage: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE dc_sessions SET checkpoint=?1, updated_at=?2 WHERE id=?3",
+        rusqlite::params![stage, now(), session_id],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("写入检查点失败：{e}"))
+}
+
+/// 应用重启后把"还在 RUNNING/PAUSED 但没有活引擎"的会话标记为可恢复的失败，
+/// 避免用户既不能开始也不能恢复（V6.1 P0-3）。
+pub fn stale_running_sessions(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM dc_sessions WHERE status IN ('RUNNING','PAUSED')")
+        .map_err(|e| format!("读取中断会话失败：{e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("读取中断会话失败：{e}"))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取中断会话失败：{e}"))
 }
 
 #[cfg(test)]
