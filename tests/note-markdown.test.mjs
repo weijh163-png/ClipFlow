@@ -111,6 +111,7 @@ test("日期与时间输入合成本地时间并拒绝非法值", () => {
   assert.equal(value.getHours(), 17)
   assert.equal(combineDateTime("2026-02-30", "09:00"), null)
   assert.equal(combineDateTime("2026-10-24", "24:00"), null)
+  assert.equal(combineDateTime("2026-10-24", "17:15:00").getMinutes(), 15)
   assert.equal(combineDateTime("", ""), null)
 })
 

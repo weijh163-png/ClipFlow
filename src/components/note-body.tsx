@@ -248,23 +248,38 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
 
   const applyKind = (kind: BlockKind) => {
     const list = blocksRef.current
-    const index = targetIndex()
-    const block = list[index]
-    if (!block) return
+    const id = editingIdRef.current
+    const found = id ? list.findIndex(block => block.id === id) : -1
+    if (found < 0) {
+      // 没有光标时：复用末尾空行，否则在末尾新建一条并聚焦
+      const last = list[list.length - 1]
+      snapshot()
+      if (last && (last.kind === "blank" || (last.kind === "paragraph" && !last.text.trim()))) {
+        const converted = { ...last, kind, checked: false, level: kind === "heading" ? 2 : 0, number: 1 }
+        commit(list.map(block => block.id === last.id ? converted : block))
+        startEdit(converted.id, 0)
+        return
+      }
+      const created = createBlock(kind)
+      commit([...list, created])
+      startEdit(created.id, 0)
+      return
+    }
+    const block = list[found]
     snapshot()
     const next = [...list]
     const same = block.kind === kind
-    next[index] = same
+    next[found] = same
       ? { ...block, kind: "paragraph", checked: false, level: 0, number: 1 }
       : {
           ...block,
           kind,
           checked: false,
           level: kind === "heading" ? 2 : 0,
-          number: kind === "ordered" ? nextOrderedNumber(list, index) : 1,
+          number: kind === "ordered" ? nextOrderedNumber(list, found) : 1,
         }
     commit(next)
-    startEdit(next[index].id, "end")
+    startEdit(next[found].id, "end")
   }
 
   const wrapInline = (marker: string) => {

@@ -13,9 +13,10 @@ export function NoteTaskDialog({ defaultTitle, existingTitle, floating, onCancel
   onCancel: () => void
   onSubmit: (title: string, time: Date, allowDuplicate: boolean) => Promise<void>
 }) {
+  const initial = defaultReminderTime()
   const [title, setTitle] = useState(defaultTitle)
-  const [date, setDate] = useState(() => toDateInput(defaultReminderTime()))
-  const [clock, setClock] = useState(() => toTimeInput(defaultReminderTime()))
+  const [date, setDate] = useState(() => toDateInput(initial))
+  const [clock, setClock] = useState(() => toTimeInput(initial))
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
 

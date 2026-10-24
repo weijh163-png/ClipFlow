@@ -216,8 +216,9 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
     <div className="flex flex-wrap items-center gap-1 border-t border-border/60 pt-2">
       <Sparkles className="mr-1 h-3.5 w-3.5 text-primary" />
       {([ ["note_tidy", "整理文字"], ["note_summary", "提炼要点"], ["note_checklist", "整理为清单"] ] as const).map(([action, label]) =>
-        <Button key={action} variant="outline" size="sm" disabled={busy} className="h-7 px-2 text-[11px]" onClick={() => void runAi(action)}>{label}</Button>)}
-      {undo && draft.content === undo.after && <button className="text-[11px] text-primary" onClick={() => { edit({ content: undo.before }); setUndo(null) }}>撤回 AI 修改</button>}
+        <Button key={action} variant="outline" size="sm" disabled={busy} className="h-7 px-2 text-[11px]"
+          onMouseDown={event => event.preventDefault()} onClick={() => void runAi(action)}>{label}</Button>)}
+      {undo && draft.content === undo.after && <button className="text-[11px] text-primary" onMouseDown={event => event.preventDefault()} onClick={() => { edit({ content: undo.before }); setUndo(null) }}>撤回 AI 修改</button>}
     </div>
     {busy && <p className="text-[11px] text-muted-foreground">正在整理当前便签…</p>}
     {error && <p role="alert" className="text-[11px] text-destructive break-words">{error}</p>}

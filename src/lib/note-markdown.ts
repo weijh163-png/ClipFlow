@@ -187,7 +187,7 @@ export function toTimeInput(time: Date): string {
 /** 把日期与时间输入合成本地时间；非法输入返回 null。 */
 export function combineDateTime(date: string, clock: string): Date | null {
   const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)
-  const clockMatch = /^(\d{1,2}):(\d{2})$/.exec(clock)
+  const clockMatch = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(clock)
   if (!dateMatch || !clockMatch) return null
   const [year, month, day] = [Number(dateMatch[1]), Number(dateMatch[2]), Number(dateMatch[3])]
   const [hour, minute] = [Number(clockMatch[1]), Number(clockMatch[2])]
