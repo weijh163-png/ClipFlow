@@ -8,14 +8,21 @@
     "clipboard-popup",
     "invoice-recon",
     "radial-menu",
-    "knowledge"
+    "knowledge",
+    "batch-print",
+    "screenshot",
+    "council",
+    "note-*",
+    "ai-reply"
   ],
   "permissions": [
     "core:default",
     "core:window:allow-create",
     "core:window:allow-show",
     "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:window:allow-close",
+    "core:window:allow-hide",
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-always-on-bottom",
     "core:window:allow-set-position",

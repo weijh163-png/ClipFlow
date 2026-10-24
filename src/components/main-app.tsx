@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
   Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, Power,
-  Layout, ChevronRight, Building2, ReceiptText, Camera,
+  Layout, ChevronRight, Building2, ReceiptText, Camera, Printer,
 } from "lucide-react"
 import { listen } from "@tauri-apps/api/event"
 import { save, open } from "@tauri-apps/plugin-dialog"
@@ -18,7 +18,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/co
 import { Switch } from "@/components/ui/switch"
 import { ClipboardHistory, useClipboardRecorder } from "@/components/clipboard-history"
 import { AISettingsPanel } from "@/components/ai-settings-panel"
-import { SnippetsPanel } from "@/components/snippets-panel"
+import { NotesPanel } from "@/components/notes-panel"
 import TaskManager from "@/components/task-manager"
 import { useTheme, themes, type ThemeName } from "@/lib/theme-context"
 import { useSettings } from "@/lib/settings-context"
@@ -43,6 +43,8 @@ export default function MainApp() {
   const [shutdownScheduled, setShutdownScheduled] = useState(false)
   const [shortcutToggle, setShortcutToggle] = useState("Alt+C")
   const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+X")
+  const [shortcutAiReply, setShortcutAiReply] = useState("Alt+Z")
+  const [aiEntryOn, setAiEntryOn] = useState(() => localStorage.getItem("clipboard-ai-entry") !== "0")
   const [preferredScreenshot, setPreferredScreenshot] = useState("Ctrl+Shift+X")
   const [shortcutError, setShortcutError] = useState("")
   const [screenshotError, setScreenshotError] = useState("")
@@ -52,12 +54,14 @@ export default function MainApp() {
       if (cfg?.toggle) setShortcutToggle(cfg.toggle)
       if (typeof cfg?.screenshot === "string") setShortcutScreenshot(cfg.screenshot)
       if (cfg?.screenshot_preferred) setPreferredScreenshot(cfg.screenshot_preferred)
+      if (typeof cfg?.ai_reply === "string") setShortcutAiReply(cfg.ai_reply)
     }).catch(() => {})
   }, [])
-  const updateShortcut = async (action: "toggle" | "screenshot", value: string) => {
+  const updateShortcut = async (action: "toggle" | "screenshot" | "ai_reply", value: string) => {
     try {
       const active = await invoke<string>("update_global_shortcut", { action, newShortcut: value })
       if (action === "toggle") setShortcutToggle(active)
+      else if (action === "ai_reply") setShortcutAiReply(active)
       else {
         setShortcutScreenshot(active)
         setPreferredScreenshot(value)
@@ -288,6 +292,10 @@ export default function MainApp() {
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </button>
                     {screenshotError && <p role="alert" className="px-4 pb-2 text-xs text-destructive">截图启动失败：{screenshotError}</p>}
+                    <button onClick={() => invoke("open_batch_print").catch(console.error)} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-xs"><Printer className="h-3 w-3 text-primary" />批量打印</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </button>
                     {/* 批量创建文件夹 — 行内点击 */}
                     <div onClick={() => setBatchFolderOpen(true)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
                       <span className="flex items-center gap-1.5 text-xs"><FolderPlus className="h-3 w-3 text-primary" />批量创建文件夹</span>
@@ -368,6 +376,8 @@ export default function MainApp() {
           <Button
             variant="ghost"
             size="icon"
+            title="收起主窗口，程序继续在托盘运行"
+            aria-label="收起主窗口"
             onMouseDown={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.stopPropagation()
@@ -410,8 +420,7 @@ export default function MainApp() {
             aria-pressed={activeModule === "snippets"}
             className={`flex-1 gap-1.5 rounded-lg text-xs transition-all ${activeModule === "snippets" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
           >
-            <span className="text-xs font-medium">~</span>
-            短语
+            便签
           </Button>
         </div>
       </div>
@@ -439,7 +448,7 @@ export default function MainApp() {
               transition={{ duration: 0.15 }}
               className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm"
             >
-              <SnippetsPanel />
+              <NotesPanel />
             </motion.div>
           ) : (
             <motion.div
@@ -507,7 +516,7 @@ export default function MainApp() {
                   <ShortcutInput value={shortcutToggle} onChange={v => { void updateShortcut("toggle", v) }} />
                 </div>
                 <div className="flex items-center justify-between">
-                  <div><span className="text-xs">截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">全局点击，Flameshot 优先</p></div>
+                  <div><span className="text-xs">截图</span><p className="text-[9px] text-muted-foreground/40 leading-tight">框选、标注、复制</p></div>
                   <span className="text-xs font-mono text-muted-foreground">Ctrl+Alt+左键单击</span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -521,6 +530,20 @@ export default function MainApp() {
                       : `键盘备用键 ${preferredScreenshot} 及候选键均不可用，请重新设置`}
                   </p>
                 )}
+                <div className="flex items-center justify-between">
+                  <div><span className="text-xs">AI 回复</span><p className="text-[9px] text-muted-foreground/40 leading-tight">复制文字后按此键生成三个回复版本</p></div>
+                  <ShortcutInput value={shortcutAiReply} onChange={v => { void updateShortcut("ai_reply", v) }} />
+                </div>
+                <p className="text-[9px] text-muted-foreground/50 leading-tight">
+                  {shortcutAiReply ? `当前生效：${shortcutAiReply}（留空即关闭该快捷键）` : "AI 回复快捷键已关闭"}
+                </p>
+                <label className="flex items-center justify-between gap-2">
+                  <div><span className="text-xs">显示剪贴板“AI 回复”入口</span><p className="text-[9px] text-muted-foreground/40 leading-tight">只影响历史列表的按钮，不影响上面的快捷键</p></div>
+                  <input type="checkbox" checked={aiEntryOn} onChange={event => {
+                    setAiEntryOn(event.target.checked)
+                    localStorage.setItem("clipboard-ai-entry", event.target.checked ? "1" : "0")
+                  }} />
+                </label>
                 {shortcutError && <p className="text-xs text-destructive" role="alert">{shortcutError}</p>}
               </div>
             </div>

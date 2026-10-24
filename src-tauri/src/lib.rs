@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 use std::process::Command;
 use std::net::TcpListener;
-use std::io::Write;
+use std::io::{Read, Write};
 use tauri::{Emitter, Manager, PhysicalPosition};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{TrayIconBuilder, MouseButton, MouseButtonState, TrayIconEvent};
@@ -19,7 +19,9 @@ mod joint_reconciliation;
 mod yonyou_paste;
 mod ai_review_budget;
 mod ai_provider;
+mod ai_free_pool;
 mod clipboard_ai;
+mod notes;
 mod ai_batch;
 mod focus_guard;
 mod mouse_hook;
@@ -30,6 +32,9 @@ mod ai_match_engine;
 mod cloud_reconciliation;
 mod format_adapter;
 mod knowledge_graph;
+mod batch_print;
+mod light_screenshot;
+mod decision_council;
 use reconciliation::run_recon;
 use focus_guard::{register_clipboard_popup_hwnd, register_radial_hwnd, show_clipboard_popup_window};
 
@@ -50,6 +55,7 @@ fn default_shortcut_config() -> HashMap<String, String> {
         ("toggle".into(), "Alt+C".into()),
         ("screenshot".into(), "Ctrl+Shift+X".into()),
         ("clipboard".into(), "Ctrl+Shift+V".into()),
+        ("ai_reply".into(), "Alt+Z".into()),
     ])
 }
 
@@ -95,9 +101,16 @@ fn screenshot_shortcut_candidates(preferred: &str) -> Vec<String> {
     candidates
 }
 
+#[cfg(desktop)]
+fn shortcut_matches(configured: &str, pressed: &tauri_plugin_global_shortcut::Shortcut) -> bool {
+    use std::str::FromStr;
+    tauri_plugin_global_shortcut::Shortcut::from_str(configured)
+        .is_ok_and(|shortcut| shortcut == *pressed)
+}
+
 #[cfg(test)]
 mod shortcut_tests {
-    use super::screenshot_shortcut_candidates;
+    use super::{screenshot_shortcut_candidates, shortcut_matches};
     use std::str::FromStr;
     use tauri_plugin_global_shortcut::Shortcut;
 
@@ -111,6 +124,15 @@ mod shortcut_tests {
         for candidate in candidates {
             assert!(Shortcut::from_str(&candidate).is_ok(), "{candidate}");
         }
+    }
+
+    #[test]
+    fn matches_registered_shortcut_despite_plugin_display_format() {
+        let pressed = Shortcut::from_str("Ctrl+Shift+X").unwrap();
+        assert_ne!(pressed.to_string().to_ascii_lowercase(), "ctrl+shift+x");
+        assert!(shortcut_matches("Ctrl+Shift+X", &pressed));
+        assert!(shortcut_matches("Shift+Control+KeyX", &pressed));
+        assert!(!shortcut_matches("Ctrl+Shift+V", &pressed));
     }
 }
 
@@ -270,13 +292,61 @@ fn try_become_primary() -> Option<TcpListener> {
 }
 
 /// 唤醒已有实例
-fn wake_existing_instance() -> bool {
+fn wake_existing_instance(manifest: Option<&std::path::Path>) -> bool {
     if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
-        let _ = stream.write(b"show");
+        let payload = match manifest {
+            Some(path) => serde_json::json!({"batch_print_manifest": path}),
+            None => serde_json::json!({"show": true}),
+        };
+        let _ = stream.write_all(payload.to_string().as_bytes());
         true
     } else {
         false
     }
+}
+
+fn batch_print_manifest_arg() -> Option<std::path::PathBuf> {
+    let mut args = std::env::args_os();
+    while let Some(arg) = args.next() {
+        if arg == "--batch-print-manifest" { return args.next().map(std::path::PathBuf::from); }
+    }
+    None
+}
+
+fn read_batch_print_manifest(path: &std::path::Path) -> Vec<String> {
+    let temp = std::env::temp_dir();
+    let valid_name = path.file_name().and_then(|x| x.to_str())
+        .is_some_and(|name| name.starts_with("xiaomishu-batch-") && name.ends_with(".json"));
+    if !valid_name || path.parent() != Some(temp.as_path()) { return vec![]; }
+    let result = (|| {
+        if std::fs::metadata(path).ok()?.len() > 1_000_000 { return None; }
+        let data = std::fs::read(path).ok()?;
+        serde_json::from_slice::<Vec<String>>(&data).ok()
+    })().unwrap_or_default();
+    let _ = std::fs::remove_file(path);
+    result
+}
+
+fn open_batch_print_window(app: &tauri::AppHandle) -> Result<(), String> {
+    let label = "batch-print";
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit("batch-print-files-added", ());
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App("batch-print.html".into()))
+        .title("批量打印").inner_size(1120.0, 760.0).min_inner_size(920.0, 600.0).center()
+        .build().map_err(|e| format!("打开批量打印窗口失败：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_batch_print(app: tauri::AppHandle) -> Result<(), String> { open_batch_print_window(&app) }
+
+#[tauri::command]
+fn batch_print_take_pending(state: tauri::State<'_, Mutex<Vec<String>>>) -> Vec<String> {
+    std::mem::take(&mut *state.lock().unwrap())
 }
 
 #[tauri::command]
@@ -400,6 +470,39 @@ async fn open_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
 fn hide_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
     focus_guard::hide_clipboard_popup_window(&app);
     Ok(())
+}
+
+
+// ─── AI 回复窗口（剪贴板 / 便签共用）────────────────
+
+#[derive(Default)]
+struct AiReplyState(std::sync::Mutex<Option<serde_json::Value>>);
+
+fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
+    let payload = serde_json::json!({ "text": text, "source": source, "noteId": note_id, "action": action });
+    *app.state::<AiReplyState>().0.lock().unwrap() = Some(payload);
+    if let Some(window) = app.get_webview_window("ai-reply") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = app.emit("ai-reply-payload", ());
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(&app, "ai-reply", tauri::WebviewUrl::App("ai-reply.html".into()))
+        .title("AI 回复")
+        .inner_size(500.0, 680.0).min_inner_size(360.0, 440.0)
+        .decorations(false).center()
+        .build().map_err(|e| format!("打开 AI 回复窗口失败：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_ai_reply_window(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
+    open_ai_reply_window_impl(app, text, source, note_id, action)
+}
+
+#[tauri::command]
+fn ai_reply_payload(app: tauri::AppHandle) -> Option<serde_json::Value> {
+    app.state::<AiReplyState>().0.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -655,8 +758,8 @@ async fn get_clipboard_records(app: tauri::AppHandle, limit: Option<u32>) -> Res
 
 #[tauri::command]
 async fn get_all_snippets(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
-    let conn = open_efficiency_db(&app)?;
-    let mut stmt = conn.prepare("SELECT id, title, content, category, created_at FROM snippets ORDER BY created_at DESC")
+    let conn = notes::open_db(&app)?;
+    let mut stmt = conn.prepare("SELECT id, title, content, category, created_at FROM sticky_notes ORDER BY updated_at DESC")
         .map_err(|e| format!("查询: {}", e))?;
     let rows = stmt.query_map([], |row| {
         Ok(serde_json::json!({
@@ -700,9 +803,7 @@ fn update_global_shortcut(
             return Err(format!("未知快捷键动作: {}", action));
         }
         let new_shortcut = new_shortcut.trim().to_string();
-        if new_shortcut.is_empty() {
-            return Err("快捷键不能为空".into());
-        }
+        let unbind = new_shortcut.is_empty();
         let old_shortcut = config.active.get(&action).cloned().unwrap_or_default();
         let old_preferred = config.preferred.get(&action).cloned().unwrap_or_default();
         if old_shortcut == new_shortcut && old_preferred == new_shortcut {
@@ -714,7 +815,7 @@ fn update_global_shortcut(
             }
             return Ok(new_shortcut);
         }
-        if old_shortcut != new_shortcut {
+        if !unbind && old_shortcut != new_shortcut {
             app.global_shortcut().register(new_shortcut.as_str()).map_err(|e| format!("快捷键注册失败: {} (可能被其他应用占用)", e))?;
         }
         let mut preferred = config.preferred.clone();
@@ -747,94 +848,42 @@ fn get_shortcut_config(state: tauri::State<'_, ShortcutMap>) -> Result<HashMap<S
     Ok(result)
 }
 
-// ─── 截图：优先使用随软件携带或已安装的 Flameshot ────────
-
-#[cfg(windows)]
-fn flameshot_near_executable(current_exe: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = current_exe.parent() {
-        candidates.push(dir.join("flameshot").join("flameshot.exe"));
-        candidates.push(dir.join("flameshot.exe"));
-        // A moved EXE can still find an extracted portable folder nearby.
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
-                let name = entry.file_name();
-                if !name.to_string_lossy().starts_with("财务小秘书-flameshot-") { continue; }
-                let folder = entry.path();
-                candidates.push(folder.join("flameshot").join("flameshot.exe"));
-                candidates.push(folder.join(&name).join("flameshot").join("flameshot.exe"));
-            }
-        }
-    }
-    candidates
-}
-
-#[cfg(windows)]
-fn launch_screenshot() -> &'static str {
-    let mut candidates = std::env::current_exe()
-        .ok().map(|exe| flameshot_near_executable(&exe)).unwrap_or_default();
-    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Some(dir) = std::env::var_os(variable) {
-            candidates.push(std::path::PathBuf::from(dir).join("Flameshot").join("bin").join("flameshot.exe"));
-        }
-    }
-    for executable in candidates {
-        if executable.is_file() {
-            match Command::new(&executable).current_dir(executable.parent().unwrap()).arg("gui").spawn() {
-                Ok(_) => return "flameshot",
-                Err(error) => log::warn!("无法启动 Flameshot {}: {}", executable.display(), error),
-            }
-        }
-    }
-    if Command::new("flameshot.exe").arg("gui").spawn().is_ok() {
-        return "flameshot";
-    }
-    clipboard_win::trigger_native_screenshot();
-    "native"
-}
-
-#[cfg(all(test, windows))]
-mod screenshot_path_tests {
-    use super::flameshot_near_executable;
-
-    #[test]
-    fn finds_extracted_companion_even_if_main_exe_was_moved() {
-        let root = std::env::temp_dir().join(format!("xiaomishu-screenshot-{}", uuid::Uuid::new_v4()));
-        let nested = root.join("财务小秘书-flameshot-test").join("财务小秘书-flameshot-test").join("flameshot");
-        std::fs::create_dir_all(&nested).unwrap();
-        let expected = nested.join("flameshot.exe");
-        let paths = flameshot_near_executable(&root.join("财务小秘书.exe"));
-        assert!(paths.contains(&expected));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-}
-
 #[cfg(windows)]
 pub(crate) fn launch_screenshot_from_hotkey() {
     thread::spawn(|| {
         clipboard_win::wait_for_screenshot_keys_released();
-        launch_screenshot();
+        if let Some(app) = mouse_hook::app_handle() {
+            if let Err(error) = light_screenshot::open(&app) {
+                log::error!("打开截图窗口失败：{error}");
+            }
+        }
     });
 }
 
 #[tauri::command]
-fn trigger_screenshot() -> Result<String, String> {
+async fn trigger_screenshot(app: tauri::AppHandle) -> Result<String, String> {
     #[cfg(windows)]
-    { return Ok(launch_screenshot().into()); }
+    {
+        tauri::async_runtime::spawn_blocking(move || light_screenshot::open(&app))
+            .await.map_err(|e| format!("截图任务中断：{e}"))??;
+        Ok("lightweight".into())
+    }
     #[cfg(not(windows))]
     { Err("当前系统不支持截图".into()) }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let manifest = batch_print_manifest_arg();
     let listener = match try_become_primary() {
         Some(l) => l,
         None => {
-            wake_existing_instance();
+            wake_existing_instance(manifest.as_deref());
             std::process::exit(0);
         }
     };
+
+    let initial_print_files = manifest.as_deref().map(read_batch_print_manifest).unwrap_or_default();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -845,6 +894,10 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(Arc::new(Mutex::new(SlideState::default())))
         .manage(Arc::new(Mutex::new(edge_auto_hide::EdgeAutoHideState::default())))
+        .manage(notes::HoverState::default())
+        .manage(notes::PrivacyState::default())
+        .manage(AiReplyState::default())
+        .manage(Mutex::new(initial_print_files.clone()))
         .invoke_handler(tauri::generate_handler![
             joint_reconciliation::joint_review_create,
             joint_reconciliation::joint_rerun_local,
@@ -855,7 +908,39 @@ pub fn run() {
             schedule_shutdown, cancel_shutdown,
             show_main_window, hide_main_window, toggle_main_window,
             set_window_opacity, open_bank_recon, open_invoice_recon, open_knowledge_graph,
-            paste_snippet, trigger_screenshot, quit_app,
+            // AI 决策委员会（独立模块，只新增命令，不改动既有 AI 路由）
+            decision_council::dc_open,
+            decision_council::dc_model_status,
+            decision_council::dc_list_roles,
+            decision_council::dc_save_role,
+            decision_council::dc_delete_role,
+            decision_council::dc_list_sessions,
+            decision_council::dc_create_session,
+            decision_council::dc_set_consent,
+            decision_council::dc_get_session,
+            decision_council::dc_start,
+            decision_council::dc_pause,
+            decision_council::dc_resume,
+            decision_council::dc_cancel,
+            decision_council::dc_delete_session,
+            decision_council::dc_user_message,
+            decision_council::dc_add_evidence,
+            decision_council::dc_mark_evidence,
+            decision_council::dc_calc,
+            decision_council::dc_request_recheck,
+            decision_council::dc_submit_approval,
+            decision_council::dc_update_contract,
+            decision_council::dc_export_markdown,
+            decision_council::dc_eval_cases,
+            decision_council::dc_eval_run,
+            decision_council::dc_eval_results,
+            paste_snippet, trigger_screenshot, light_screenshot::screenshot_get_capture, light_screenshot::screenshot_ready,
+            light_screenshot::screenshot_copy, light_screenshot::screenshot_cancel,
+            quit_app, open_batch_print, batch_print_take_pending,
+            batch_print::batch_print_inspect, batch_print::batch_print_image_data,
+            batch_print::batch_print_list_folder,
+            batch_print::batch_print_printers, batch_print::batch_print_one,
+            batch_print::batch_print_shell_status, batch_print::batch_print_shell_change,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
             reconciliation::inspect_bank_file,
             format_adapter::ai_format_suggest,
@@ -922,12 +1007,26 @@ pub fn run() {
             cloud_reconciliation::cloud_recon_toggle_rule,
             cloud_reconciliation::alias_learning::cloud_recon_learn_alias,
             cloud_reconciliation::cloud_recon_local_matches,
+            // V5.0：免费候补发现与合格池
+            ai_free_pool::ai_free_pool_status,
+            ai_free_pool::ai_free_pool_configure,
+            ai_free_pool::ai_free_pool_refresh,
             ai_match_engine::ai_confirm_match,
             ai_match_engine::ai_reject_match,
             ai_match_engine::ai_load_config,
             ai_match_engine::ai_load_provider_config,
             ai_match_engine::ai_save_config,
             clipboard_ai::clipboard_ai_transform,
+            clipboard_ai::note_ai_transform, clipboard_ai::ai_reply,
+            open_ai_reply_window, ai_reply_payload,
+            notes::notes_list, notes::notes_get, notes::notes_create,
+            notes::notes_update, notes::notes_delete, notes::notes_discard_blank, notes::notes_options, notes::notes_set_color,
+            notes::notes_set_opacity, notes::notes_apply_opacity,
+            notes::notes_set_display, notes::notes_set_hover_pct, notes::notes_set_full_editor,
+            notes::notes_set_window_alpha, notes::notes_set_privacy,
+            notes::notes_privacy_toggle_all, notes::notes_privacy_status,
+            notes::notes_open_window, notes::notes_set_hover_collapsed, notes::notes_save_geometry, notes::notes_close_window,
+            notes::notes_task_links, notes::notes_task_link_set, notes::notes_task_link_remove,
             ai_match_engine::ai_get_stats,
             ai_match_engine::ai_test_connection,
             ai_match_engine::ai_get_logs,
@@ -944,7 +1043,22 @@ pub fn run() {
             knowledge_graph::kg_search,
             knowledge_graph::kg_get_graph,
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            let notes_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                notes::restore_detached(&notes_app).await;
+            });
+            #[cfg(windows)]
+            batch_print::repair_shell_target();
+            if !initial_print_files.is_empty() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = open_batch_print_window(&handle) {
+                        log::error!("打开批量打印窗口失败：{error}");
+                    }
+                });
+            }
             // ─── 主窗口焦点追踪 + 径向菜单窗口 ────────
             {
                 if let Some(main_win) = app.get_webview_window("main") {
@@ -1056,10 +1170,26 @@ pub fn run() {
                 for stream in listener.incoming().flatten() {
                     let app_handle = h_tcp.clone();
                     let state = tcp_slide.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = show_main_window_impl(app_handle, state).await;
-                    });
-                    drop(stream);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut payload = String::new();
+                    let _ = stream.take(4096).read_to_string(&mut payload);
+                    let manifest = serde_json::from_str::<serde_json::Value>(&payload).ok()
+                        .and_then(|value| value.get("batch_print_manifest")?.as_str().map(std::path::PathBuf::from));
+                    if let Some(manifest) = manifest {
+                        let files = read_batch_print_manifest(&manifest);
+                        if !files.is_empty() {
+                            app_handle.state::<Mutex<Vec<String>>>().lock().unwrap().extend(files);
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(error) = open_batch_print_window(&app_handle) {
+                                    log::error!("打开批量打印窗口失败：{error}");
+                                }
+                            });
+                        }
+                    } else {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = show_main_window_impl(app_handle, state).await;
+                        });
+                    }
                 }
             });
 
@@ -1084,27 +1214,35 @@ pub fn run() {
                     tauri_plugin_global_shortcut::Builder::new()
                         .with_handler(move |_app, shortcut, event| {
                             if event.state != ShortcutState::Pressed { return; }
-                            let pressed = shortcut.to_string();
                             let cfg = config.lock().unwrap();
-                            let normalize_shortcut = |s: &str| {
-                                s.replace("Control", "Ctrl")
-                                    .replace(' ', "")
-                                    .to_ascii_lowercase()
-                            };
-                            let pressed = normalize_shortcut(&pressed);
-                            let toggle_shortcut = cfg.active.get("toggle").map(|s| normalize_shortcut(s));
-                            let screenshot_shortcut = cfg.active.get("screenshot").map(|s| normalize_shortcut(s));
-                            let clipboard_shortcut = cfg.active.get("clipboard").map(|s| normalize_shortcut(s));
+                            let matches_action = |action: &str| cfg.active.get(action)
+                                .is_some_and(|configured| shortcut_matches(configured, shortcut));
 
-                            if toggle_shortcut.as_deref() == Some(pressed.as_str()) {
+                            if matches_action("toggle") {
                                 let app_handle = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {
                                     toggle_main_window_now(&app_handle);
                                 });
-                            } else if screenshot_shortcut.as_deref() == Some(pressed.as_str()) {
+                            } else if matches_action("ai_reply") {
+                                let app_handle = hk_app2.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let text = arboard::Clipboard::new()
+                                        .and_then(|mut clipboard| clipboard.get_text())
+                                        .unwrap_or_default();
+                                    let _ = open_ai_reply_window_impl(app_handle, text, "clipboard".into(), None, None);
+                                });
+                            } else if shortcut_matches("Ctrl+Alt+H", shortcut) {
+                                // 便签隐私隐藏：按一次隐藏全部便签，再按恢复
+                                let app_handle = hk_app2.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(error) = notes::notes_privacy_toggle_all(app_handle).await {
+                                        log::warn!("便签隐私隐藏切换失败：{error}");
+                                    }
+                                });
+                            } else if matches_action("screenshot") {
                                 #[cfg(windows)]
                                 { launch_screenshot_from_hotkey(); }
-                            } else if clipboard_shortcut.as_deref() == Some(pressed.as_str()) {
+                            } else if matches_action("clipboard") {
                                 let app_clone = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let _ = open_clipboard_popup(app_clone).await;
@@ -1117,8 +1255,17 @@ pub fn run() {
                 if !mouse_hook::install_toggle_hotkey(app.handle()) {
                     log::warn!("Failed to register native Alt+C hotkey; using keyboard hook fallback");
                 }
+                // 便签隐私隐藏的固定快捷键；被占用时只记录状态并在便签设置里提示，不覆盖用户绑定
+                let privacy_app = app.handle().clone();
+                match app.global_shortcut().register("Ctrl+Alt+H") {
+                    Ok(()) => notes::set_privacy_shortcut_status(&privacy_app, true, None),
+                    Err(error) => {
+                        log::warn!("便签隐私快捷键 Ctrl+Alt+H 注册失败：{error}");
+                        notes::set_privacy_shortcut_status(&privacy_app, false, Some(error.to_string()));
+                    }
+                }
                 let configured = shortcut_config.lock().unwrap().preferred.clone();
-                for action in ["clipboard", "screenshot"] {
+                for action in ["clipboard", "screenshot", "ai_reply"] {
                     let Some(preferred) = configured.get(action) else { continue };
                     let candidates = if action == "screenshot" {
                         screenshot_shortcut_candidates(preferred)

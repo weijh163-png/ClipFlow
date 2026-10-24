@@ -111,6 +111,7 @@ export function useClipboardRecorder() {
 
 export function ClipboardHistory() {
   const [items, setItems] = useState<ClipboardItem[]>([])
+  const [aiEntryEnabled] = useState(() => localStorage.getItem("clipboard-ai-entry") !== "0")
   const [searchQuery, setSearchQuery] = useState("")
   const [filter, setFilter] = useState<FilterType>("all")
   const [dbLoaded, setDbLoaded] = useState(false)
@@ -287,6 +288,7 @@ export function ClipboardHistory() {
                   <div className="flex items-center gap-0.5">
                     {aiClipboardVisible && (aiClipboardEnabled || aiFormEnabled) && (item.type === "text" || item.type === "form") && <DropdownMenu><DropdownMenuTrigger asChild onClick={e => e.stopPropagation()}><Button variant="ghost" size="sm" className="h-6 px-1.5 text-[10px] text-primary" aria-label="AI 操作菜单"><Sparkles className="mr-0.5 h-3 w-3" />AI</Button></DropdownMenuTrigger><DropdownMenuContent align="end">{aiClipboardEnabled && (["table", "extract", "reply", "redact"] as ClipboardAiAction[]).map(action => <DropdownMenuItem key={action} onClick={e => { e.stopPropagation(); setAiSelection({ action, source: item.content }) }}>{clipboardAiLabels[action]}</DropdownMenuItem>)}{aiFormEnabled && <DropdownMenuItem onClick={e => { e.stopPropagation(); setAiSelection({ action: "form", source: item.content }) }}>{clipboardAiLabels.form}</DropdownMenuItem>}</DropdownMenuContent></DropdownMenu>}
                     <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                    {item.type !== "image" && item.type !== "file" && aiEntryEnabled && <Button variant="ghost" size="sm" className="h-6 text-[10px]" title="用这条文字生成三个回复版本" onClick={e => { e.stopPropagation(); void invoke("open_ai_reply_window", { text: item.content, source: "clipboard", noteId: null, action: null }).catch(error => toast.error(String(error))) }}>AI 回复</Button>}
                     {item.type !== "image" && <Button variant="ghost" size="sm" className="h-6 text-[10px]" disabled={creatingId === item.id} onClick={e=>{e.stopPropagation();if (createdIds.has(item.id)) { void findOpenTaskForClipboard({ ...item, timestamp: item.timestamp.getTime() }).then(task => task ? emit("view-todo-task", task.id) : refresh()).catch(error => toast.error(String(error))) } else void createFromItem(item)}}>{creatingId === item.id ? "创建中" : createdIds.has(item.id) ? "查看待办" : "创建待办"}</Button>}
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={e=>{e.stopPropagation();handleTogglePin(item.id)}}><Pin className={`h-3 w-3 ${item.pinned?"fill-primary text-primary":""}`}/></Button>
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={e=>{e.stopPropagation();handleCopy(item)}}><Copy className="h-3 w-3"/></Button>

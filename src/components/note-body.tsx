@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { invoke } from "@tauri-apps/api/core"
 import { open as openDialog } from "@tauri-apps/plugin-dialog"
 import { readFile } from "@tauri-apps/plugin-fs"
 import { open as openUrl } from "@tauri-apps/plugin-shell"
@@ -47,6 +48,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   const [batch, setBatch] = useState<NoteBlock[] | null>(null)
   const [links, setLinks] = useState<Map<string, NoteTaskLink>>(new Map())
   const [notice, setNotice] = useState<{ text: string; taskId?: string } | null>(null)
+  const [aiOpen, setAiOpen] = useState(false)
 
   const serializedRef = useRef(content)
   const blocksRef = useRef(blocks)
@@ -563,6 +565,20 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     return results
   }
 
+  /** 便签右键 AI：有选区时只发选区，否则发送整篇正文；不改写便签。 */
+  const runNoteAi = (action: "note_key_points" | "note_actions", block: NoteBlock | null) => {
+    const element = editingIdRef.current ? inputFor(editingIdRef.current) : null
+    const picked = element && element.selectionEnd > element.selectionStart
+      ? element.value.slice(element.selectionStart, element.selectionEnd)
+      : ""
+    const scoped = picked.trim() || (block && block.kind !== "image" ? serializedRef.current.trim() : "")
+    if (!scoped) { setMenu(null); onError("当前便签没有可处理的文字"); return }
+    setMenu(null)
+    void ensureSaved().then(() => invoke("open_ai_reply_window", {
+      text: scoped, source: "note", noteId, action,
+    })).catch(error => onError(errorText(error)))
+  }
+
   const runAction = (action: NoteMenuAction) => {
     const current = menu
     setMenu(null)
@@ -684,6 +700,16 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
               <div className="note-menu-sep" role="separator" />
               <button type="button" role="menuitem" className="note-menu-item"
                 onClick={() => { setMenu(null); onHideNote() }}>临时隐藏此便签</button>
+            </>}
+            <div className="note-menu-sep" role="separator" />
+            <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={aiOpen}
+              className="note-menu-item note-menu-sub"
+              onClick={() => setAiOpen(open => !open)}>AI 处理<span className="note-menu-caret">{aiOpen ? "▾" : "›"}</span></button>
+            {aiOpen && <>
+              <button type="button" role="menuitem" className="note-menu-item note-menu-child"
+                onClick={() => runNoteAi("note_key_points", menuBlock)}>要点总结</button>
+              <button type="button" role="menuitem" className="note-menu-item note-menu-child"
+                onClick={() => runNoteAi("note_actions", menuBlock)}>行动建议</button>
             </>}
           </>}
     </div>}

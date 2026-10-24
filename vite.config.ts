@@ -19,6 +19,10 @@ export default defineConfig({
         'invoice-recon': resolve(__dirname, 'invoice-recon.html'),
         'knowledge': resolve(__dirname, 'knowledge.html'),
         'radial-menu': resolve(__dirname, 'radial-menu.html'),
+        'batch-print': resolve(__dirname, 'batch-print.html'),
+        screenshot: resolve(__dirname, 'screenshot.html'),
+        note: resolve(__dirname, 'note.html'),
+        'ai-reply': resolve(__dirname, 'ai-reply.html'),
       }
     }
   }
