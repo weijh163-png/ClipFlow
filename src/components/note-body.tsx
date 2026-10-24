@@ -26,7 +26,7 @@ interface MenuState { blockId: string; x: number; y: number; image: boolean; sta
  * 只在「格式」组末尾追加一个动态槽位：未选中清单任务时插入待办任务，
  * 选中一项或多项时同一位置变成加入小秘书待办提醒。
  */
-export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensureSaved, onError, activeInputRef }: {
+export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensureSaved, onError, activeInputRef, showToolbar, onHideNote, menuTheme }: {
   content: string
   onChange: (content: string, immediate?: boolean) => void
   noteId: string
@@ -35,6 +35,10 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   ensureSaved: () => Promise<void>
   onError: (message: string) => void
   activeInputRef?: { current: HTMLTextAreaElement | null }
+  /** 桌面纸片是否显示完整编辑栏；主界面编辑器始终显示 */
+  showToolbar?: boolean
+  onHideNote?: () => void
+  menuTheme?: { paper: string; ink: string }
 }) {
   const [blocks, setBlocks] = useState<NoteBlock[]>(() => parseNote(content))
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -593,8 +597,8 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   const editingKind = editingId ? blocks.find(block => block.id === editingId)?.kind ?? null : null
 
   return <div className="note-body-wrap flex min-h-0 flex-1 flex-col">
-    {/* 桌面独立纸片不显示格式工具栏，也不预留高度；主界面编辑器保留完整工具栏 */}
-    {!floating && <div className="note-toolbar" role="toolbar" aria-label="插入与格式">
+    {/* 桌面纸片默认不显示格式工具栏，也不预留高度；主界面编辑器始终保留完整工具栏 */}
+    {(!floating || showToolbar) && <div className="note-toolbar" role="toolbar" aria-label="插入与格式">
       <button type="button" className={`note-tool ${editingKind === "bullet" ? "is-on" : ""}`} title="项目列表"
         aria-label="插入项目列表" onMouseDown={event => event.preventDefault()} onClick={() => applyKind("bullet")}><List className="h-3.5 w-3.5" /></button>
       <button type="button" className={`note-tool ${editingKind === "ordered" ? "is-on" : ""}`} title="编号列表"
@@ -657,19 +661,31 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       {notice.taskId && <button type="button" className="note-notice-action" onClick={() => void openNoteTask(notice.taskId as string)}>查看</button>}
       <button type="button" className="note-notice-close" aria-label="关闭提示" onClick={() => setNotice(null)}><X className="h-3 w-3" /></button>
     </div>}
-    {menu && menuBlock && <div ref={menuRef} className="note-menu" role="menu" style={{ left: menu.x, top: menu.y }}>
+    {menu && menuBlock && <div ref={menuRef} className="note-menu" role="menu"
+      style={{
+        left: menu.x, top: menu.y,
+        ["--note-menu-bg" as string]: menuTheme?.paper,
+        ["--note-menu-ink" as string]: menuTheme?.ink,
+      }}>
       {menu.image
         ? <>
             <button type="button" role="menuitem" className="note-menu-item"
               onClick={() => { void copyImage(menuBlock); setMenu(null) }}>复制图片</button>
             <button type="button" role="menuitem" className="note-menu-item is-danger" onClick={() => removeBlock(menuBlock)}>删除图片引用</button>
           </>
-        : buildNoteMenu(menu.state).map((entry, index) => {
-            if (entry.kind === "header") return <div key={index} className="note-menu-header">{entry.label}</div>
-            if (entry.kind === "separator") return <div key={index} className="note-menu-sep" role="separator" />
-            return <button key={index} type="button" role="menuitem" className={`note-menu-item ${entry.dynamic ? "is-dynamic" : ""}`}
-              onClick={() => runAction(entry.action as NoteMenuAction)}>{entry.label}</button>
-          })}
+        : <>
+            {buildNoteMenu(menu.state).map((entry, index) => {
+              if (entry.kind === "header") return <div key={index} className="note-menu-header">{entry.label}</div>
+              if (entry.kind === "separator") return <div key={index} className="note-menu-sep" role="separator" />
+              return <button key={index} type="button" role="menuitem" className={`note-menu-item ${entry.dynamic ? "is-dynamic" : ""}`}
+                onClick={() => runAction(entry.action as NoteMenuAction)}>{entry.label}</button>
+            })}
+            {onHideNote && <>
+              <div className="note-menu-sep" role="separator" />
+              <button type="button" role="menuitem" className="note-menu-item"
+                onClick={() => { setMenu(null); onHideNote() }}>临时隐藏此便签</button>
+            </>}
+          </>}
     </div>}
     {batch && <NoteBatchDialog items={batchItems} floating={floating}
       onCancel={() => setBatch(null)}

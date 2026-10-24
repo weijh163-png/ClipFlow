@@ -6,6 +6,17 @@ use std::{collections::HashSet, sync::Mutex};
 #[derive(Default)]
 pub struct HoverState(Mutex<HashSet<String>>);
 
+/// 隐私隐藏的全局状态：记录隐藏前的可见窗口，恢复时只还原这些。
+#[derive(Default)]
+pub struct PrivacyState {
+    hidden: Mutex<Option<Vec<String>>>,
+    shortcut: Mutex<(bool, Option<String>)>,
+}
+
+pub fn set_privacy_shortcut_status(app: &tauri::AppHandle, ok: bool, error: Option<String>) {
+    *app.state::<PrivacyState>().shortcut.lock().unwrap() = (ok, error);
+}
+
 fn is_collapsed(app: &tauri::AppHandle, id: &str) -> bool {
     app.state::<HoverState>().0.lock().unwrap().contains(id)
 }
@@ -31,6 +42,14 @@ pub struct Note {
     y: Option<i32>,
     width: Option<u32>,
     height: Option<u32>,
+    /// normal | desktop(贴在桌面) | hover(鼠标感应)
+    display_mode: String,
+    /// 鼠标感应离开后的不透明度百分比 1-30
+    hover_inactive_pct: u32,
+    /// 桌面纸片是否显示完整编辑工具栏
+    full_editor: bool,
+    /// 单张隐私隐藏
+    privacy_local: bool,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +109,21 @@ pub fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
     if !has_opacity {
         tx.execute("ALTER TABLE sticky_notes ADD COLUMN opacity REAL NOT NULL DEFAULT 1.0", [])
             .map_err(|e| e.to_string())?;
+    }
+    // 显示模式与隐私显示的最小扩展：只加便签自己的列，不碰业务表。
+    for (column, ddl) in [
+        ("display_mode", "ALTER TABLE sticky_notes ADD COLUMN display_mode TEXT NOT NULL DEFAULT 'normal'"),
+        ("hover_inactive_pct", "ALTER TABLE sticky_notes ADD COLUMN hover_inactive_pct INTEGER NOT NULL DEFAULT 3"),
+        ("full_editor", "ALTER TABLE sticky_notes ADD COLUMN full_editor INTEGER NOT NULL DEFAULT 0"),
+        ("privacy_local", "ALTER TABLE sticky_notes ADD COLUMN privacy_local INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let exists = tx.prepare("PRAGMA table_info(sticky_notes)").map_err(|e| e.to_string())?
+            .query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?
+            .iter().any(|name| name == column);
+        if !exists {
+            tx.execute(ddl, []).map_err(|e| e.to_string())?;
+        }
     }
     // Undo the previous release's incorrect pin/auto-hide migration when a
     // one-time recovery marker was prepared from that user's database backup.
@@ -162,10 +196,12 @@ fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
         pinned: row.get::<_, i64>(6)? != 0, auto_hide: row.get::<_, i64>(7)? != 0,
         detached: row.get::<_, i64>(8)? != 0, x: row.get(9)?, y: row.get(10)?,
         width: row.get(11)?, height: row.get(12)?, color: row.get(13)?, opacity: row.get(14)?,
+        display_mode: row.get(15)?, hover_inactive_pct: row.get(16)?,
+        full_editor: row.get::<_, i64>(17)? != 0, privacy_local: row.get::<_, i64>(18)? != 0,
     })
 }
 
-const COLUMNS: &str = "id,title,content,category,created_at,updated_at,pinned,auto_hide,detached,x,y,width,height,color,opacity";
+const COLUMNS: &str = "id,title,content,category,created_at,updated_at,pinned,auto_hide,detached,x,y,width,height,color,opacity,display_mode,hover_inactive_pct,full_editor,privacy_local";
 
 const HAS_CONTENT: &str = "trim(content)<>'' OR (trim(title)<>'' AND trim(title)<>'未命名便签')";
 const LISTED_NOTE: &str = "trim(content)<>'' OR (trim(title)<>'' AND trim(title)<>'未命名便签') OR updated_at>created_at";
@@ -393,6 +429,125 @@ pub async fn notes_apply_opacity(app: tauri::AppHandle, id: String) -> Result<()
     Ok(())
 }
 
+#[tauri::command]
+pub fn notes_set_display(app: tauri::AppHandle, id: String, mode: String) -> Result<Note, String> {
+    if !matches!(mode.as_str(), "normal" | "desktop" | "hover") {
+        return Err("显示模式无效".into());
+    }
+    let conn = open_db(&app)?;
+    if conn.execute("UPDATE sticky_notes SET display_mode=?1 WHERE id=?2", params![mode, id])
+        .map_err(|e| e.to_string())? == 0 { return Err("便签不存在".into()); }
+    let note = load(&conn, &id)?;
+    if let Some(window) = app.get_webview_window(&format!("note-{id}")) {
+        // “贴在桌面”落到桌面层；置顶优先，两种状态不会同时成立
+        let _ = window.set_always_on_bottom(mode == "desktop" && !note.pinned);
+        if mode != "desktop" { let _ = window.set_always_on_top(note.pinned); }
+    }
+    changed(&app, &id);
+    Ok(note)
+}
+
+#[tauri::command]
+pub fn notes_set_hover_pct(app: tauri::AppHandle, id: String, pct: u32) -> Result<Note, String> {
+    if !(1..=30).contains(&pct) { return Err("鼠标感应不透明度须在 1% 至 30% 之间".into()); }
+    let conn = open_db(&app)?;
+    if conn.execute("UPDATE sticky_notes SET hover_inactive_pct=?1 WHERE id=?2", params![pct, id])
+        .map_err(|e| e.to_string())? == 0 { return Err("便签不存在".into()); }
+    changed(&app, &id);
+    load(&conn, &id)
+}
+
+#[tauri::command]
+pub fn notes_set_full_editor(app: tauri::AppHandle, id: String, visible: bool) -> Result<Note, String> {
+    let conn = open_db(&app)?;
+    if conn.execute("UPDATE sticky_notes SET full_editor=?1 WHERE id=?2", params![visible, id])
+        .map_err(|e| e.to_string())? == 0 { return Err("便签不存在".into()); }
+    changed(&app, &id);
+    load(&conn, &id)
+}
+
+/// 鼠标感应的淡入淡出只改窗口原生透明度，不写数据库。
+#[tauri::command]
+pub async fn notes_set_window_alpha(app: tauri::AppHandle, id: String, alpha: f64) -> Result<(), String> {
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) { return Err("透明度无效".into()); }
+    if let Some(window) = app.get_webview_window(&format!("note-{id}")) {
+        apply_window_opacity(window, alpha).await?;
+    }
+    Ok(())
+}
+
+/// 单张隐私隐藏 / 恢复：只隐藏窗口，不动内容、位置、颜色和状态。
+#[tauri::command]
+pub async fn notes_set_privacy(app: tauri::AppHandle, id: String, hidden: bool) -> Result<(), String> {
+    {
+        let conn = open_db(&app)?;
+        conn.execute("UPDATE sticky_notes SET privacy_local=?1 WHERE id=?2", params![hidden, id])
+            .map_err(|e| e.to_string())?;
+    }
+    if hidden {
+        app.state::<HoverState>().0.lock().unwrap().remove(&id);
+        if let Some(window) = app.get_webview_window(&format!("note-{id}")) {
+            window.hide().map_err(|e| e.to_string())?;
+        }
+    } else {
+        open_window(&app, &id, None).await?;
+    }
+    changed(&app, &id);
+    Ok(())
+}
+
+fn visible_note_ids(app: &tauri::AppHandle) -> Vec<String> {
+    let Ok(conn) = open_db(app) else { return Vec::new() };
+    let Ok(mut stmt) = conn.prepare("SELECT id FROM sticky_notes WHERE detached=1 AND privacy_local=0") else { return Vec::new() };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else { return Vec::new() };
+    rows.filter_map(|r| r.ok()).collect()
+}
+
+fn local_hidden_ids(app: &tauri::AppHandle) -> Vec<String> {
+    let Ok(conn) = open_db(app) else { return Vec::new() };
+    let Ok(mut stmt) = conn.prepare("SELECT id FROM sticky_notes WHERE privacy_local=1") else { return Vec::new() };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else { return Vec::new() };
+    rows.filter_map(|r| r.ok()).collect()
+}
+
+/// 全局隐藏 / 恢复：只记录并还原隐藏前真正可见的窗口，单张隐藏的不受影响。
+#[tauri::command]
+pub async fn notes_privacy_toggle_all(app: tauri::AppHandle) -> Result<bool, String> {
+    let restore = { app.state::<PrivacyState>().hidden.lock().unwrap().take() };
+    if let Some(ids) = restore {
+        for id in ids {
+            if let Err(error) = open_window(&app, &id, None).await {
+                log::warn!("恢复便签 {id} 失败：{error}");
+            }
+        }
+        return Ok(false);
+    }
+    let mut snapshot = Vec::new();
+    for id in visible_note_ids(&app) {
+        if let Some(window) = app.get_webview_window(&format!("note-{id}")) {
+            if window.is_visible().unwrap_or(false) {
+                snapshot.push(id);
+                let _ = window.hide();
+            }
+        }
+    }
+    *app.state::<PrivacyState>().hidden.lock().unwrap() = Some(snapshot);
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn notes_privacy_status(app: tauri::AppHandle) -> serde_json::Value {
+    let all_hidden = app.state::<PrivacyState>().hidden.lock().unwrap().is_some();
+    let (ok, error) = app.state::<PrivacyState>().shortcut.lock().unwrap().clone();
+    let local_hidden = local_hidden_ids(&app);
+    serde_json::json!({
+        "all_hidden": all_hidden,
+        "local_hidden": local_hidden,
+        "shortcut_ok": ok,
+        "shortcut_error": error,
+    })
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
@@ -533,10 +688,14 @@ pub async fn open_window(app: &tauri::AppHandle, id: &str, from: Option<&str>) -
                 .inner_size(width as f64, height as f64)
                 .min_inner_size(240.0, 180.0).center().decorations(false)
                 .resizable(true).skip_taskbar(true).always_on_top(note.pinned)
+                .always_on_bottom(note.display_mode == "desktop" && !note.pinned)
+                // 先隐藏创建：定位完成后再一次性显示，避免中央闪现再跳位
+                .visible(false)
                 .build().map_err(|e| format!("打开便签失败：{e}"))?;
             if let Some((x, y)) = placement {
                 window.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())?;
             }
+            window.show().map_err(|e| e.to_string())?;
             Ok(())
         })();
         let _ = reply.send(result);
@@ -647,7 +806,7 @@ pub async fn notes_close_window(app: tauri::AppHandle, id: String) -> Result<(),
 pub async fn restore_detached(app: &tauri::AppHandle) {
     let ids = (|| -> Result<Vec<String>, String> {
         let conn = open_db(app)?;
-        let mut stmt = conn.prepare(&format!("SELECT id FROM sticky_notes WHERE detached=1 AND ({LISTED_NOTE})"))
+        let mut stmt = conn.prepare(&format!("SELECT id FROM sticky_notes WHERE detached=1 AND privacy_local=0 AND ({LISTED_NOTE})"))
             .map_err(|e| e.to_string())?;
         let ids = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())?;
@@ -774,6 +933,35 @@ mod tests {
         assert_eq!(saved.created_at, 101);
         assert_eq!(saved.updated_at, 101);
         assert!(persist_note_update(&conn, &draft, 102).is_err());
+    }
+
+    #[test]
+    fn display_fields_get_safe_defaults_without_touching_existing_notes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sticky_notes (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL,
+            category TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0, auto_hide INTEGER NOT NULL DEFAULT 0,
+            detached INTEGER NOT NULL DEFAULT 0, x INTEGER, y INTEGER, width INTEGER, height INTEGER,
+            color TEXT NOT NULL DEFAULT 'yellow', opacity REAL NOT NULL DEFAULT 1.0
+        ); INSERT INTO sticky_notes (id,title,content,auto_hide,pinned,color,opacity,created_at,updated_at)
+            VALUES ('old','旧便签','原有正文',1,1,'green',0.65,1,1);
+        CREATE TABLE snippets (id TEXT PRIMARY KEY,title TEXT NOT NULL,content TEXT NOT NULL,
+            category TEXT,created_at INTEGER NOT NULL);").unwrap();
+        ensure_schema(&mut conn).unwrap();
+        let note = load(&conn, "old").unwrap();
+        // 既有内容、颜色、透明度、置顶、贴边设置全部保留
+        assert_eq!(note.content, "原有正文");
+        assert_eq!(note.color, "green");
+        assert!((note.opacity - 0.65).abs() < 1e-9);
+        assert!(note.pinned && note.auto_hide);
+        // 新字段取安全默认值：普通显示、3%、不显示工具栏、未隐藏
+        assert_eq!(note.display_mode, "normal");
+        assert_eq!(note.hover_inactive_pct, 3);
+        assert!(!note.full_editor && !note.privacy_local);
+        // 迁移可重复执行
+        ensure_schema(&mut conn).unwrap();
+        assert_eq!(load(&conn, "old").unwrap().content, "原有正文");
     }
 
     #[test]

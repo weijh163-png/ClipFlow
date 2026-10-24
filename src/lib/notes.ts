@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core"
+import type { NoteColor } from "@/lib/note-colors"
+import type { NoteDisplayMode } from "@/lib/note-display"
 
 export interface Note {
   id: string
@@ -16,6 +18,10 @@ export interface Note {
   y: number | null
   width: number | null
   height: number | null
+  display_mode: NoteDisplayMode
+  hover_inactive_pct: number
+  full_editor: boolean
+  privacy_local: boolean
 }
 
 export const listNotes = () => invoke<Note[]>("notes_list")
@@ -26,6 +32,7 @@ export const newNoteDraft = (): Note => ({
   created_at: Date.now(), updated_at: 0, pinned: false, auto_hide: false,
   opacity: 1, color: "yellow", detached: false,
   x: null, y: null, width: null, height: null,
+  display_mode: "normal", hover_inactive_pct: 3, full_editor: false, privacy_local: false,
 })
 export const discardBlankNote = (id: string) => invoke<boolean>("notes_discard_blank", { id })
 export const updateNote = (note: Pick<Note, "id" | "title" | "content" | "category" | "updated_at">) =>
@@ -37,18 +44,31 @@ export const setNoteColor = (id: string, color: NoteColor) =>
   invoke<Note>("notes_set_color", { id, color })
 export const setNoteOpacity = (id: string, opacity: number) =>
   invoke<Note>("notes_set_opacity", { id, opacity })
+export const setNoteDisplay = (id: string, mode: NoteDisplayMode) =>
+  invoke<Note>("notes_set_display", { id, mode })
+export const setNoteHoverPct = (id: string, pct: number) =>
+  invoke<Note>("notes_set_hover_pct", { id, pct })
+export const setNoteFullEditor = (id: string, visible: boolean) =>
+  invoke<Note>("notes_set_full_editor", { id, visible })
+/** 只改窗口原生透明度，用于鼠标感应的淡入淡出，不写数据库 */
+export const setNoteWindowAlpha = (id: string, alpha: number) =>
+  invoke<void>("notes_set_window_alpha", { id, alpha })
+export const setNotePrivacy = (id: string, hidden: boolean) =>
+  invoke<void>("notes_set_privacy", { id, hidden })
+export const togglePrivacyAll = () => invoke<boolean>("notes_privacy_toggle_all")
+
+export interface PrivacyStatus {
+  all_hidden: boolean
+  local_hidden: string[]
+  shortcut_ok: boolean
+  shortcut_error: string | null
+}
+export const privacyStatus = () => invoke<PrivacyStatus>("notes_privacy_status")
 export const openNoteWindow = (id: string, from?: string) =>
   invoke<void>("notes_open_window", { id, from: from ?? null })
 
-export const NOTE_COLORS = {
-  yellow: { label: "奶油黄", paper: "#fff8dd", ink: "#423a26", dot: "#e4bc6d" },
-  pink: { label: "浅玫瑰", paper: "#fbeae8", ink: "#493434", dot: "#d9a2a0" },
-  blue: { label: "雾蓝", paper: "#eaf2f5", ink: "#304550", dot: "#94b9c8" },
-  green: { label: "鼠尾草", paper: "#eaf2e8", ink: "#30483a", dot: "#9bbfa1" },
-  purple: { label: "灰紫", paper: "#f0edf5", ink: "#403b50", dot: "#b6a8cb" },
-} as const
-export type NoteColor = keyof typeof NOTE_COLORS
-export const noteColor = (value: string) => NOTE_COLORS[value as NoteColor] ?? NOTE_COLORS.yellow
+export { NOTE_COLORS, noteColor } from "@/lib/note-colors"
+export type { NoteColor } from "@/lib/note-colors"
 
 export type NoteAiAction = "note_tidy" | "note_summary" | "note_checklist"
 export const transformNote = (action: NoteAiAction, text: string) =>

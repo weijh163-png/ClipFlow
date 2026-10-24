@@ -9,13 +9,17 @@ import "@/note.css"
 type Draft = Pick<Note, "title" | "content" | "category">
 type Preview = { action: NoteAiAction; output: string; model: string; fullSource: string; start: number; end: number }
 
-export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0, onCloseWindow }: {
+export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0, onCloseWindow, showToolbar, onHideNote, theme }: {
   note: Note
   floating?: boolean
   onSaved: (note: Note) => void
   onBack?: () => void
   closeRequested?: number
   onCloseWindow?: () => Promise<void>
+  /** 桌面纸片是否显示完整编辑栏（主界面始终显示） */
+  showToolbar?: boolean
+  onHideNote?: () => void
+  theme?: { paper: string; ink: string }
 }) {
   const [draft, setDraft] = useState<Draft>({ title: note.title === "未命名便签" ? "" : note.title, content: note.content, category: note.category })
   const [dirty, setDirty] = useState(false)
@@ -172,7 +176,8 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
 
   const noteTitle = draft.title.trim() || suggestNoteTitle(draft.content)
   const body = <NoteBody content={draft.content} onChange={changeContent} noteId={note.id} noteTitle={noteTitle}
-    floating={floating} ensureSaved={flushSave} onError={setError} activeInputRef={textRef} />
+    floating={floating} ensureSaved={flushSave} onError={setError} activeInputRef={textRef}
+    showToolbar={showToolbar} onHideNote={onHideNote} menuTheme={theme} />
 
   if (floating) return <div className="relative flex h-full min-h-0 flex-col">
     {body}
