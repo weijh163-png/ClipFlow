@@ -25,6 +25,7 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
   const [pinned, setPinned] = useState(note.pinned)
   const [autoHide, setAutoHide] = useState(note.auto_hide)
   const [undo, setUndo] = useState<{ before: string; after: string } | null>(null)
+  const [savedOnce, setSavedOnce] = useState(note.updated_at > 0)
   const textRef = useRef<HTMLTextAreaElement | null>(null)
   const draftRef = useRef(draft)
   const versionRef = useRef(note.updated_at)
@@ -32,10 +33,13 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
   const dirtyRef = useRef(false)
   const savingRef = useRef<Promise<void> | null>(null)
   const onSavedRef = useRef(onSaved)
-  onSavedRef.current = onSaved
   const onCloseWindowRef = useRef(onCloseWindow)
-  onCloseWindowRef.current = onCloseWindow
   const lastCloseRequest = useRef(0)
+
+  useEffect(() => {
+    onSavedRef.current = onSaved
+    onCloseWindowRef.current = onCloseWindow
+  })
 
   useEffect(() => {
     if (!dirtyRef.current && note.updated_at > versionRef.current) {
@@ -73,6 +77,7 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
           category: snapshot.category?.trim() || null, updated_at: versionRef.current,
         })
         versionRef.current = saved.updated_at
+        setSavedOnce(true)
         onSavedRef.current(saved)
         if (snapshot.title === draftRef.current.title && snapshot.content === draftRef.current.content && snapshot.category === draftRef.current.category) {
           dirtyRef.current = false
@@ -162,7 +167,7 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
       if (dirtyRef.current) await save()
       if (createdAsDraftRef.current && !draftRef.current.title.trim() && !draftRef.current.content.trim()) await discardBlankNote(note.id)
       onBack?.()
-    } catch (_) { /* keep editor open with unsaved text */ }
+    } catch { /* keep editor open with unsaved text */ }
   }
 
   const noteTitle = draft.title.trim() || suggestNoteTitle(draft.content)
@@ -177,7 +182,7 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
   return <div className="flex h-full min-h-0 flex-col gap-2 text-foreground">
     <div className="flex items-center gap-1">
       {!floating && <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => void leave()}>← 列表</Button>}
-      <span className="flex-1 truncate text-[11px] text-muted-foreground" aria-live="polite">{error ? "保存失败" : dirty ? "保存中…" : versionRef.current === 0 ? "草稿未保存" : "已保存"}</span>
+      <span className="flex-1 truncate text-[11px] text-muted-foreground" aria-live="polite">{error ? "保存失败" : dirty ? "保存中…" : !savedOnce ? "草稿未保存" : "已保存"}</span>
       <button title={pinned ? "取消置顶" : "置顶悬浮便签"} aria-label={pinned ? "取消置顶" : "置顶"}
         className="rounded-md p-1.5 hover:bg-secondary" onClick={() => void changeOptions(!pinned, autoHide)}>
         {pinned ? <Pin className="h-3.5 w-3.5 text-primary" /> : <PinOff className="h-3.5 w-3.5" />}

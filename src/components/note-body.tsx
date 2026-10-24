@@ -40,11 +40,8 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
 
   const serializedRef = useRef(content)
   const blocksRef = useRef(blocks)
-  blocksRef.current = blocks
   const editingIdRef = useRef<string | null>(null)
-  editingIdRef.current = editingId
-  const textRefs = useRef(new Map<string, HTMLTextAreaElement>())
-  const refCallbacks = useRef(new Map<string, (element: HTMLTextAreaElement | null) => void>())
+  const bodyRef = useRef<HTMLDivElement | null>(null)
   const pendingFocus = useRef<FocusTarget | null>(null)
   const historyRef = useRef<string[]>([])
   const futureRef = useRef<string[]>([])
@@ -90,9 +87,15 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   }, [onChange])
 
   const undoRef = useRef(undo)
-  undoRef.current = undo
   const redoRef = useRef(redo)
-  redoRef.current = redo
+
+  // 输入框事件之外的最新值：统一在渲染提交后同步，避免渲染期写 ref。
+  useEffect(() => {
+    blocksRef.current = blocks
+    editingIdRef.current = editingId
+    undoRef.current = undo
+    redoRef.current = redo
+  }, [blocks, editingId, undo, redo])
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -138,25 +141,17 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     return () => { window.removeEventListener("mousedown", onPointer); window.removeEventListener("keydown", onKey) }
   }, [menu])
 
-  const textRef = (id: string) => {
-    const cached = refCallbacks.current.get(id)
-    if (cached) return cached
-    const callback = (element: HTMLTextAreaElement | null) => {
-      if (element) textRefs.current.set(id, element)
-      else textRefs.current.delete(id)
-    }
-    refCallbacks.current.set(id, callback)
-    return callback
-  }
+  const inputFor = (id: string) =>
+    bodyRef.current?.querySelector<HTMLTextAreaElement>(`textarea[data-block-id="${id}"]`) ?? null
 
   useLayoutEffect(() => {
-    textRefs.current.forEach(element => {
+    bodyRef.current?.querySelectorAll<HTMLTextAreaElement>("textarea.note-block-input").forEach(element => {
       element.style.height = "0px"
       element.style.height = `${element.scrollHeight}px`
     })
     const pending = pendingFocus.current
     if (!pending) return
-    const element = textRefs.current.get(pending.id)
+    const element = inputFor(pending.id)
     if (!element) return
     pendingFocus.current = null
     element.focus()
@@ -166,7 +161,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
 
   const startEdit = (id: string, caret: number | "end" = "end") => {
     if (editingIdRef.current === id) {
-      const element = textRefs.current.get(id)
+      const element = inputFor(id)
       if (element) {
         element.focus()
         const at = caret === "end" ? element.value.length : caret
@@ -285,7 +280,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   const wrapInline = (marker: string) => {
     const id = editingIdRef.current
     if (!id) return
-    const element = textRefs.current.get(id)
+    const element = inputFor(id)
     const block = blocksRef.current.find(item => item.id === id)
     if (!element || !block) return
     const start = element.selectionStart
@@ -427,7 +422,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       <button type="button" className="note-tool" title="重做" aria-label="重做"
         onMouseDown={event => event.preventDefault()} onClick={redo}><Redo2 className="h-3.5 w-3.5" /></button>
     </div>
-    <div className={`note-body min-h-0 flex-1 overflow-y-auto ${floating ? "note-body-floating" : ""}`}>
+    <div ref={bodyRef} className={`note-body min-h-0 flex-1 overflow-y-auto ${floating ? "note-body-floating" : ""}`}>
       {blocks.map((block, index) => <div key={block.id}
         className={`note-block note-block-${block.kind} ${block.checked ? "is-checked" : ""}`}
         data-kind={block.kind}
@@ -441,7 +436,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
         {block.kind === "image"
           ? <img className="note-image" src={block.src} alt={block.alt || "便签图片"} draggable={false} />
           : editingId === block.id
-            ? <textarea ref={textRef(block.id)} className="note-block-input" value={block.text} rows={1}
+            ? <textarea className="note-block-input" value={block.text} rows={1} data-block-id={block.id}
                 aria-label="便签内容" placeholder={placeholderFor(block)}
                 onChange={event => updateText(block.id, event.target.value)}
                 onKeyDown={event => onKeyDown(event, block, index)}
