@@ -1,0 +1,164 @@
+import { useState } from "react"
+import { Activity, BookLock, Pencil, Save } from "lucide-react"
+import { api, type Bundle } from "./api"
+
+export function AuditView({ bundle }: { bundle: Bundle }) {
+  const [editing, setEditing] = useState(false)
+  const [form, setForm] = useState({
+    goal: bundle.contract?.goal || "",
+    scope: bundle.contract?.scope || "",
+    known_facts: bundle.contract?.known_facts || "",
+    success_criteria: bundle.contract?.success_criteria || "",
+    resources: bundle.contract?.resources || "",
+    hard_constraints: bundle.contract?.hard_constraints || "",
+    missing_info: bundle.contract?.missing_info || "",
+  })
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState("")
+
+  const calls = bundle.api_calls || []
+  const failed = calls.filter((call: any) => call.status !== "OK").length
+  const avgLatency = calls.length > 0
+    ? Math.round(calls.reduce((sum: number, call: any) => sum + (call.latency_ms || 0), 0) / calls.length)
+    : 0
+  const models = [...new Set(calls.map((call: any) => call.actual_model).filter(Boolean))] as string[]
+
+  const save = async () => {
+    setSaving(true)
+    setError("")
+    try {
+      await api.updateContract(bundle.session.id, form)
+      setEditing(false)
+    } catch (reason) {
+      setError(String(reason))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="cv-card">
+        <div className="flex items-center justify-between">
+          <div className="cv-h mb-0"><BookLock className="h-3 w-3" /> 决策契约（v{bundle.contract?.version ?? 1}）</div>
+          <button className="cv-btn cv-btn-ghost" onClick={() => setEditing(value => !value)}>
+            <Pencil className="h-3 w-3" /> {editing ? "取消" : "修改"}
+          </button>
+        </div>
+        <div className="mt-2 rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-2">
+          <p className="cv-label">原始问题（不可篡改）</p>
+          <p className="text-[11.5px] leading-relaxed">{bundle.session.issue_text}</p>
+        </div>
+        {editing ? (
+          <div className="mt-2 space-y-1.5">
+            {([
+              ["goal", "真实目标"],
+              ["scope", "范围（时间/地域/组织）"],
+              ["known_facts", "已知事实（每行一条）"],
+              ["success_criteria", "成功标准（每行一条）"],
+              ["resources", "预算与资源"],
+              ["hard_constraints", "硬约束（每行一条）"],
+              ["missing_info", "缺失信息（每行一条）"],
+            ] as const).map(([key, label]) => (
+              <div key={key}>
+                <label className="cv-label">{label}</label>
+                <textarea
+                  className="cv-textarea"
+                  style={{ minHeight: key === "goal" ? 48 : 56 }}
+                  value={(form as any)[key]}
+                  onChange={event => setForm({ ...form, [key]: event.target.value })}
+                />
+              </div>
+            ))}
+            {error && <p className="text-[10.5px]" style={{ color: "var(--destructive)" }}>{error}</p>}
+            <div className="flex justify-end gap-1.5">
+              <button className="cv-btn cv-btn-ghost" onClick={() => setEditing(false)}>取消</button>
+              <button className="cv-btn cv-btn-primary" disabled={saving} onClick={save}>
+                <Save className="h-3 w-3" /> 保存为新版本
+              </button>
+            </div>
+            <p className="text-[10px] leading-relaxed text-muted-foreground">
+              修改会生成新版本，原始问题与历史版本保留。任何后续总结都不能悄悄改写最初目标。
+            </p>
+          </div>
+        ) : (
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <Field label="真实目标" value={bundle.contract?.goal} />
+            <Field label="范围" value={bundle.contract?.scope} />
+            <Field label="预算与资源" value={bundle.contract?.resources} />
+            <Field label="编辑者" value={bundle.contract?.edited_by} />
+            <Field label="已知事实" value={bundle.contract?.known_facts} multiline />
+            <Field label="成功标准" value={bundle.contract?.success_criteria} multiline />
+            <Field label="硬约束" value={bundle.contract?.hard_constraints} multiline />
+            <Field label="缺失信息" value={bundle.contract?.missing_info} multiline />
+          </div>
+        )}
+      </div>
+
+      <div className="cv-card">
+        <div className="cv-h"><Activity className="h-3 w-3" /> 模型调用记录</div>
+        <div className="mb-1.5 flex flex-wrap gap-1.5 text-[10px]">
+          <span className="cv-chip">共 {calls.length} 次</span>
+          <span className="cv-chip">失败 {failed} 次</span>
+          <span className="cv-chip">平均 {(avgLatency / 1000).toFixed(1)} 秒</span>
+          {models.map(model => <span key={model} className="cv-chip">{model}</span>)}
+        </div>
+        {calls.length === 0 ? (
+          <p className="cv-sub cv-muted">还没有调用记录。</p>
+        ) : (
+          <table className="cv-table">
+            <thead>
+              <tr><th style={{ width: 120 }}>阶段</th><th style={{ width: 110 }}>角色</th><th>实际模型</th><th style={{ width: 64 }}>耗时</th><th style={{ width: 132 }}>状态</th></tr>
+            </thead>
+            <tbody>
+              {calls.map((call: any, index: number) => (
+                <tr key={index}>
+                  <td className="cv-muted">{call.phase}</td>
+                  <td className="cv-muted">{call.role_id}</td>
+                  <td className="cv-mono">{call.actual_model || "—"}</td>
+                  <td className="cv-num">{call.latency_ms ? `${(call.latency_ms / 1000).toFixed(1)}s` : "—"}</td>
+                  <td>
+                    <span className={`council-badge ${call.status === "OK" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-rose-200 bg-rose-50 text-rose-800"}`}>
+                      {call.status}
+                    </span>
+                    {call.error && <p className="mt-0.5 line-clamp-3 text-[9.5px] leading-tight text-muted-foreground">{String(call.error).slice(0, 160)}</p>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
+          不记录 Authorization 头；模型名称为接口真实返回的名字，不是我们写死的清单。
+        </p>
+      </div>
+
+      {bundle.role_snapshot && (
+        <div className="cv-card">
+          <p className="cv-h">本场角色快照（冻结于 {new Date(bundle.role_snapshot.created_at * 1000).toLocaleString("zh-CN")}）</p>
+          <div className="flex flex-wrap gap-1">
+            {(bundle.role_snapshot.snapshot || [])
+              .filter((role: any) => role.enabled === 1)
+              .map((role: any) => (
+                <span key={role.id} className="cv-chip">{role.name} · {role.prompt_version}</span>
+              ))}
+          </div>
+          <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
+            改动角色设置不会影响历史会话，只对之后的会话生效。
+          </p>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Field({ label, value, multiline }: { label: string; value?: string | null; multiline?: boolean }) {
+  return (
+    <div>
+      <p className="cv-label">{label}</p>
+      <p className={`${multiline ? "whitespace-pre-wrap" : ""} text-[11px] leading-relaxed`}>
+        {value && String(value).trim() ? value : <span className="cv-muted">（未填写）</span>}
+      </p>
+    </div>
+  )
+}

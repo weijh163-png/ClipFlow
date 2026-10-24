@@ -127,6 +127,10 @@ export default function App() {
   const [cloudProgress, setCloudProgress] = useState('')
   const [cloudError, setCloudError] = useState('')
   const [cloudRules, setCloudRules] = useState<any[]>([])
+  // V5.0 §08：当前 AI 服务商与收费确认。DeepSeek 只作为手动选项，绝不自动选中。
+  const [aiProvider, setAiProvider] = useState('openrouter')
+  const [chargeConfirm, setChargeConfirm] = useState(false)
+  const [pendingResume, setPendingResume] = useState('')
   const [learningScope, setLearningScope] = useState(LS.get('learningScope', ''))
   const cloudRequest = useRef('')
   const busyRef = useRef(false)
@@ -145,6 +149,7 @@ export default function App() {
     listen<any>('cloud-recon-progress', e => { if (e.payload.request_id === cloudRequest.current) setCloudProgress(e.payload.message) })
       .then(fn => { if (disposed) fn(); else unlisten = fn }).catch(() => {})
     invoke<any[]>('cloud_recon_rules').then(setCloudRules).catch(() => {})
+    invoke<any>('ai_load_config').then(c => setAiProvider(c.provider || 'openrouter')).catch(() => {})
     return () => { disposed = true; unlisten?.() }
   }, [])
   const acceptCloudEnvelope = (envelope: any) => {
@@ -152,15 +157,18 @@ export default function App() {
     setSelectedGroup(null); setSelectedAlert(null); setFixedItems(new Set()); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()); setActiveSplit(null)
   }
   const currentLearningScope = () => learningScope.trim() || fileB.split(/[\\/]/).pop() || null
-  const runCloud = async () => {
+  const runCloud = async (confirmed = false, resume = pendingResume) => {
     if (busyRef.current || !fileA || !fileB) return
+    // V5.0 §08：收费模式必须在发起前明确告知，且只有用户确认后才真正提交。
+    if (aiProvider === 'deepseek' && !confirmed) { setPendingResume(resume); setChargeConfirm(true); return }
+    setChargeConfirm(false)
     busyRef.current = true; setCloudBusy(true); setCloudError(''); setCloudProgress('准备完整数据…')
     const requestId = crypto.randomUUID(); cloudRequest.current = requestId
     try {
-      const envelope = await invoke<any>('cloud_reconcile_files', { fileBook: fileA, fileBank: fileB, opts: reconOptions, requestId, learningScope: currentLearningScope() })
+      const envelope = await invoke<any>('cloud_reconcile_files', { fileBook: fileA, fileBank: fileB, opts: reconOptions, requestId, learningScope: currentLearningScope(), resumeSessionId: resume || null })
       if (cloudRequest.current === requestId) acceptCloudEnvelope(envelope)
     } catch (e) { setCloudError(String(e)) }
-    finally { busyRef.current = false; setCloudBusy(false) }
+    finally { busyRef.current = false; setCloudBusy(false); setPendingResume('') }
   }
   const cloudDecision = async (matchId: string, action: string) => {
     if (busyRef.current || !cloud) return
@@ -371,13 +379,22 @@ export default function App() {
         </div>
         {/* 数据信息栏 */}
         <div style={{ padding: '6px 20px 10px 56px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 12, color: T.t3 }}>
-          <label style={{ color: T.t2, display: 'flex', alignItems: 'center', gap: 5 }}><input type="checkbox" disabled={loading || cloudBusy} checked={autoCloud} onChange={e => { setAutoCloud(e.target.checked); LS.set('autoCloud', e.target.checked) }} />本地完成后自动云端复核</label>
+          <label style={{ color: T.t2, display: 'flex', alignItems: 'center', gap: 5 }}><input type="checkbox" disabled={loading || cloudBusy} checked={autoCloud} onChange={e => { setAutoCloud(e.target.checked); LS.set('autoCloud', e.target.checked) }} />本地完成后运行 AI辅助增强</label>
           <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>规则适用企业/账户 <input aria-label="规则适用企业或账户" value={learningScope} disabled={loading || cloudBusy} placeholder="如：科桥-中行3965" onChange={e => { setLearningScope(e.target.value); LS.set('learningScope', e.target.value) }} style={{ width: 160, border: `1px solid ${T.border}`, borderRadius: 6, background: T.card, padding: '4px 8px', color: T.t1 }} /></label>
-          <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={runCloud} style={{ background: T.blueBg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 10px', color: T.brand, fontSize: 12, cursor: 'pointer' }}>AI 原表全量复核</button>
+          <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={() => runCloud()} style={{ background: T.blueBg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 10px', color: T.brand, fontSize: 12, cursor: 'pointer' }}>AI辅助增强</button>
+          {aiProvider === 'deepseek' && <span style={{ color: '#B45309', fontWeight: 600 }}>当前为 DeepSeek Flash（收费）</span>}
           <span>交易明细及复核所需原表内容发送至所配置的 AI 服务商；金额和方向保持不变</span>
           {!result && cloudBusy && <span role="status">{cloudProgress || '正在复核原始文件…'}</span>}
           {LS.get('lastCloudSession', '') && <button disabled={loading || cloudBusy} onClick={restoreCloud}>恢复上次云端任务</button>}
+          {cloud?.status === 'partial' && <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={() => runCloud(false, cloud.session_id)}>继续未完成批次</button>}
           {!result && cloudError && <span role="alert" style={{ color: T.red }}>{cloudError}</span>}
+          {chargeConfirm && <div role="alert" style={{ flexBasis: '100%', padding: '8px 10px', border: '1px solid #FDBA74', background: '#FFF7ED', borderRadius: 8, color: '#9A3412', lineHeight: 1.6 }}>
+            <b>正在使用 DeepSeek Flash（收费）。</b>这是你手动选择的付费服务，本次核对会按数据量自动分片提交（单片按模型工作容量切分，可多于 3 片），费用由 DeepSeek 账户按官方单价实时计扣。免费模型不会因此被改动，DeepSeek 也不会在自动路径中被选中。
+            <div style={{ marginTop: 6, display: 'flex', gap: 8 }}>
+          <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={() => runCloud(true)} style={{ border: '1px solid #FDBA74', background: '#fff', borderRadius: 6, padding: '3px 10px', fontSize: 12, cursor: 'pointer', color: '#9A3412', fontWeight: 600 }}>确认并发起（产生费用）</button>
+              <button disabled={cloudBusy} onClick={() => setChargeConfirm(false)} style={{ border: `1px solid ${T.border}`, background: '#fff', borderRadius: 6, padding: '3px 10px', fontSize: 12, cursor: 'pointer' }}>取消</button>
+            </div>
+          </div>}
           {dataPeriod ? (
             <span>对账期间：<span style={{ color: T.t1, fontWeight: 500 }}>{dataPeriod}</span></span>
           ) : (

@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
   Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, Power,
-  Layout, ChevronRight, Building2, ReceiptText, Camera, Printer,
+  Layout, ChevronRight, Building2, ReceiptText, Camera, Printer, Scale,
 } from "lucide-react"
 import { listen } from "@tauri-apps/api/event"
 import { save, open } from "@tauri-apps/plugin-dialog"
@@ -333,6 +333,13 @@ export default function MainApp() {
                     <div className="px-4 py-2.5 flex items-center justify-between gap-2">
                       <span className="text-xs">剪切板显示 AI 按钮</span>
                       <Switch checked={aiClipboardVisible && (aiClipboardEnabled || aiFormEnabled)} disabled={!aiClipboardEnabled && !aiFormEnabled} onCheckedChange={setAiClipboardVisible} className="scale-75" />
+                    </div>
+                    <div onClick={() => { setSettingsOpen(false); invoke("dc_open").catch(console.error) }} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
+                      <div>
+                        <p className="text-xs flex items-center gap-1.5"><Scale className="h-3 w-3 text-primary" />AI 决策委员会</p>
+                        <p className="text-[10px] text-muted-foreground">多 AI 专家讨论 · 证据审查 · 人工裁决</p>
+                      </div>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
                     <button className="w-full px-4 py-2.5 text-left text-xs text-primary hover:bg-secondary/30" onClick={() => { setSettingsOpen(false); setAiSettingsOpen(true) }}>配置 AI 服务</button>
                   </div>
