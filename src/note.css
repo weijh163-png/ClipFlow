@@ -1,0 +1,143 @@
+.note-window { font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+.note-hover-tab { cursor: pointer; font-size: 10px; line-height: 1; color: inherit; }
+.note-hover-tab:hover { background: color-mix(in srgb, currentColor 9%, transparent); }
+.note-window-action {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; border-radius: 5px; cursor: pointer;
+}
+.note-window-action:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+.note-window-controls { opacity: 0; pointer-events: none; transition: opacity 100ms ease; }
+.note-window-header:hover .note-window-controls,
+.note-window-header:focus-within .note-window-controls { opacity: 1; pointer-events: auto; }
+.note-window-header:has([aria-expanded="true"]) .note-window-controls { opacity: 1; pointer-events: auto; }
+.note-window-resize {
+  background: linear-gradient(135deg, transparent 0 55%, color-mix(in srgb, currentColor 35%, transparent) 55% 63%, transparent 63% 72%, color-mix(in srgb, currentColor 35%, transparent) 72% 80%, transparent 80%);
+}
+.note-paper-text { color: inherit; font-family: inherit; }
+.note-paper-text::placeholder { color: color-mix(in srgb, currentColor 45%, transparent); }
+.note-paper-text::-webkit-scrollbar { width: 7px; }
+.note-paper-text::-webkit-scrollbar-thumb { border-radius: 5px; background: color-mix(in srgb, currentColor 20%, transparent); }
+@media (prefers-reduced-motion: reduce) { .note-window-controls { transition: none; } }
+
+/* 块级编辑区：正文按 Markdown 行渲染，保持纸面观感 */
+.note-body-wrap { position: relative; }
+.note-editor-body { display: flex; min-height: 0; }
+.note-toolbar {
+  display: flex; align-items: center; gap: 1px; flex-shrink: 0;
+  padding: 2px 0 1px; overflow-x: auto; scrollbar-width: none;
+}
+.note-toolbar::-webkit-scrollbar { display: none; }
+.note-tool {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  width: 24px; height: 22px; border-radius: 5px; cursor: pointer;
+  color: inherit; opacity: .62;
+}
+.note-tool:hover { background: color-mix(in srgb, currentColor 10%, transparent); opacity: .95; }
+.note-tool.is-on { background: color-mix(in srgb, currentColor 14%, transparent); opacity: 1; }
+.note-tool-wide { width: auto; gap: 3px; padding: 0 6px; }
+.note-tool-text { font-size: 11px; line-height: 1; }
+.note-tool-divider {
+  flex-shrink: 0; width: 1px; height: 12px; margin: 0 3px;
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+.note-body {
+  min-height: 0; overflow-y: auto; overflow-x: hidden;
+  padding: 0 1px 4px; font-size: 14px; line-height: 1.6;
+}
+.note-body-floating { font-size: 15px; padding: 2px 5px 8px; }
+.note-block {
+  display: flex; align-items: flex-start; gap: 5px;
+  border-radius: 4px; padding: 0 2px;
+}
+.note-block:hover { background: color-mix(in srgb, currentColor 5%, transparent); }
+.note-block-input, .note-block-text {
+  flex: 1; min-width: 0; display: block; margin: 0; padding: 1px 0;
+  font: inherit; line-height: inherit; color: inherit;
+  background: transparent; border: 0; outline: 0; resize: none; overflow: hidden;
+  white-space: pre-wrap; word-break: break-word;
+}
+.note-block-text { min-height: 1.6em; cursor: text; }
+.note-block-text:empty::before { content: attr(data-placeholder); opacity: .38; }
+.note-block-input::placeholder { opacity: .38; }
+.note-check {
+  flex-shrink: 0; width: 15px; height: 15px; margin-top: 3px;
+  accent-color: currentColor; cursor: pointer;
+}
+.note-glyph {
+  flex-shrink: 0; min-width: 13px; padding-top: 1px;
+  opacity: .6; user-select: none; font-variant-numeric: tabular-nums;
+}
+.note-block.is-checked .note-block-text { text-decoration: line-through; opacity: .5; }
+.note-block.is-checked .note-block-input { opacity: .5; }
+.note-block-heading .note-block-input,
+.note-block-heading .note-block-text { font-weight: 600; font-size: 1.1em; }
+.note-block-quote .note-block-input,
+.note-block-quote .note-block-text { padding-left: 8px; border-left: 2px solid color-mix(in srgb, currentColor 25%, transparent); }
+.note-block-image { padding: 2px; }
+.note-image { display: block; max-width: 100%; max-height: 220px; border-radius: 6px; }
+.note-code {
+  font-family: ui-monospace, Consolas, "Courier New", monospace; font-size: .92em;
+  padding: 0 3px; border-radius: 3px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.note-link { color: inherit; opacity: .92; text-decoration: underline; text-underline-offset: 2px; }
+
+/* 清单项右键菜单 */
+.note-menu {
+  position: fixed; z-index: 50; min-width: 186px; padding: 4px;
+  border-radius: 8px; background: #fff; color: #2b2b2b;
+  border: 1px solid rgba(0, 0, 0, .12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+}
+.note-menu-item {
+  display: block; width: 100%; padding: 6px 8px; border-radius: 5px;
+  text-align: left; font-size: 12px; cursor: pointer; color: inherit;
+}
+.note-menu-item:hover { background: rgba(0, 0, 0, .06); }
+.note-menu-hint { padding: 2px 8px 4px; font-size: 11px; color: #9a6a1f; }
+
+/* 加入待办后的轻提示 */
+.note-notice {
+  display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+  margin: 2px 1px 0; padding: 4px 8px; border-radius: 6px; font-size: 11px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.note-notice-action { text-decoration: underline; text-underline-offset: 2px; flex-shrink: 0; }
+.note-notice-close { opacity: .6; display: inline-flex; flex-shrink: 0; }
+
+/* 添加待办提醒弹窗 */
+.note-dialog-mask {
+  position: absolute; inset: 0; z-index: 60; display: flex;
+  align-items: center; justify-content: center; padding: 8px;
+  background: rgba(30, 25, 15, .3);
+}
+.note-dialog {
+  width: 100%; max-width: 300px; max-height: 100%; overflow-y: auto;
+  background: #fff; color: #2b2b2b; border-radius: 10px;
+  padding: 10px 12px; font-size: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .25);
+}
+.note-dialog-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+.note-dialog-field { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.note-dialog-field > span { font-size: 11px; color: #777; }
+.note-dialog-field input {
+  width: 100%; height: 26px; padding: 0 6px; font-size: 12px;
+  color: #2b2b2b; background: #fff; border: 1px solid #dcdcdc;
+  border-radius: 5px; outline: none;
+}
+.note-dialog-field input:focus { border-color: #c08a2a; }
+.note-dialog-row { display: flex; gap: 8px; margin-top: 6px; }
+.note-dialog-hint { margin-top: 6px; font-size: 11px; color: #666; }
+.note-dialog-warn { margin-top: 4px; font-size: 11px; color: #a15c00; line-height: 1.5; }
+.note-dialog-error { margin-top: 4px; font-size: 11px; color: #b3261e; }
+.note-dialog-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 10px; }
+.note-dialog-primary {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 66px; padding: 4px 10px; font-size: 12px;
+  color: #fff; background: #b8862b; border-radius: 5px; cursor: pointer;
+}
+.note-dialog-primary:disabled { opacity: .6; cursor: default; }
+.note-dialog-secondary {
+  padding: 4px 10px; font-size: 12px; color: #444;
+  background: #fff; border: 1px solid #dcdcdc; border-radius: 5px; cursor: pointer;
+}
