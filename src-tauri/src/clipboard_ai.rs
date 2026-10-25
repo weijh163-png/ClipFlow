@@ -121,7 +121,7 @@ async fn send_reply_request(config: &crate::deepseek_client::AIConfig, qr: &Quic
                 if let Some(first) = messages.first_mut() {
                     if first["role"] == json!("system") {
                         first["content"] = json!(format!(
-                            "{}\n输出纪律：versions 数组必须恰好 3 个对象，按 natural、eq、pro 顺序各一个，禁止输出第 4 条；每条 text 是 15～60 个汉字、可直接发送的回复正文，禁止复述或转述用户的问题。",
+                            "{}\n输出纪律：versions 数组必须恰好 3 个对象，按 natural、eq、pro 顺序各一个，禁止输出第 4 条；每条 text 是可直接发送的回复正文，禁止复述或转述用户的问题。",
                             first["content"].as_str().unwrap_or("")
                         ));
                     }
@@ -369,7 +369,7 @@ fn reply_system_prompt(target: Option<&str>, hint: Option<&str>) -> String {
 {{\"kind\":\"eq\",\"label\":\"高情商版\",\"text\":\"…\"}},\
 {{\"kind\":\"pro\",\"label\":\"专业版\",\"text\":\"…\"}}],\
 \"risks\":[\"只写重大且具体的风险，没有就空数组\"],\"how_to_say\":\"明确事实、对方可能关注的点（必须用可能）、潜在误解、建议表达策略\"}}\n\
-硬性要求：每条 15-50 个汉字，优先一句话，复杂场景以准确完整为先，不机械截断；三版策略要有区别而不是换词；\
+硬性要求：每条尽量简短（一两句话），复杂场景以准确完整为先，允许根据内容适当加长，不机械截断；三版策略要有区别而不是换词；\
 高情商不等于恭维，禁止空话套话和机械道歉；不得编造金额、日期、税率、主体、发票号、账号、付款安排、审批授权或工作进展；\
 未核实时不随意认责、不认定谁对谁错，也不替用户作出承诺；不要输出“已确认安全”之类的安全声明。"
     )
@@ -391,10 +391,11 @@ pub fn parse_reply_json(raw: &str) -> Result<(String, String, Vec<AiReplyVersion
     let target = REPLY_TARGETS.iter().find(|item| **item == target).copied().unwrap_or("未知").to_string();
     let scene = value["scene"].as_str().unwrap_or("其他").trim().to_string();
 
-    let items = value["versions"].as_array().filter(|items| items.len() == 3)
+    // 结果第一：至少 3 条即接受，多于 3 条取前 3（模型偶发多输出时不再整体丢弃）。
+    let items = value["versions"].as_array().filter(|items| items.len() >= 3)
         .ok_or("AI 未返回三个可用版本，请重试或切换模型")?;
     let versions = [("natural", "自然版"), ("eq", "高情商版"), ("pro", "专业版")]
-        .into_iter().zip(items).map(|((kind, label), item)| {
+        .into_iter().zip(items.iter().take(3)).map(|((kind, label), item)| {
             let text = item["text"].as_str().unwrap_or("").trim();
             if text.is_empty() { return Err("AI 未返回三个可用版本，请重试或切换模型".to_string()); }
             Ok(AiReplyVersion { kind: kind.into(), label: label.into(), text: text.into() })
@@ -428,10 +429,7 @@ async fn ai_reply_inner<F: Fn() -> bool>(text: String, target: Option<String>, h
     if config.api_key.trim().is_empty() { return Err("请先在设置中配置 AI 服务的 API Key".into()); }
     // 快捷回复独立配置：模型/超时/输出上限按此路由，不影响其他 AI 模块。
     let quick_reply = load_quick_reply_config();
-    // 口令§3：指定模型模式每条 30~60 字（校验放宽至 15-60，允许适当延长）；
-    // follow 模式保持改造前的 15-50 原样，完全兼容现有行为。
-    let length_range = if quick_reply.mode == "model" || quick_reply.mode == "auto" { 15..=60 } else { 15..=50 };
-    let mut body = json!({
+    let body = json!({
         "model": config.model,
         "messages": [
             {"role": "system", "content": reply_system_prompt(target.as_deref(), hint.as_deref())},
@@ -444,26 +442,17 @@ async fn ai_reply_inner<F: Fn() -> bool>(text: String, target: Option<String>, h
     let mut response = send_reply_request(&config, &quick_reply, body.clone()).await?;
     if cancelled() { return Err("已取消本次生成".into()); }
     let mut raw = response["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
-    // 首次解析：格式错误或字数超限都给一次纠正重试（正常路径零额外请求）。
+    // 结果第一：只对"格式不是可用的三版 JSON"做一次干净重发（不带坏输出进对话——
+    // 实测小模型看到自己的坏输出后反而模仿着输出更多垃圾；temperature 0.4 下重发有机会直接成功）。
+    // 字数不做硬校验，只要解析出三版就交付，避免把有效回复拦成"没有结果"。
     let mut parsed = parse_reply_json(&raw).ok();
-    let fix_reason = match &parsed {
-        Some(p) if p.2.iter().all(|v| length_range.contains(&v.text.chars().count())) => None,
-        Some(_) => Some(format!("上一版有回复字数不符合要求（每条需{}～{}字，含标点）。", length_range.start(), length_range.end())),
-        None => Some("上一版不是符合要求的三版回复 JSON（需要 target/scene/versions×3/risks/how_to_say）。".into()),
-    };
-    if let Some(reason) = fix_reason {
+    if parsed.is_none() {
         // 已取消就不必再发一次请求
         if cancelled() { return Err("已取消本次生成".into()); }
-        body["messages"].as_array_mut().unwrap().push(json!({"role":"assistant","content":raw}));
-        body["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":format!("{reason}请根据原始材料重新给出完整的严格 JSON，三条回复各在字数范围内（{}～{}字，含标点），保持自然、高情商、专业三种表达，不截断句子，不编造事实、不随意认责或承诺。", length_range.start(), length_range.end())}));
-        response = send_reply_request(&config, &quick_reply, body).await?;
+        response = send_reply_request(&config, &quick_reply, body.clone()).await?;
         if cancelled() { return Err("已取消本次生成".into()); }
         raw = response["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
-        let retried = parse_reply_json(&raw)?;
-        if retried.2.iter().any(|v| !length_range.contains(&v.text.chars().count())) {
-            return Err(format!("AI 回复字数仍未满足每条{}～{}字，请重新生成", length_range.start(), length_range.end()));
-        }
-        parsed = Some(retried);
+        parsed = Some(parse_reply_json(&raw)?);
     }
     let (target, scene, versions, risks, how_to_say) = parsed.expect("纠正重试后必然已解析成功");
     Ok(AiReplyResult {
@@ -572,6 +561,15 @@ mod tests {
         // 未知对象回落为“未知”
         let unknown = r#"{"target":"老板的朋友","versions":[{"text":"a"},{"text":"b"},{"text":"c"}]}"#;
         assert_eq!(parse_reply_json(unknown).unwrap().0, "未知");
+        // 结果第一：模型偶发输出 4 条时取前 3 条交付，不再整体丢弃
+        let four = r#"{"target":"客户","scene":"催款","versions":[
+            {"kind":"natural","label":"自然版","text":"第一条"},
+            {"kind":"eq","label":"高情商版","text":"第二条"},
+            {"kind":"pro","label":"专业版","text":"第三条"},
+            {"kind":"pro","label":"专业版","text":"重复的第四条"}]}"#;
+        let parsed = parse_reply_json(four).expect("4 条应容错接受");
+        assert_eq!(parsed.2.len(), 3);
+        assert_eq!(parsed.2[2].text, "第三条", "应取前 3 条，丢弃多余的第 4 条");
     }
 
     #[test]
@@ -581,8 +579,9 @@ mod tests {
         let hinted = reply_system_prompt(None, Some("shorter"));
         assert!(hinted.contains("再简短"));
         assert!(hinted.contains("未知"));
-        assert!(hinted.contains("15-50"));
         assert!(hinted.contains("不随意认责"));
+        // 字数硬校验已取消：prompt 不再包含具体字数窗
+        assert!(!hinted.contains("15-50"));
     }
 
     #[tokio::test]
@@ -605,7 +604,6 @@ mod tests {
         assert_eq!(result.versions.iter().map(|v| v.kind.as_str()).collect::<Vec<_>>(), ["natural", "eq", "pro"]);
         assert!(result.versions.iter().all(|v| !v.text.trim().is_empty()));
         let lengths = result.versions.iter().map(|v| v.text.chars().count()).collect::<Vec<_>>();
-        assert!(lengths.iter().all(|n| (15..=50).contains(n)), "回复字数超出默认范围：{lengths:?}");
         println!("LIVE AI reply model={} lengths={lengths:?}", result.model);
     }
 
