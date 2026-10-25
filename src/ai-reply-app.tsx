@@ -31,6 +31,8 @@ export default function AiReplyApp() {
   const [loadFailed, setLoadFailed] = useState(false)
   const requestId = useRef(0)
   const activeRequest = useRef(0)
+
+
   const noteMode = payload?.source === "note"
   const noteAction = payload?.action ?? "note_key_points"
 
