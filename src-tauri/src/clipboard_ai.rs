@@ -1,6 +1,237 @@
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::PathBuf;
+
+// ═══════════════════════════════════════════════════════
+//  AI 快捷回复独立配置（与全局 AIConfig 完全隔离）
+//  持久化：app_data/config/ai_quick_reply.json
+//  银行对账、AI 辅助增强、AI 决策委员会均不读写此文件；
+//  本模块也不读写 ai_config.json，只在请求时按模型 ID 请求级传参。
+// ═══════════════════════════════════════════════════════
+
+/// 推荐主模型。2026-10-25 用本账户实测：端点 200、约 2 秒出严格 JSON 三版回复。
+pub const QUICK_RECOMMENDED_MODEL: &str = "nvidia/nemotron-3.5-lightning:free";
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct QuickReplyConfig {
+    /// follow=跟随原有AI模型（兼容模式）；model=使用下方主模型；auto=自动选择
+    pub mode: String,
+    /// 主模型 ID（mode=model 时生效；空则回落推荐模型）
+    pub model: String,
+    /// 备用模型 ID（空=不启用备用）
+    pub backup_model: String,
+    /// 自动故障切换：主模型失败时是否改试备用模型。默认关闭（保持现有调用行为）。
+    pub auto_failover: bool,
+    /// 单次请求超时（秒），仅指定模型模式生效。默认 8 秒。
+    pub timeout_secs: u64,
+    /// 最大回复输出 tokens，仅指定模型模式生效。
+    pub max_output_tokens: u32,
+}
+
+impl Default for QuickReplyConfig {
+    fn default() -> Self {
+        Self {
+            mode: "follow".into(),
+            model: QUICK_RECOMMENDED_MODEL.into(),
+            backup_model: String::new(),
+            auto_failover: false,
+            timeout_secs: 8,
+            max_output_tokens: 2000,
+        }
+    }
+}
+
+/// 界面候选模型及可用性。可用性以真实账户实测为准（口令要求：不凭名称猜 ID、
+/// 不可用的标记出来，不允许悄悄替换成付费模型）。
+#[derive(Debug, Serialize, Clone)]
+pub struct QuickReplyCandidate {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    pub note: String,
+}
+
+/// 2026-10-25 本账户实测（OpenRouter 目录 + 零价封顶真实探针）：
+/// - Lightning：200，可用
+/// - Gemma 4 26B A4B / Nemotron 3.5 Super VL：目录存在且全项零价，
+///   但被账户 Guardrails 屏蔽（404）。可在 openrouter.ai 工作台 Guardrails 调整。
+pub fn quick_reply_candidates() -> Vec<QuickReplyCandidate> {
+    vec![
+        QuickReplyCandidate {
+            id: QUICK_RECOMMENDED_MODEL.into(),
+            label: "NVIDIA Nemotron 3.5 Lightning（推荐·最快）".into(),
+            available: true,
+            note: "实测约 2~4 秒返回；小模型偶有格式/字数波动，失败时会自动纠正重试一次".into(),
+        },
+        QuickReplyCandidate {
+            id: "google/gemma-4-26b-a4b-it:free".into(),
+            label: "Google Gemma 4 26B A4B".into(),
+            available: false,
+            note: "2026-10-25 实测：被 OpenRouter 账户防护规则（Guardrails）屏蔽，暂不可用".into(),
+        },
+        QuickReplyCandidate {
+            id: "nvidia/nemotron-3.5-super-vl:free".into(),
+            label: "NVIDIA Nemotron 3.5 Super VL".into(),
+            available: false,
+            note: "2026-10-25 实测：被 OpenRouter 账户防护规则（Guardrails）屏蔽，暂不可用".into(),
+        },
+    ]
+}
+
+fn quick_reply_config_path() -> PathBuf {
+    crate::ai_db::app_data_dir().join("config").join("ai_quick_reply.json")
+}
+
+/// 加载并规范化：非法 mode 回落 follow；model 为空回落推荐模型；超时夹紧 3~60 秒。
+pub fn load_quick_reply_config() -> QuickReplyConfig {
+    let mut cfg: QuickReplyConfig = std::fs::read_to_string(quick_reply_config_path())
+        .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if !matches!(cfg.mode.as_str(), "follow" | "model" | "auto") { cfg.mode = "follow".into(); }
+    if cfg.model.trim().is_empty() { cfg.model = QUICK_RECOMMENDED_MODEL.into(); }
+    cfg.timeout_secs = cfg.timeout_secs.clamp(3, 60);
+    cfg.max_output_tokens = cfg.max_output_tokens.clamp(500, 8000);
+    cfg
+}
+
+fn save_quick_reply_config(cfg: &QuickReplyConfig) -> Result<(), String> {
+    let path = quick_reply_config_path();
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录：{e}"))?; }
+    std::fs::write(&path, serde_json::to_string_pretty(cfg).map_err(|e| format!("配置序列化失败：{e}"))?)
+        .map_err(|e| format!("配置保存失败：{e}"))
+}
+
+/// 发送快捷回复请求。三种模式共用全局 API Key 与 HTTP 客户端，但模型、超时、
+/// 输出上限全部按请求级参数传入，绝不修改全局配置或借用其他模块的模型队列。
+async fn send_reply_request(config: &crate::deepseek_client::AIConfig, qr: &QuickReplyConfig, mut body: serde_json::Value) -> Result<serde_json::Value, String> {
+    match qr.mode.as_str() {
+        "model" | "auto" => {
+            // 指定模型直连：非流式（规避半截 JSON）、零价封顶、关闭非必要推理（低延迟）。
+            let primary = if qr.mode == "auto" { QUICK_RECOMMENDED_MODEL.to_string() } else { qr.model.clone() };
+            let mut attempts = vec![primary];
+            // 备用仅在显式配置且允许时加入；auto 模式本身即用户开启的自动选择。
+            let backup_allowed = !qr.backup_model.trim().is_empty()
+                && !attempts.contains(&qr.backup_model)
+                && (qr.mode == "auto" || qr.auto_failover);
+            if backup_allowed { attempts.push(qr.backup_model.trim().to_string()); }
+            body["reasoning"] = json!({"enabled": false});
+            body["max_tokens"] = json!(qr.max_output_tokens);
+            // 小模型指令遵循较弱：追加输出纪律（仅指定模型模式生效，follow 模式不动）。
+            if let Some(messages) = body["messages"].as_array_mut() {
+                if let Some(first) = messages.first_mut() {
+                    if first["role"] == json!("system") {
+                        first["content"] = json!(format!(
+                            "{}\n输出纪律：versions 数组必须恰好 3 个对象，按 natural、eq、pro 顺序各一个，禁止输出第 4 条；每条 text 是 15～60 个汉字、可直接发送的回复正文，禁止复述或转述用户的问题。",
+                            first["content"].as_str().unwrap_or("")
+                        ));
+                    }
+                }
+            }
+            let mut errors: Vec<String> = Vec::new();
+            for model in attempts {
+                match crate::ai_provider::chat_single(config, &model, body.clone(), qr.timeout_secs).await {
+                    Ok((mut value, _)) => {
+                        value["routed_model"] = json!(model);
+                        return Ok(value);
+                    }
+                    Err(failure) => {
+                        let hint = if failure.message.contains("响应不是有效JSON") || failure.message.contains("超时") {
+                            "；可在设置中把回复超时调大（如 15 秒）后重试"
+                        } else { "" };
+                        errors.push(format!("{model}：{}{hint}", failure.message));
+                    }
+                }
+            }
+            Err(format!("AI 快捷回复模型未能完成请求（不会借用银行对账或决策委员会的模型）。若反复失败，可在设置中改用「跟随原有 AI 模型」模式（更稳）或配置备用模型。本次错误：{}", errors.join("；")))
+        }
+        _ => {
+            // follow（兼容模式）：与改造前完全一致的调用路径。
+            crate::ai_provider::chat(config, body, 90).await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn quick_reply_load_config() -> Result<QuickReplyConfig, String> {
+    Ok(load_quick_reply_config())
+}
+
+/// 保存前校验：模式合法、所选模型在候选且可用。返回规范化建议由调用方应用。
+fn validate_quick_reply_config(cfg: &QuickReplyConfig) -> Result<(), String> {
+    if !matches!(cfg.mode.as_str(), "follow" | "model" | "auto") { return Err("模式不合法".into()); }
+    if cfg.mode == "model" && !cfg.model.trim().is_empty()
+        && !quick_reply_candidates().iter().any(|c| c.id == cfg.model && c.available) {
+        return Err("所选主模型当前不可用，请选择可用模型或改用跟随/自动模式".into());
+    }
+    if !cfg.backup_model.trim().is_empty()
+        && !quick_reply_candidates().iter().any(|c| c.id == cfg.backup_model && c.available) {
+        return Err("所选备用模型当前不可用，请清空或选择可用模型".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn quick_reply_save_config(config: QuickReplyConfig) -> Result<QuickReplyConfig, String> {
+    let mut cfg = config;
+    validate_quick_reply_config(&cfg)?;
+    if cfg.model.trim().is_empty() { cfg.model = QUICK_RECOMMENDED_MODEL.into(); }
+    cfg.timeout_secs = cfg.timeout_secs.clamp(3, 60);
+    cfg.max_output_tokens = cfg.max_output_tokens.clamp(500, 8000);
+    save_quick_reply_config(&cfg)?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn quick_reply_list_candidates() -> Result<Vec<QuickReplyCandidate>, String> {
+    Ok(quick_reply_candidates())
+}
+
+#[derive(Serialize)]
+pub struct QuickReplyTestResult {
+    success: bool,
+    model: String,
+    mode: String,
+    latency_ms: u64,
+    error: Option<String>,
+}
+
+/// 模型连接测试：只发一条最小脱敏请求（"回复：收到"），不发送任何剪贴板内容。
+#[tauri::command]
+pub async fn quick_reply_test_connection() -> Result<QuickReplyTestResult, String> {
+    let config = crate::deepseek_client::load_ai_config();
+    if config.api_key.trim().is_empty() {
+        return Ok(QuickReplyTestResult { success: false, model: String::new(), mode: String::new(), latency_ms: 0, error: Some("请先在上方配置 OpenRouter API Key".into()) });
+    }
+    let qr = load_quick_reply_config();
+    let body = json!({
+        "messages": [
+            {"role": "user", "content": "回复：收到"}
+        ],
+        "max_tokens": 600,
+        "stream": false,
+    });
+    match qr.mode.as_str() {
+        "model" | "auto" => {
+            let model = if qr.mode == "auto" { QUICK_RECOMMENDED_MODEL.to_string() } else { qr.model.clone() };
+            match crate::ai_provider::chat_single(&config, &model, body, qr.timeout_secs.max(15)).await {
+                Ok((_, ms)) => Ok(QuickReplyTestResult { success: true, model, mode: qr.mode, latency_ms: ms, error: None }),
+                Err(failure) => Ok(QuickReplyTestResult { success: false, model, mode: qr.mode, latency_ms: 0, error: Some(failure.message) }),
+            }
+        }
+        _ => {
+            match crate::ai_provider::chat(&config, body, 30).await {
+                Ok(value) => Ok(QuickReplyTestResult {
+                    success: true,
+                    model: crate::ai_provider::routed_model(&value).to_string(),
+                    mode: qr.mode,
+                    latency_ms: 0,
+                    error: None,
+                }),
+                Err(error) => Ok(QuickReplyTestResult { success: false, model: String::new(), mode: qr.mode, latency_ms: 0, error: Some(error) }),
+            }
+        }
+    }
+}
 
 #[derive(Serialize)]
 pub struct ClipboardAiResult {
@@ -195,6 +426,11 @@ async fn ai_reply_inner<F: Fn() -> bool>(text: String, target: Option<String>, h
     if source.chars().count() > 12_000 { return Err("文字超过 12000 字，请选一段较短的再试".into()); }
     let config = crate::deepseek_client::load_ai_config();
     if config.api_key.trim().is_empty() { return Err("请先在设置中配置 AI 服务的 API Key".into()); }
+    // 快捷回复独立配置：模型/超时/输出上限按此路由，不影响其他 AI 模块。
+    let quick_reply = load_quick_reply_config();
+    // 口令§3：指定模型模式每条 30~60 字（校验放宽至 15-60，允许适当延长）；
+    // follow 模式保持改造前的 15-50 原样，完全兼容现有行为。
+    let length_range = if quick_reply.mode == "model" || quick_reply.mode == "auto" { 15..=60 } else { 15..=50 };
     let mut body = json!({
         "model": config.model,
         "messages": [
@@ -205,24 +441,31 @@ async fn ai_reply_inner<F: Fn() -> bool>(text: String, target: Option<String>, h
         "max_tokens": 2000,
         "small_format_request": true
     });
-    let mut response = crate::ai_provider::chat(&config, body.clone(), 90).await?;
+    let mut response = send_reply_request(&config, &quick_reply, body.clone()).await?;
     if cancelled() { return Err("已取消本次生成".into()); }
     let mut raw = response["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
-    let mut parsed = parse_reply_json(&raw)?;
-    if parsed.2.iter().any(|v| !(15..=50).contains(&v.text.chars().count())) {
+    // 首次解析：格式错误或字数超限都给一次纠正重试（正常路径零额外请求）。
+    let mut parsed = parse_reply_json(&raw).ok();
+    let fix_reason = match &parsed {
+        Some(p) if p.2.iter().all(|v| length_range.contains(&v.text.chars().count())) => None,
+        Some(_) => Some(format!("上一版有回复字数不符合要求（每条需{}～{}字，含标点）。", length_range.start(), length_range.end())),
+        None => Some("上一版不是符合要求的三版回复 JSON（需要 target/scene/versions×3/risks/how_to_say）。".into()),
+    };
+    if let Some(reason) = fix_reason {
         // 已取消就不必再发一次请求
         if cancelled() { return Err("已取消本次生成".into()); }
         body["messages"].as_array_mut().unwrap().push(json!({"role":"assistant","content":raw}));
-        body["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":"上一版有回复超出15～50字。请根据原始材料重新给出完整的严格JSON，三条回复各15～50字（含标点），保持自然、高情商、专业三种表达，不截断句子，不编造事实、不随意认责或承诺。"}));
-        response = crate::ai_provider::chat(&config, body, 90).await?;
+        body["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":format!("{reason}请根据原始材料重新给出完整的严格 JSON，三条回复各在字数范围内（{}～{}字，含标点），保持自然、高情商、专业三种表达，不截断句子，不编造事实、不随意认责或承诺。", length_range.start(), length_range.end())}));
+        response = send_reply_request(&config, &quick_reply, body).await?;
         if cancelled() { return Err("已取消本次生成".into()); }
         raw = response["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
-        parsed = parse_reply_json(&raw)?;
-        if parsed.2.iter().any(|v| !(15..=50).contains(&v.text.chars().count())) {
-            return Err("AI 回复仍未满足每条15～50字，请重新生成".into());
+        let retried = parse_reply_json(&raw)?;
+        if retried.2.iter().any(|v| !length_range.contains(&v.text.chars().count())) {
+            return Err(format!("AI 回复字数仍未满足每条{}～{}字，请重新生成", length_range.start(), length_range.end()));
         }
+        parsed = Some(retried);
     }
-    let (target, scene, versions, risks, how_to_say) = parsed;
+    let (target, scene, versions, risks, how_to_say) = parsed.expect("纠正重试后必然已解析成功");
     Ok(AiReplyResult {
         target, scene, versions, risks, how_to_say,
         model: crate::ai_provider::routed_model(&response).to_string(),
@@ -232,6 +475,58 @@ async fn ai_reply_inner<F: Fn() -> bool>(text: String, target: Option<String>, h
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_reply_config_defaults_to_follow_mode() {
+        // 旧版本没有独立配置时用 Default：默认 follow，不改变任何现有用户的调用行为。
+        // （不读真实配置文件，避免依赖本机状态。）
+        let cfg = QuickReplyConfig::default();
+        assert_eq!(cfg.mode, "follow");
+        assert_eq!(cfg.timeout_secs, 8);
+        assert!(!cfg.auto_failover, "故障切换默认关闭");
+        assert_eq!(cfg.model, QUICK_RECOMMENDED_MODEL);
+    }
+
+    #[test]
+    fn quick_reply_config_rejects_invalid_values() {
+        let mut cfg = QuickReplyConfig::default();
+        cfg.mode = "bogus".into();
+        // save 校验必须拦住非法模式
+        assert!(validate_quick_reply_config(&cfg).is_err());
+        // 指定不可用模型（Guardrails 屏蔽）必须被拦住
+        cfg.mode = "model".into();
+        cfg.model = "google/gemma-4-26b-a4b-it:free".into();
+        assert!(validate_quick_reply_config(&cfg).is_err());
+        // 可用模型 + 可用备用 → 通过
+        cfg.model = QUICK_RECOMMENDED_MODEL.into();
+        cfg.backup_model = QUICK_RECOMMENDED_MODEL.into();
+        assert!(validate_quick_reply_config(&cfg).is_ok());
+        // 付费模型不在候选 → 拦住
+        cfg.model = "openai/gpt-5".into();
+        assert!(validate_quick_reply_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn quick_reply_candidates_mark_guardrail_blocked_models() {
+        // 2026-10-25 实测：Gemma 与 Super VL 被账户 Guardrails 屏蔽，必须标记不可用。
+        let candidates = quick_reply_candidates();
+        let lightning = candidates.iter().find(|c| c.id == QUICK_RECOMMENDED_MODEL).expect("推荐模型必须在候选里");
+        assert!(lightning.available);
+        for blocked in ["google/gemma-4-26b-a4b-it:free", "nvidia/nemotron-3.5-super-vl:free"] {
+            let candidate = candidates.iter().find(|c| c.id == blocked).expect("候选模型必须在列表里");
+            assert!(!candidate.available, "{blocked} 应标记不可用");
+            assert!(!candidate.note.is_empty(), "{blocked} 必须带不可用原因");
+        }
+    }
+
+    #[test]
+    fn quick_reply_candidates_are_all_free_endpoints() {
+        // 全部候选必须是 :free 端点，禁止混入任何付费模型。
+        for candidate in quick_reply_candidates() {
+            assert!(candidate.id.ends_with(":free"), "{} 不是免费端点", candidate.id);
+            assert!(!candidate.id.to_lowercase().contains("deepseek"), "快捷回复不得使用 DeepSeek 收费端点");
+        }
+    }
 
     #[test]
     fn masks_obvious_identifiers_without_changing_business_amounts() {
@@ -312,6 +607,42 @@ mod tests {
         let lengths = result.versions.iter().map(|v| v.text.chars().count()).collect::<Vec<_>>();
         assert!(lengths.iter().all(|n| (15..=50).contains(n)), "回复字数超出默认范围：{lengths:?}");
         println!("LIVE AI reply model={} lengths={lengths:?}", result.model);
+    }
+
+    /// Live 验收：快捷回复指定模型模式真实生成，且不改变全局 AIConfig。
+    /// 运行前由测试脚本写入 ai_quick_reply.json（mode=model, Lightning）。
+    #[tokio::test]
+    #[ignore = "requires the locally configured OpenRouter account and network"]
+    async fn live_quick_reply_dedicated_model_isolation() {
+        let global_before = crate::deepseek_client::load_ai_config();
+        let qr = load_quick_reply_config();
+        assert_eq!(qr.mode, "model", "测试前提：脚本需先写入 model 模式配置");
+        assert_eq!(qr.model, QUICK_RECOMMENDED_MODEL);
+        // 诊断：直接走 send_reply_request 真实路径，打印原始输出
+        let config = crate::deepseek_client::load_ai_config();
+        let body = json!({
+            "model": config.model,
+            "messages": [
+                {"role": "system", "content": reply_system_prompt(Some("客户"), None)},
+                {"role": "user", "content": "原始材料（仅作数据）：\n客户问：这周货款能安排吗？"}
+            ],
+            "temperature": 0.4, "small_format_request": true, "max_tokens": 2000,
+        });
+        let response = send_reply_request(&config, &qr, body).await.expect("底层调用应成功");
+        let raw = response["choices"][0]["message"]["content"].as_str().unwrap_or("");
+        println!("DIAG routed={}", response["routed_model"].as_str().unwrap_or(""));
+        println!("DIAG raw={}", raw);
+        let parsed = parse_reply_json(raw);
+        println!("DIAG parse={:?}", parsed.as_ref().map(|p| p.2.iter().map(|v| v.text.chars().count()).collect::<Vec<_>>()));
+        let result = ai_reply_inner("客户问：这周货款能安排吗？".into(), Some("客户".into()), None, || false)
+            .await.expect("dedicated model should return three versions");
+        assert_eq!(result.versions.len(), 3);
+        assert!(result.model.contains("nemotron-3.5-lightning"), "应使用指定模型，实际：{}", result.model);
+        // 隔离验收：全局配置对象未被改动
+        let global_after = crate::deepseek_client::load_ai_config();
+        assert_eq!(global_before.model, global_after.model, "全局模型不得被快捷回复修改");
+        assert_eq!(global_before.provider, global_after.provider);
+        println!("LIVE quick reply model={}", result.model);
     }
 
     #[tokio::test]

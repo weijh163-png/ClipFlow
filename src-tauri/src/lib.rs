@@ -1077,6 +1077,8 @@ pub fn run() {
             ai_match_engine::ai_save_config,
             clipboard_ai::clipboard_ai_transform,
             clipboard_ai::note_ai_transform, clipboard_ai::ai_reply,
+            clipboard_ai::quick_reply_load_config, clipboard_ai::quick_reply_save_config,
+            clipboard_ai::quick_reply_list_candidates, clipboard_ai::quick_reply_test_connection,
             open_ai_reply_window, ai_reply_payload, ai_reply_cancel,
             notes::notes_list, notes::notes_get, notes::notes_create,
             notes::notes_update, notes::notes_delete, notes::notes_discard_blank, notes::notes_options, notes::notes_set_color,

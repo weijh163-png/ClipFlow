@@ -1,3 +1,43 @@
+# AI 快捷回复独立模型配置与隔离改造（2026-10-25 晚）
+
+**需求**：AI 快捷回复（剪贴板 AI 处理 → 生成回复 / Alt+Z）拥有独立模型配置与调用参数；
+银行对账、AI 辅助增强、AI 决策委员会配置与行为零改动。
+
+**实现**
+1. 独立配置 `ai_quick_reply.json`（app_data/config/，与 ai_config.json 完全分离）：
+   mode（follow/model/auto）、主模型、备用模型、自动故障切换（默认关）、超时（默认8秒，3~60）、max_output_tokens。
+2. 调用改造（clipboard_ai.rs `send_reply_request`）：
+   - follow：与改造前完全一致的 `chat()` 路径（90秒、流式、免费队列）；
+   - model/auto：`chat_single` 请求级直连——模型 ID 按请求传入、零价封顶、非流式（规避半截 JSON）、
+     `reasoning:{"enabled":false}` 关闭推理（Lightning 支持，实测 2~4 秒）、附加输出纪律强化；
+   - 备用模型仅在显式配置且（auto 模式或开启故障切换）时尝试；报错明确，绝不跨模块借模型。
+3. 纠错重试：格式错误（如 Lightning 偶发输出 4 条 versions）与字数超限都纠正重试一次。
+   字数窗：follow 保持 15-50 原样；指定模型按口令§3 放宽 15-60。
+4. 设置界面（ai-settings-panel.tsx）新增「AI 快捷回复」区块：改动即存、测试连接按钮、
+   模型下拉带可用性标注（不可用模型 disabled + 原因）。
+5. 新命令：quick_reply_load_config / quick_reply_save_config / quick_reply_list_candidates / quick_reply_test_connection。
+
+**模型实测（2026-10-25，本账户）**
+- `nvidia/nemotron-3.5-lightning:free`：可用，2~4 秒出严格 JSON 三版。质量有方差：
+  偶发 4 条 versions、复述用户问题、字数过短（[9,11,12]）、偶发"响应不是有效JSON"（疑似 8 秒超时截断 body）。
+  输出纪律强化 + 纠错重试后 live 全链路通过；波动仍存在，错误提示引导换模式/调超时。
+- `google/gemma-4-26b-a4b-it:free`、`nvidia/nemotron-3.5-super-vl:free`：目录存在且全项零价，
+  但被账户 Guardrails 屏蔽（404）。界面标记不可用，不悄悄替换。
+- Lightning 为 reasoning 模型：不带 reasoning disabled 时 content 为 null（内容全在 reasoning 字段）——
+  直连必须显式关闭推理。
+
+**隔离验证**
+- live 测试：指定 Lightning 真实生成三版成功，ai_config.json md5 前后一致。
+- 银行对账/委员会等所有模块仍各自读 load_ai_config()，代码路径零改动。
+- 保存校验拒绝不可用模型与付费模型（单测覆盖）。
+
+**回归**：单测 9/9（新增 4 个：默认 follow、非法值拦截、Guardrail 标注、免费端点断言）；
+tsc 0 错误；前端/tauri 构建 exit 0；启动冒烟正常。
+
+**交付**：`portable-build/财务小秘书-快捷回复独立模型-20261025-2135.zip`（23.77MB）。
+
+---
+
 # AI 生成回复白屏·根治（2026-10-25 16:35）
 
 **用户反馈**：剪贴板 → AI 处理 → 生成回复，一点开就弹白屏小窗口（多个大模型反复修未解决）。

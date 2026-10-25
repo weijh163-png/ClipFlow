@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { invoke } from '@tauri-apps/api/core'
-import { Save, TestTube, CheckCircle, XCircle, Loader2, Settings } from 'lucide-react'
+import { Save, TestTube, CheckCircle, XCircle, Loader2, Settings, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react'
 
 interface AIConfig {
   provider: string
@@ -22,6 +22,62 @@ interface AISettingsPanelProps {
   onClose: () => void
 }
 
+interface PoolEntry {
+  model_id: string
+  state: string
+  precision: number
+  recall: number
+  note: string
+  last_error?: string | null
+}
+
+interface QuickReplyConfig {
+  mode: string
+  model: string
+  backup_model: string
+  auto_failover: boolean
+  timeout_secs: number
+  max_output_tokens: number
+}
+
+interface QuickReplyCandidate {
+  id: string
+  label: string
+  available: boolean
+  note: string
+}
+
+interface QuickReplyTestResult {
+  success: boolean
+  model: string
+  mode: string
+  latency_ms: number
+  error?: string | null
+}
+interface PoolStatus {
+  qualification_version: string
+  min_precision: number
+  min_recall: number
+  required: string[]
+  qualified: string[]
+  fallback_pool: string[]
+  entries: PoolEntry[]
+  auto_discover: boolean
+  auto_follow: boolean
+  last_refresh?: string | null
+  last_detail?: string
+}
+
+const STATE_LABEL: Record<string, string> = {
+  DISCOVERED: '已发现',
+  PROBING: '探针中',
+  QUALIFYING: '待盲测',
+  QUALIFIED: '合格可接替',
+  COOLDOWN: '临时故障',
+  QUARANTINED: '不达标隔离',
+  RETIRED: '已下架',
+}
+
 export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   const reducedMotion = useReducedMotion()
   const [config, setConfig] = useState<AIConfig>({ provider: 'openrouter', api_key: '', base_url: 'https://openrouter.ai/api/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b:free' })
@@ -31,6 +87,48 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<TestResult | null>(null)
   const [saved, setSaved] = useState(false)
+  // V5.0 §11：候补清单与两个开关
+  const [pool, setPool] = useState<PoolStatus | null>(null)
+  const [poolBusy, setPoolBusy] = useState(false)
+  const [poolMsg, setPoolMsg] = useState('')
+  // AI 快捷回复独立配置（与其他 AI 模块完全隔离）
+  const [qr, setQr] = useState<QuickReplyConfig>({ mode: 'follow', model: 'nvidia/nemotron-3.5-lightning:free', backup_model: '', auto_failover: false, timeout_secs: 8, max_output_tokens: 2000 })
+  const [qrCandidates, setQrCandidates] = useState<QuickReplyCandidate[]>([])
+  const [qrTesting, setQrTesting] = useState(false)
+  const [qrTest, setQrTest] = useState<QuickReplyTestResult | null>(null)
+  const [qrMsg, setQrMsg] = useState('')
+
+  const loadQr = () => {
+    invoke<QuickReplyConfig>('quick_reply_load_config').then(setQr).catch(() => {})
+    invoke<QuickReplyCandidate[]>('quick_reply_list_candidates').then(setQrCandidates).catch(() => setQrCandidates([]))
+  }
+
+  /** 快捷回复配置改动即存（所有设置项真实生效，不出现假配置）。 */
+  const saveQr = async (next: QuickReplyConfig) => {
+    setQr(next)
+    setQrMsg('')
+    try {
+      const saved = await invoke<QuickReplyConfig>('quick_reply_save_config', { config: next })
+      setQr(saved)
+      setQrMsg('已保存')
+      setTimeout(() => setQrMsg(''), 1600)
+    } catch (e) {
+      setQrMsg(`保存失败：${String(e)}`)
+    }
+  }
+
+  const testQr = async () => {
+    setQrTesting(true); setQrTest(null)
+    try {
+      const r = await invoke<QuickReplyTestResult>('quick_reply_test_connection')
+      setQrTest(r)
+    } catch (e) { setQrTest({ success: false, model: '', mode: '', latency_ms: 0, error: String(e) }) }
+    setQrTesting(false)
+  }
+
+  const loadPool = () => {
+    invoke<PoolStatus>('ai_free_pool_status').then(setPool).catch(() => setPool(null))
+  }
 
   useEffect(() => {
     if (open) {
@@ -38,8 +136,35 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
       setProfiles({})
       setTestResult(null)
       setSaved(false)
+      setPoolMsg('')
+      setQrTest(null); setQrMsg('')
+      loadPool()
+      loadQr()
     }
   }, [open])
+
+  const togglePool = async (key: 'auto_discover' | 'auto_follow', value: boolean) => {
+    try {
+      const next = await invoke<PoolStatus>('ai_free_pool_configure', { [key]: value } as any)
+      setPool(next)
+      setPoolMsg(key === 'auto_follow'
+        ? (value ? '已开启自动接替：合格候补可在主备失效时接管' : '已关闭自动接替：主备失效即停止，不会请求候补模型')
+        : (value ? '已开启自动发现：每天最多刷新一次目录' : '已关闭自动发现：不再自动连接目录'))
+    } catch (e) { setPoolMsg(String(e)) }
+  }
+
+  const detectPool = async () => {
+    setPoolBusy(true); setPoolMsg('正在检测：先做连通性探针，再用合成财务样例盲测；全程只用虚构数据，不发送本机流水。')
+    try {
+      const next = await invoke<PoolStatus>('ai_free_pool_refresh', { force: true })
+      setPool(next)
+      const tested = (next as any).tested as any[] | undefined
+      setPoolMsg(tested && tested.length
+        ? `检测完成：${tested.length} 个候选，合格 ${tested.filter(t => t.state === 'QUALIFIED').length} 个。`
+        : '检测完成：目录里没有新的可评测免费候选。')
+    } catch (e) { setPoolMsg(String(e)) }
+    setPoolBusy(false)
+  }
 
   const handleSave = async () => {
     setSaving(true); setSaved(false)
@@ -96,14 +221,67 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
             <option value="deepseek">DeepSeek Flash · 收费备用</option>
           </select>
           <p style={{ fontSize: 13, lineHeight: 1.6, color: '#4B5563', marginBottom: 14 }}>
-            {config.provider === 'openrouter' ? '优先 Ultra → Lightning → Inkling；不可用时依次切换，最后尝试零价格 Flash。每次核验免费价格并遵循账户隐私设置。云端优先整表提交给支持 1M 上下文的模型，只有超出容量才拆分，整次核对最多 3 片（每个文件不超过 3 片），仍超限明确提示；本地核对不分片。' : '仅使用 deepseek-flash，按 DeepSeek 官方价格收费。保存后所有 AI 功能使用此备用服务。'}
+            {config.provider === 'openrouter' ? '主备固定为 Ultra → Lightning：首选 Ultra，不可用时回退 Lightning；主备都不可用时，才会轮到下方"合格候补"里通过全部测试的免费模型。每次调用都核验 prompt/completion/request/image 全部为零价并遵循账户隐私设置。云端容量不足时最多拆成 3 片，超出容量会明确留下未完成记录；本地核对不分片。' : '仅使用 deepseek-flash，按 DeepSeek 官方价格收费。保存后所有 AI 功能使用此备用服务。'}
           </p>
-          {config.provider === 'openrouter' && <label style={{display:'block',fontSize:13,marginBottom:12}}>模型策略
+          {config.provider === 'openrouter' && <label style={{display:'block',fontSize:13,marginBottom:12}}>免费模型队列
             <select aria-label="免费模型策略" value={config.model} disabled={switching || testing || saving} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} style={{width:'100%',padding:10,marginTop:6}}>
-              <option value="nvidia/nemotron-3-ultra-550b-a55b:free">Ultra → Lightning → Inkling → Flash</option>
-              <option value="free-flash-auto">小数据优先 Flash，失败后使用免费队列</option>
+              <option value="nvidia/nemotron-3-ultra-550b-a55b:free">Ultra → Lightning（全程零价格）</option>
             </select>
           </label>}
+          {/* V5.0 §11：合格候补（只增必要设置） */}
+          {config.provider === 'openrouter' && pool && (
+            <div style={{ border: '1px solid var(--fin-border, #deded8)', borderRadius: 10, padding: '10px 12px', marginBottom: 14, background: '#fafaf7' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+                <ShieldCheck size={14} color="var(--fin-accent, #315f59)" />
+                合格候补池
+                <span style={{ marginLeft: 'auto', fontWeight: 400, color: '#6B7280', fontSize: 11 }}>
+                  门槛 精度≥{Math.round(pool.min_precision * 100)}% · 召回≥{Math.round(pool.min_recall * 100)}%
+                </span>
+              </div>
+              <div style={{ fontSize: 11, color: '#4B5563', lineHeight: 1.7, marginBottom: 8 }}>
+                <div>主备：{pool.required.join(' → ')}</div>
+                <div>自动接替中：{pool.fallback_pool.length ? pool.fallback_pool.join(' → ') : '暂无（主备失效即停止，不会随机找模型）'}</div>
+              </div>
+              {pool.entries.length > 0 && (
+                <div style={{ maxHeight: 116, overflowY: 'auto', border: '1px solid #E5E7EB', borderRadius: 8, background: '#fff', padding: '6px 8px', marginBottom: 8 }}>
+                  {pool.entries.map(e => (
+                    <div key={e.model_id} style={{ fontSize: 11, lineHeight: 1.6, display: 'flex', gap: 6 }}>
+                      <span style={{ color: e.state === 'QUALIFIED' ? '#059669' : e.state === 'QUARANTINED' ? '#B45309' : '#6B7280', minWidth: 68 }}>
+                        {STATE_LABEL[e.state] ?? e.state}
+                      </span>
+                      <span style={{ flex: 1, wordBreak: 'break-all' }}>{e.model_id}</span>
+                      {e.precision > 0 && <span style={{ color: '#6B7280' }}>{e.precision.toFixed(2)}/{e.recall.toFixed(2)}</span>}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 12, fontSize: 11, marginBottom: 8 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={pool.auto_discover} disabled={poolBusy}
+                    onChange={e => togglePool('auto_discover', e.target.checked)} />
+                  自动发现免费模型
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={pool.auto_follow} disabled={poolBusy}
+                    onChange={e => togglePool('auto_follow', e.target.checked)} />
+                  自动接替
+                </label>
+              </div>
+              <button onClick={detectPool} disabled={poolBusy}
+                style={{ width: '100%', padding: '6px 0', border: '1px solid #E5E7EB', borderRadius: 8, background: '#fff', fontSize: 11, fontWeight: 600, color: '#374151', cursor: poolBusy ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
+                {poolBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                立即检测免费候补
+              </button>
+              {poolMsg && <div style={{ fontSize: 11, color: '#4B5563', lineHeight: 1.5, marginTop: 6 }}>{poolMsg}</div>}
+              {!poolMsg && pool.last_refresh && <div style={{ fontSize: 10, color: '#9CA3AF', marginTop: 6 }}>上次自动刷新：{new Date(pool.last_refresh).toLocaleString('zh-CN')}</div>}
+              <div style={{ fontSize: 10, color: '#9CA3AF', marginTop: 4 }}>资格测试只用虚构财务样例，不发送本机任何流水；未通过测试的模型不会处理真实数据。</div>
+            </div>
+          )}
+          {config.provider === 'deepseek' && (
+            <div style={{ padding: '10px 12px', borderRadius: 8, background: '#FFF7ED', border: '1px solid #FDBA74', marginBottom: 14, fontSize: 11, color: '#9A3412', lineHeight: 1.6 }}>
+              <strong>正在使用 DeepSeek Flash（收费）。</strong>这是手动选项，仅在免费模型不可用时按需启用；不会自动选择、也不会在免费队列失败后自动切换过来。发起云端核对前界面会显示"正在使用 DeepSeek Flash（收费）"与该次预算，由你确认后才产生费用。
+            </div>
+          )}
           {[
             { label: 'API 地址', key: 'base_url', placeholder: 'https://api.deepseek.com' },
             { label: 'API Key', key: 'api_key', placeholder: 'sk-...', type: 'password' },
@@ -123,6 +301,74 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               />
             </div>
           ))}
+          {/* AI 快捷回复独立配置（与其他 AI 模块完全隔离） */}
+          <div style={{ border: '1px solid var(--fin-border, #deded8)', borderRadius: 10, padding: '12px 14px', marginBottom: 14, background: '#fafaf7' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+              <Sparkles size={14} color="var(--fin-accent, #315f59)" />
+              AI 快捷回复
+              {qrMsg && <span style={{ marginLeft: 'auto', fontWeight: 400, fontSize: 11, color: qrMsg.startsWith('保存失败') ? '#DC2626' : '#059669' }}>{qrMsg}</span>}
+            </div>
+            <p style={{ fontSize: 11, color: '#6B7280', lineHeight: 1.6, marginBottom: 10 }}>
+              仅作用于剪贴板 / Alt+Z 的「生成回复」；不影响银行对账、AI 辅助增强与 AI 决策委员会的模型。
+            </p>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>主模型</label>
+            <select aria-label="快捷回复主模型" value={qr.mode === 'follow' ? 'follow' : qr.mode === 'auto' ? 'auto' : qr.model}
+              onChange={e => {
+                const value = e.target.value
+                if (value === 'follow' || value === 'auto') { void saveQr({ ...qr, mode: value }) }
+                else { void saveQr({ ...qr, mode: 'model', model: value }) }
+              }}
+              style={{ width: '100%', padding: 8, fontSize: 12, marginBottom: 10, border: '1px solid #E5E7EB', borderRadius: 8, boxSizing: 'border-box' }}>
+              <option value="follow">跟随原有 AI 模型（兼容模式，默认）</option>
+              <option value="auto">自动选择（优先实测可用的最快免费模型）</option>
+              {qrCandidates.map(c => (
+                <option key={c.id} value={c.id} disabled={!c.available}>
+                  {c.label}{c.available ? '' : '（当前不可用）'}
+                </option>
+              ))}
+            </select>
+            {qr.mode === 'model' && (() => {
+              const picked = qrCandidates.find(c => c.id === qr.model)
+              return picked && !picked.available
+                ? <p style={{ fontSize: 11, color: '#B45309', marginBottom: 10 }}>{picked.note}</p>
+                : null
+            })()}
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>备用模型（可选）</label>
+            <select aria-label="快捷回复备用模型" value={qr.backup_model}
+              onChange={e => void saveQr({ ...qr, backup_model: e.target.value })}
+              style={{ width: '100%', padding: 8, fontSize: 12, marginBottom: 10, border: '1px solid #E5E7EB', borderRadius: 8, boxSizing: 'border-box' }}>
+              <option value="">不使用备用模型</option>
+              {qrCandidates.filter(c => c.available).map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
+            </select>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10, flexWrap: 'wrap' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 11 }}>
+                <input type="checkbox" checked={qr.auto_failover} onChange={e => void saveQr({ ...qr, auto_failover: e.target.checked })} />
+                自动故障切换
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                回复超时
+                <input type="number" min={3} max={60} value={qr.timeout_secs}
+                  onChange={e => void saveQr({ ...qr, timeout_secs: Math.max(3, Math.min(60, Number(e.target.value) || 8)) })}
+                  style={{ width: 52, padding: '4px 6px', border: '1px solid #E5E7EB', borderRadius: 6, fontSize: 11 }} />
+                秒
+              </label>
+            </div>
+            <button onClick={testQr} disabled={qrTesting}
+              style={{ width: '100%', padding: '6px 0', border: '1px solid #E5E7EB', borderRadius: 8, background: '#fff', fontSize: 11, fontWeight: 600, color: '#374151', cursor: qrTesting ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
+              {qrTesting ? <Loader2 size={12} className="animate-spin" /> : <TestTube size={12} />}
+              测试快捷回复模型
+            </button>
+            {qrTest && (
+              <div style={{ marginTop: 8, fontSize: 11, color: qrTest.success ? '#059669' : '#DC2626', lineHeight: 1.5 }}>
+                {qrTest.success
+                  ? `连接成功：${qrTest.model || '原有模型队列'}${qrTest.latency_ms ? ` · 延迟 ${qrTest.latency_ms}ms` : ''}`
+                  : `连接失败：${qrTest.error ?? '未知错误'}`}
+              </div>
+            )}
+            <div style={{ fontSize: 10, color: '#9CA3AF', marginTop: 6, wordBreak: 'break-all' }}>
+              当前生效：{qr.mode === 'follow' ? '跟随原有 AI 模型队列' : qr.mode === 'auto' ? '自动选择（免费候选优先）' : qr.model}；全程零价封顶，绝不调用收费模型。
+            </div>
+          </div>
           {/* 测试结果 */}
           {testResult && (
             <div style={{ padding: '10px 12px', borderRadius: 8, background: testResult.success ? '#ECFDF5' : '#FEF2F2', border: `1px solid ${testResult.success ? '#059669' : '#DC2626'}`, marginBottom: 12, fontSize: 11 }}>
