@@ -14,7 +14,7 @@ use base64::Engine;
 
 mod clipboard_win;
 mod reconciliation;
-mod invoice_db;
+pub(crate) mod invoice_db;
 mod joint_reconciliation;
 mod yonyou_paste;
 mod ai_review_budget;
@@ -27,7 +27,7 @@ mod focus_guard;
 mod mouse_hook;
 mod edge_auto_hide;
 mod ai_db;
-mod deepseek_client;
+pub mod deepseek_client;
 mod ai_match_engine;
 mod cloud_reconciliation;
 mod format_adapter;
@@ -488,7 +488,7 @@ fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String
         return Ok(());
     }
     tauri::WebviewWindowBuilder::new(&app, "ai-reply", tauri::WebviewUrl::App("index.html?window=ai-reply".into()))
-        .title("AI 回复")
+        .title("AI 处理")
         .inner_size(500.0, 680.0).min_inner_size(360.0, 440.0)
         .decorations(false).center()
         .build().map_err(|e| format!("打开 AI 回复窗口失败：{e}"))?;
@@ -936,6 +936,23 @@ pub fn run() {
             decision_council::dc_eval_cases,
             decision_council::dc_eval_run,
             decision_council::dc_eval_results,
+            decision_council::dc_search_capability,
+            decision_council::dc_add_pasted_source,
+            decision_council::dc_read_sheet,
+            decision_council::dc_locate_in_sheet,
+            decision_council::dc_preview_outbound,
+            decision_council::dc_quality_gates,
+            decision_council::dc_probe_models,
+            decision_council::dc_progress_detail,
+            // 「历史抉择镜鉴」V6.2（委员会内部子能力，不新增顶层窗口）
+            decision_council::dc_history_state,
+            decision_council::dc_history_set_mode,
+            decision_council::dc_history_run,
+            decision_council::dc_history_cases,
+            decision_council::dc_history_reverify,
+            decision_council::dc_history_cache,
+            decision_council::dc_history_review,
+            // 「历史抉择镜鉴」V6.2（委员会内部子能力，不新增顶层窗口）
             paste_snippet, trigger_screenshot, light_screenshot::screenshot_get_capture, light_screenshot::screenshot_ready,
             light_screenshot::screenshot_copy, light_screenshot::screenshot_cancel,
             quit_app, open_batch_print, batch_print_take_pending,
@@ -1279,6 +1296,8 @@ pub fn run() {
                     let Some(preferred) = configured.get(action) else { continue };
                     let candidates = if action == "screenshot" {
                         screenshot_shortcut_candidates(preferred)
+                    } else if action == "ai_reply" && !preferred.trim().is_empty() && preferred != "Alt+Z" {
+                        vec![preferred.clone(), "Alt+Z".into()]
                     } else {
                         vec![preferred.clone()]
                     };
