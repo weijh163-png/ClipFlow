@@ -140,7 +140,7 @@ fn reply_system_prompt(target: Option<&str>, hint: Option<&str>) -> String {
 \"risks\":[\"只写重大且具体的风险，没有就空数组\"],\"how_to_say\":\"明确事实、对方可能关注的点（必须用可能）、潜在误解、建议表达策略\"}}\n\
 硬性要求：每条 15-50 个汉字，优先一句话，复杂场景以准确完整为先，不机械截断；三版策略要有区别而不是换词；\
 高情商不等于恭维，禁止空话套话和机械道歉；不得编造金额、日期、税率、主体、发票号、账号、付款安排、审批授权或工作进展；\
-未核实时不认定谁对谁错；不要输出“已确认安全”之类的安全声明。"
+未核实时不随意认责、不认定谁对谁错，也不替用户作出承诺；不要输出“已确认安全”之类的安全声明。"
     )
 }
 
@@ -160,24 +160,14 @@ pub fn parse_reply_json(raw: &str) -> Result<(String, String, Vec<AiReplyVersion
     let target = REPLY_TARGETS.iter().find(|item| **item == target).copied().unwrap_or("未知").to_string();
     let scene = value["scene"].as_str().unwrap_or("其他").trim().to_string();
 
-    let mut versions = Vec::new();
-    if let Some(items) = value["versions"].as_array() {
-        for (index, item) in items.iter().take(3).enumerate() {
+    let items = value["versions"].as_array().filter(|items| items.len() == 3)
+        .ok_or("AI 未返回三个可用版本，请重试或切换模型")?;
+    let versions = [("natural", "自然版"), ("eq", "高情商版"), ("pro", "专业版")]
+        .into_iter().zip(items).map(|((kind, label), item)| {
             let text = item["text"].as_str().unwrap_or("").trim();
-            if text.is_empty() { continue; }
-            let (kind, label) = match index {
-                0 => ("natural", "自然版"),
-                1 => ("eq", "高情商版"),
-                _ => ("pro", "专业版"),
-            };
-            versions.push(AiReplyVersion {
-                kind: item["kind"].as_str().unwrap_or(kind).to_string(),
-                label: item["label"].as_str().unwrap_or(label).to_string(),
-                text: text.to_string(),
-            });
-        }
-    }
-    if versions.len() < 3 { return Err("AI 未返回三个可用版本，请重试或切换模型".into()); }
+            if text.is_empty() { return Err("AI 未返回三个可用版本，请重试或切换模型".to_string()); }
+            Ok(AiReplyVersion { kind: kind.into(), label: label.into(), text: text.into() })
+        }).collect::<Result<Vec<_>, String>>()?;
 
     let risks = value["risks"].as_array().map(|items| items.iter()
         .filter_map(|item| item.as_str())
@@ -191,13 +181,21 @@ pub fn parse_reply_json(raw: &str) -> Result<(String, String, Vec<AiReplyVersion
 
 /// 生成沟通回复：一次调用产出三版 + 对象识别 + 风险 + 表达策略。
 #[tauri::command]
-pub async fn ai_reply(text: String, target: Option<String>, hint: Option<String>) -> Result<AiReplyResult, String> {
+pub async fn ai_reply(app: tauri::AppHandle, text: String, target: Option<String>, hint: Option<String>, request_id: Option<u64>) -> Result<AiReplyResult, String> {
+    // 复用一个请求号时先清掉旧的取消标记，避免误伤
+    if let Some(id) = request_id { crate::ai_reply_forget(&app, id); }
+    let cancelled = move || request_id.is_some_and(|id| crate::ai_reply_cancelled(&app, id));
+    ai_reply_inner(text, target, hint, cancelled).await
+}
+
+/// 生成三版回复：模型返回后检查是否已取消，取消则不再发起纠正重试、直接返回。
+async fn ai_reply_inner<F: Fn() -> bool>(text: String, target: Option<String>, hint: Option<String>, cancelled: F) -> Result<AiReplyResult, String> {
     let source = text.trim();
     if source.is_empty() { return Err("当前没有可处理的文字".into()); }
     if source.chars().count() > 12_000 { return Err("文字超过 12000 字，请选一段较短的再试".into()); }
     let config = crate::deepseek_client::load_ai_config();
     if config.api_key.trim().is_empty() { return Err("请先在设置中配置 AI 服务的 API Key".into()); }
-    let body = json!({
+    let mut body = json!({
         "model": config.model,
         "messages": [
             {"role": "system", "content": reply_system_prompt(target.as_deref(), hint.as_deref())},
@@ -207,9 +205,24 @@ pub async fn ai_reply(text: String, target: Option<String>, hint: Option<String>
         "max_tokens": 2000,
         "small_format_request": true
     });
-    let response = crate::ai_provider::chat(&config, body, 90).await?;
-    let raw = response["choices"][0]["message"]["content"].as_str().unwrap_or("");
-    let (target, scene, versions, risks, how_to_say) = parse_reply_json(raw)?;
+    let mut response = crate::ai_provider::chat(&config, body.clone(), 90).await?;
+    if cancelled() { return Err("已取消本次生成".into()); }
+    let mut raw = response["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    let mut parsed = parse_reply_json(&raw)?;
+    if parsed.2.iter().any(|v| !(15..=50).contains(&v.text.chars().count())) {
+        // 已取消就不必再发一次请求
+        if cancelled() { return Err("已取消本次生成".into()); }
+        body["messages"].as_array_mut().unwrap().push(json!({"role":"assistant","content":raw}));
+        body["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":"上一版有回复超出15～50字。请根据原始材料重新给出完整的严格JSON，三条回复各15～50字（含标点），保持自然、高情商、专业三种表达，不截断句子，不编造事实、不随意认责或承诺。"}));
+        response = crate::ai_provider::chat(&config, body, 90).await?;
+        if cancelled() { return Err("已取消本次生成".into()); }
+        raw = response["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+        parsed = parse_reply_json(&raw)?;
+        if parsed.2.iter().any(|v| !(15..=50).contains(&v.text.chars().count())) {
+            return Err("AI 回复仍未满足每条15～50字，请重新生成".into());
+        }
+    }
+    let (target, scene, versions, risks, how_to_say) = parsed;
     Ok(AiReplyResult {
         target, scene, versions, risks, how_to_say,
         model: crate::ai_provider::routed_model(&response).to_string(),
@@ -252,6 +265,7 @@ mod tests {
         assert_eq!(scene, "催款");
         assert_eq!(versions.len(), 3);
         assert_eq!(versions[1].label, "高情商版");
+        assert_eq!(versions.iter().map(|v| v.kind.as_str()).collect::<Vec<_>>(), ["natural", "eq", "pro"]);
         assert_eq!(risks.len(), 1);
         assert!(how.contains("可能"));
 
@@ -272,6 +286,32 @@ mod tests {
         let hinted = reply_system_prompt(None, Some("shorter"));
         assert!(hinted.contains("再简短"));
         assert!(hinted.contains("未知"));
+        assert!(hinted.contains("15-50"));
+        assert!(hinted.contains("不随意认责"));
+    }
+
+    #[tokio::test]
+    async fn empty_or_overlong_text_is_rejected_before_calling_the_model() {
+        // 取消闭包在此处被调用即说明校验顺序错了
+        let guard = || panic!("参数校验通过前不应查询取消状态");
+        assert!(ai_reply_inner("   ".into(), None, None, guard).await.is_err());
+        let long = "长".repeat(12_001);
+        assert!(ai_reply_inner(long, None, None, || panic!("不应查询取消状态")).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the locally configured OpenRouter account and network"]
+    async fn live_reply_three_versions() {
+        let config = crate::deepseek_client::load_ai_config();
+        assert_eq!(config.provider, "openrouter", "live smoke only permits the free provider");
+        let result = ai_reply_inner("领导问：本周发票核对到哪一步了？".into(), Some("领导".into()), None, || false)
+            .await.expect("AI reply should return three versions");
+        assert_eq!(result.versions.len(), 3);
+        assert_eq!(result.versions.iter().map(|v| v.kind.as_str()).collect::<Vec<_>>(), ["natural", "eq", "pro"]);
+        assert!(result.versions.iter().all(|v| !v.text.trim().is_empty()));
+        let lengths = result.versions.iter().map(|v| v.text.chars().count()).collect::<Vec<_>>();
+        assert!(lengths.iter().all(|n| (15..=50).contains(n)), "回复字数超出默认范围：{lengths:?}");
+        println!("LIVE AI reply model={} lengths={lengths:?}", result.model);
     }
 
     #[tokio::test]

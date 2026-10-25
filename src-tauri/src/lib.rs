@@ -476,11 +476,14 @@ fn hide_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
 // ─── AI 回复窗口（剪贴板 / 便签共用）────────────────
 
 #[derive(Default)]
-struct AiReplyState(std::sync::Mutex<Option<serde_json::Value>>);
+struct AiReplyState {
+    payload: std::sync::Mutex<Option<serde_json::Value>>,
+    cancelled: std::sync::Mutex<std::collections::HashSet<u64>>,
+}
 
 fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
     let payload = serde_json::json!({ "text": text, "source": source, "noteId": note_id, "action": action });
-    *app.state::<AiReplyState>().0.lock().unwrap() = Some(payload);
+    *app.state::<AiReplyState>().payload.lock().unwrap() = Some(payload);
     if let Some(window) = app.get_webview_window("ai-reply") {
         let _ = window.show();
         let _ = window.set_focus();
@@ -502,7 +505,21 @@ fn open_ai_reply_window(app: tauri::AppHandle, text: String, source: String, not
 
 #[tauri::command]
 fn ai_reply_payload(app: tauri::AppHandle) -> Option<serde_json::Value> {
-    app.state::<AiReplyState>().0.lock().unwrap().clone()
+    app.state::<AiReplyState>().payload.lock().unwrap().clone()
+}
+
+/// 用户点“取消”：登记请求号，Rust 侧在模型返回后立即丢弃，不再做无谓的重试调用。
+#[tauri::command]
+fn ai_reply_cancel(app: tauri::AppHandle, id: u64) {
+    app.state::<AiReplyState>().cancelled.lock().unwrap().insert(id);
+}
+
+pub fn ai_reply_cancelled(app: &tauri::AppHandle, id: u64) -> bool {
+    app.state::<AiReplyState>().cancelled.lock().unwrap().contains(&id)
+}
+
+pub fn ai_reply_forget(app: &tauri::AppHandle, id: u64) {
+    app.state::<AiReplyState>().cancelled.lock().unwrap().remove(&id);
 }
 
 #[tauri::command]
@@ -1039,7 +1056,7 @@ pub fn run() {
             ai_match_engine::ai_save_config,
             clipboard_ai::clipboard_ai_transform,
             clipboard_ai::note_ai_transform, clipboard_ai::ai_reply,
-            open_ai_reply_window, ai_reply_payload,
+            open_ai_reply_window, ai_reply_payload, ai_reply_cancel,
             notes::notes_list, notes::notes_get, notes::notes_create,
             notes::notes_update, notes::notes_delete, notes::notes_discard_blank, notes::notes_options, notes::notes_set_color,
             notes::notes_set_opacity, notes::notes_apply_opacity,

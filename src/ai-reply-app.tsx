@@ -11,6 +11,10 @@ interface NoteResult { output: string; model: string }
 
 const TARGETS = ["领导", "同事", "客户", "供应商", "合作伙伴", "朋友", "陌生人", "未知"]
 const NOTE_LABELS: Record<string, string> = { note_key_points: "要点总结", note_actions: "行动建议" }
+function withTimeout<T>(request: Promise<T>, ms = 210_000): Promise<T> {
+  let timer = 0
+  return Promise.race([request, new Promise<never>((_, reject) => { timer = window.setTimeout(() => reject(new Error("AI 请求超时，请稍后重试或切换模型")), ms) })]).finally(() => window.clearTimeout(timer))
+}
 
 export default function AiReplyApp() {
   const [payload, setPayload] = useState<Payload | null>(null)
@@ -22,30 +26,37 @@ export default function AiReplyApp() {
   const [error, setError] = useState("")
   const [copied, setCopied] = useState("")
   const [showHow, setShowHow] = useState(false)
-  const [consent, setConsent] = useState(() => localStorage.getItem("ai-reply-consent") === "1")
+  const [consent, setConsent] = useState(() => { try { return localStorage.getItem("ai-reply-consent") === "1" } catch { return false } })
   const [sourceOpen, setSourceOpen] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const requestId = useRef(0)
+  const activeRequest = useRef(0)
   const noteMode = payload?.source === "note"
   const noteAction = payload?.action ?? "note_key_points"
 
-  const generate = useCallback(async (hint?: string, override?: string) => {
+  const generate = useCallback(async (hint?: string, override?: string, overrideTarget?: string) => {
     const source = (override ?? text).trim()
     if (!source) { setError("当前没有可处理的文字"); return }
     const id = ++requestId.current
+    activeRequest.current = id
     setBusy(true); setError("")
     try {
       if (noteMode) {
-        const value = await invoke<{ output: string; model: string }>("note_ai_transform", { action: noteAction, text: source })
+        const value = await withTimeout(invoke<{ output: string; model: string }>("note_ai_transform", { action: noteAction, text: source }))
+        if (!value || typeof value.output !== "string" || !value.output.trim()) throw new Error("AI 未返回可用的便签结果")
         if (id === requestId.current) setNoteResult({ output: value.output, model: value.model })
       } else {
-        const value = await invoke<ReplyResult>("ai_reply", { text: source, target: target || null, hint: hint ?? null })
-        if (id === requestId.current) { setResult(value); setTarget(value.target) }
+        const value = await withTimeout(invoke<ReplyResult>("ai_reply", { text: source, target: (overrideTarget ?? target) || null, hint: hint ?? null, requestId: id }))
+        if (!value || !Array.isArray(value.versions) || value.versions.length !== 3 || value.versions.some(v => typeof v?.text !== "string" || !v.text.trim())) throw new Error("AI 回复格式不完整，请重试或切换模型")
+        if (id === requestId.current) {
+          setResult({ ...value, risks: Array.isArray(value.risks) ? value.risks : [], how_to_say: value.how_to_say || "", target: value.target || "未知", versions: value.versions.map((v, index) => ({ kind: ["natural", "eq", "pro"][index], label: ["自然版", "高情商版", "专业版"][index], text: v.text })) })
+          setTarget(value.target || "未知")
+        }
       }
     } catch (exception) {
       if (id === requestId.current) setError(String(exception).replace(/^Error:\s*/, ""))
     } finally {
-      if (id === requestId.current) setBusy(false)
+      if (id === requestId.current) { setBusy(false); activeRequest.current = 0 }
     }
   }, [text, target, noteMode, noteAction])
 
@@ -53,17 +64,20 @@ export default function AiReplyApp() {
     // 偶发竞态：窗口可能在 payload 写入前完成加载，重试几次再判定失败
     let lastError = ""
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const value = await invoke<Payload | null>("ai_reply_payload").catch(error => { lastError = String(error); return null })
-      if (value) {
+      let value: Payload | null = null
+      try { value = await withTimeout(invoke<Payload | null>("ai_reply_payload"), 5_000) } catch (cause) { lastError = String(cause) }
+      if (value && typeof value.text === "string") {
         setPayload(value)
         setText(value.text)
         setResult(null); setNoteResult(null); setError(""); setTarget("")
         setLoadFailed(false)
         return
       }
+      if (value) lastError = "回复窗口收到的数据格式不正确"
       await new Promise(resolve => window.setTimeout(resolve, 250))
     }
     setLoadFailed(true)
+    setError(lastError || "回复窗口尚未收到剪贴板文字")
     try {
       const { writeTextFile } = await import("@tauri-apps/plugin-fs")
       const { appDataDir } = await import("@tauri-apps/api/path")
@@ -73,8 +87,11 @@ export default function AiReplyApp() {
 
   useEffect(() => {
     void load()
-    const off = listen("ai-reply-payload", () => { void load() })
-    return () => { off.then(f => f()).catch(() => {}) }
+    let unlisten: (() => void) | undefined
+    let disposed = false
+    try { void listen("ai-reply-payload", () => { void load() }).then(fn => { if (disposed) fn(); else unlisten = fn }).catch(cause => setError(`窗口事件连接失败：${String(cause)}`)) }
+    catch (cause) { setError(`窗口事件连接失败：${String(cause)}`) }
+    return () => { disposed = true; try { unlisten?.() } catch { /* 窗口关闭时事件桥可能已经断开 */ } }
   }, [load])
 
   // 有文本且已同意外发时自动生成（Alt+Z 直达结果）
@@ -87,18 +104,31 @@ export default function AiReplyApp() {
   }, [payload, consent])
 
   const copy = async (value: string, key: string) => {
-    await navigator.clipboard.writeText(value).catch(() => {})
-    setCopied(key)
-    window.setTimeout(() => setCopied(""), 1400)
-    void emit("clipboard-recorded", {}).catch(() => {})
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopied(key)
+      window.setTimeout(() => setCopied(""), 1400)
+      void emit("clipboard-recorded", {}).catch(() => {})
+    } catch (cause) { setError(`复制失败：${String(cause)}`) }
   }
 
-  const close = () => { void getCurrentWindow().close().catch(() => {}) }
+  const close = () => { try { void getCurrentWindow().close().catch(() => window.close()) } catch { window.close() } }
 
-  const acceptConsent = () => { localStorage.setItem("ai-reply-consent", "1"); setConsent(true) }
+  /** 取消本次生成：通知 Rust 丢弃结果并不再发起纠正重试，界面立即可用。 */
+  const cancel = () => {
+    const id = activeRequest.current
+    if (!id) return
+    void invoke("ai_reply_cancel", { id }).catch(() => {})
+    activeRequest.current = 0
+    requestId.current += 1
+    setBusy(false)
+    setError("已取消本次生成，可修改文字后重新生成")
+  }
+
+  const acceptConsent = () => { try { localStorage.setItem("ai-reply-consent", "1") } catch { /* 本次仍允许处理 */ } setConsent(true) }
 
   if (!payload) return <div className="flex h-screen w-screen flex-col items-center justify-center gap-3 bg-background p-6 text-center text-xs text-muted-foreground">
-    <p>{loadFailed ? "没能读取到要处理的文字。" : "正在打开…"}</p>
+    <p>{loadFailed ? `没能读取到要处理的文字。${error}` : "正在打开…"}</p>
     <div className="flex gap-2">
       <button className="rounded-md border border-border px-3 py-1" onClick={() => void load()}>重试</button>
       <button className="rounded-md border border-border px-3 py-1" onClick={close}>关闭</button>
@@ -123,8 +153,10 @@ export default function AiReplyApp() {
 
   return <div className="flex h-screen w-screen flex-col bg-background text-foreground">
     <header data-tauri-drag-region className="flex h-9 shrink-0 items-center justify-between border-b border-border/60 px-3">
-      <span className="text-xs font-medium">{noteMode ? `便签 · ${NOTE_LABELS[noteAction] ?? "AI 处理"}` : "AI 回复"}</span>
+      <span className="text-xs font-medium">{noteMode ? `便签 · ${NOTE_LABELS[noteAction] ?? "AI 处理"}` : "AI 处理"}</span>
       <div className="flex items-center gap-1">
+        {busy && <button className="rounded p-1 hover:bg-secondary" title="取消本次生成" aria-label="取消本次生成"
+          onClick={cancel}><X className="h-3.5 w-3.5" /></button>}
         <button className="rounded p-1 hover:bg-secondary" title="重新生成" aria-label="重新生成"
           onClick={() => void generate()} disabled={busy}><RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} /></button>
         <button className="rounded p-1 hover:bg-secondary" title="关闭" aria-label="关闭" onClick={close}><X className="h-3.5 w-3.5" /></button>
@@ -146,7 +178,7 @@ export default function AiReplyApp() {
         <span className="text-muted-foreground">沟通对象</span>
         {["", ...TARGETS].map(item => <button key={item || "auto"}
           className={`rounded-full px-2 py-0.5 ${target === item ? "bg-primary text-primary-foreground" : "bg-secondary text-muted-foreground"}`}
-          onClick={() => { setTarget(item); void generate(undefined, text) }}>
+          onClick={() => { setTarget(item); void generate(undefined, text, item) }}>
           {item || `自动${result ? `（${result.target}）` : ""}`}</button>)}
       </div>}
 
@@ -160,7 +192,7 @@ export default function AiReplyApp() {
             <div className="flex items-center gap-1">
               <button className="rounded p-1 hover:bg-secondary" title="单条重新生成" aria-label={`重新生成${version.label}`}
                 onClick={() => void generate(undefined, text)}><RefreshCw className="h-3 w-3" /></button>
-              <button className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-secondary"
+              <button className="flex items-center gap-1 rounded px-1.5 py-1 text-[11px] hover:bg-secondary" aria-label={`复制${version.label}`}
                 onClick={() => void copy(version.text, version.kind)}>
                 {copied === version.kind ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                 {copied === version.kind ? "已复制" : "复制"}

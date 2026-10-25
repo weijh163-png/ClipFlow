@@ -16,14 +16,6 @@ interface RawClip {
   file_size?: number | null
 }
 
-interface RawSnippet {
-  id: string
-  title: string
-  content: string
-  category?: string | null
-  created_at: number
-}
-
 interface PopupItem {
   id: string
   source: "clip" | "snippet"
@@ -256,6 +248,7 @@ function ItemRow({
   onClick,
   onCreate,
   onEdit,
+  onAi,
   creating,
   created,
 }: {
@@ -266,6 +259,7 @@ function ItemRow({
   onClick: () => void
   onCreate: () => void
   onEdit: () => void
+  onAi?: () => void
   creating: boolean
   created: boolean
 }) {
@@ -334,6 +328,7 @@ function ItemRow({
         {formatTime(item.timestamp)}
       </span>
       {item.source === "clip" && item.type !== "image" && <button type="button" disabled={creating} onClick={event => { event.stopPropagation(); onCreate() }} style={{ fontSize: 10, color: palette.textStrong, background: palette.badge, border: 0, borderRadius: 5, padding: "3px 5px", cursor: "pointer" }}>{creating ? "创建中" : created ? "查看待办" : "创建待办"}</button>}
+      {item.source === "clip" && item.type !== "image" && onAi && <button type="button" title="用这条文字生成三个回复版本" onClick={event => { event.stopPropagation(); onAi() }} style={{ fontSize: 10, color: palette.textStrong, background: palette.badge, border: 0, borderRadius: 5, padding: "3px 5px", cursor: "pointer" }}>AI 回复</button>}
       {item.source === "clip" && item.type !== "image" && <button type="button" onClick={event => { event.stopPropagation(); onEdit() }} style={{ fontSize: 10, color: palette.subtle, background: "transparent", border: 0, cursor: "pointer" }}>编辑</button>}
     </div>
   )
@@ -341,7 +336,6 @@ function ItemRow({
 
 export default function ClipboardPopup() {
   const [clips, setClips] = useState<RawClip[]>([])
-  const [snippets, setSnippets] = useState<RawSnippet[]>([])
   const [query, setQuery] = useState("")
   const [activeIdx, setActiveIdx] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -351,6 +345,7 @@ export default function ClipboardPopup() {
   const [undoTaskId, setUndoTaskId] = useState<string | null>(null)
   const [editing, setEditing] = useState<{ item: PopupItem; title: string; deadline: string; originalDeadline: string; dateOnly: boolean } | null>(null)
   const [theme, setTheme] = useState<ThemeName>(readTheme)
+  const [aiEntryEnabled] = useState(() => { try { return localStorage.getItem("clipboard-ai-entry") !== "0" } catch { return true } })
   const [openSequence, setOpenSequence] = useState(0)
   const searchRef = useRef<HTMLInputElement>(null)
   const openedAtRef = useRef(0)
@@ -368,12 +363,8 @@ export default function ClipboardPopup() {
   const loadData = useCallback(async () => {
     setLoading(true)
     try {
-      const [clipRows, snippetRows] = await Promise.all([
-        invoke<RawClip[]>("get_clipboard_records", { limit: 80 }).catch(() => []),
-        invoke<RawSnippet[]>("get_all_snippets").catch(() => []),
-      ])
+      const clipRows = await invoke<RawClip[]>("get_clipboard_records", { limit: 80 }).catch(() => [])
       setClips(clipRows)
-      setSnippets(snippetRows)
       const keys = await loadOpenTaskSourceKeys()
       const linked = await Promise.all(clipRows.map(async clip => ({ id: `clip-${clip.id}`, key: await clipboardTaskKey({ id: clip.id, content: clip.content, type: clip.type, timestamp: clip.timestamp, fileName: clip.file_name, filePath: clip.file_path }) })))
       setCreatedIds(new Set(linked.filter(item => keys.has(item.key)).map(item => item.id)))
@@ -431,24 +422,14 @@ export default function ClipboardPopup() {
       clip: item,
     }))
 
-    const snippetItems = snippets.map<PopupItem>((item) => ({
-      id: `snippet-${item.id}`,
-      source: "snippet",
-      type: "snippet",
-      title: item.category || "短语",
-      content: item.content,
-      display: item.title ? `${item.title}: ${item.content}` : item.content,
-      timestamp: item.created_at,
-    }))
-
-    return [...clipItems, ...snippetItems]
+    return clipItems
       .filter((item) => {
         if (!normalizedQuery) return true
         return `${item.title}\n${item.display}\n${item.content}`.toLowerCase().includes(normalizedQuery)
       })
       .sort((a, b) => b.timestamp - a.timestamp)
       .slice(0, 60)
-  }, [clips, query, snippets])
+  }, [clips, query])
 
   useEffect(() => {
     setActiveIdx((idx) => {
@@ -532,7 +513,7 @@ export default function ClipboardPopup() {
           ref={searchRef}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="搜索剪贴板或短语"
+          placeholder="搜索剪贴板"
           style={{
             width: "100%",
             height: 34,
@@ -570,6 +551,11 @@ export default function ClipboardPopup() {
             onMouseEnter={() => setActiveIdx(index)}
             onClick={() => handleSelect(item)}
             onCreate={() => { if (createdIds.has(item.id)) void handleView(item).catch(error => setCreateMessage(`查看失败：${String(error)}`)); else void handleCreate(item) }}
+            onAi={aiEntryEnabled && item.type !== "image" ? () => {
+              if (!item.clip) return
+              void invoke("open_ai_reply_window", { text: item.clip.content, source: "clipboard", noteId: null, action: null })
+                .catch(error => setCreateMessage(`打开 AI 回复失败：${String(error)}`))
+            } : undefined}
             onEdit={() => {
               if (!item.clip) return
               const suggestion = suggestClipboardTask({ id: item.clip.id, content: item.clip.content, type: item.clip.type, timestamp: item.clip.timestamp, fileName: item.clip.file_name, filePath: item.clip.file_path })
