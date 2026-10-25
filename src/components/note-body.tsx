@@ -488,16 +488,33 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     event.preventDefault()
     const state = menuStateFor(blocksRef.current, selectedRef.current, block.id)
     const image = block.kind === "image"
-    const height = image ? 64 : 13 * 23 + 2 * 20 + 9 + 8
+    // 首帧贴鼠标；边界修正在下方 useLayoutEffect 里按菜单真实尺寸完成（估算不准是显示不全的根因）。
     setMenu({
       blockId: block.id,
-      x: Math.max(4, Math.min(event.clientX, window.innerWidth - 208)),
-      y: Math.max(4, Math.min(event.clientY, Math.max(4, window.innerHeight - height))),
+      x: event.clientX,
+      y: event.clientY,
       image,
       state,
     })
     if (!image) void refreshLinks()
   }
+
+  // 菜单渲染后按真实宽高修正位置：贴近右缘自动左移、贴近下缘自动上移；
+  // AI 处理子菜单展开后高度变化也会重算。窗口比菜单还矮时贴顶并由
+  // .note-menu 的 max-height + overflow-y 提供内部滚动。
+  useLayoutEffect(() => {
+    if (!menu) return
+    const element = menuRef.current
+    if (!element) return
+    const rect = element.getBoundingClientRect()
+    const margin = 4
+    const maxWidth = window.innerWidth - margin * 2
+    const width = Math.min(rect.width, maxWidth)
+    const x = Math.max(margin, Math.min(menu.x, window.innerWidth - width - margin))
+    const height = Math.min(rect.height, window.innerHeight - margin * 2)
+    const y = Math.max(margin, Math.min(menu.y, window.innerHeight - height - margin))
+    if (x !== menu.x || y !== menu.y) setMenu(previous => previous ? { ...previous, x, y } : previous)
+  }, [menu, aiOpen])
 
   const openBatch = () => {
     const tasks = selectedTaskBlocks(blocksRef.current, selectedRef.current)
