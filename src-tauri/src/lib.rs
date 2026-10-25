@@ -483,7 +483,7 @@ struct AiReplyState {
     cancelled: std::sync::Mutex<std::collections::HashSet<u64>>,
 }
 
-fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
+async fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
     let payload = serde_json::json!({ "text": text, "source": source, "noteId": note_id, "action": action });
     *app.state::<AiReplyState>().payload.lock().unwrap() = Some(payload);
     if let Some(window) = app.get_webview_window("ai-reply") {
@@ -492,17 +492,28 @@ fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String
         let _ = app.emit("ai-reply-payload", ());
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(&app, "ai-reply", tauri::WebviewUrl::App("index.html?window=ai-reply".into()))
-        .title("AI 处理")
-        .inner_size(500.0, 680.0).min_inner_size(360.0, 440.0)
-        .decorations(false).center()
-        .build().map_err(|e| format!("打开 AI 回复窗口失败：{e}"))?;
+    // 与 notes.rs 同一原因：在命令上下文里直接 build 可能得到空白 WebView2，
+    // 必须切到主线程/事件循环里创建窗口，否则用户看到的就是白屏。
+    let handle = app.clone();
+    let (reply, ready) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let result = tauri::WebviewWindowBuilder::new(&handle, "ai-reply",
+                tauri::WebviewUrl::App("index.html?window=ai-reply".into()))
+            .title("AI 处理")
+            .inner_size(500.0, 680.0).min_inner_size(360.0, 440.0)
+            .decorations(false).center()
+            .build().map_err(|e| format!("打开 AI 回复窗口失败：{e}"));
+        let _ = reply.send(result);
+    }).map_err(|e| format!("AI 回复窗口调度失败：{e}"))?;
+    ready.await.map_err(|_| "AI 回复窗口初始化中断".to_string())?.map(|_| ())?;
     Ok(())
 }
 
+
+
 #[tauri::command]
-fn open_ai_reply_window(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
-    open_ai_reply_window_impl(app, text, source, note_id, action)
+async fn open_ai_reply_window(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
+    open_ai_reply_window_impl(app, text, source, note_id, action).await
 }
 
 #[tauri::command]
@@ -511,6 +522,8 @@ fn ai_reply_payload(app: tauri::AppHandle) -> Option<serde_json::Value> {
 }
 
 /// 用户点“取消”：登记请求号，Rust 侧在模型返回后立即丢弃，不再做无谓的重试调用。
+
+
 
 
 
@@ -1281,7 +1294,7 @@ pub fn run() {
                                     let text = arboard::Clipboard::new()
                                         .and_then(|mut clipboard| clipboard.get_text())
                                         .unwrap_or_default();
-                                    let _ = open_ai_reply_window_impl(app_handle, text, "clipboard".into(), None, None);
+                                    let _ = open_ai_reply_window_impl(app_handle, text, "clipboard".into(), None, None).await;
                                 });
                             } else if shortcut_matches("Ctrl+Alt+H", shortcut) {
                                 // 便签隐私隐藏：按一次隐藏全部便签，再按恢复

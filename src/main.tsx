@@ -9,17 +9,17 @@ const root = document.getElementById("root")!
 
 // AI 回复窗口复用主入口，按查询参数切换渲染：独立入口页在打包后不可靠，不再使用
 if (new URLSearchParams(window.location.search).get("window") === "ai-reply") {
-  const report = async (message: string) => {
+  const report = (message: string) => {
     root.innerHTML = `<div style="padding:16px;font:12px/1.7 system-ui,'Microsoft YaHei';color:#b3261e;white-space:pre-wrap;word-break:break-all">AI 回复窗口加载失败：\n${message}</div>`
   }
-  window.addEventListener("error", event => { void report(String(event.message ?? event.error ?? "未知错误")) })
+  window.addEventListener("error", event => report(String(event.message ?? event.error ?? "未知错误")))
   window.addEventListener("unhandledrejection", event => {
     const reason = (event as PromiseRejectionEvent).reason
-    void report(String(reason?.message ?? reason ?? "未知错误"))
+    report(String(reason?.message ?? reason ?? "未知错误"))
   })
   void import("./ai-reply-app").then(({ default: AiReplyApp }) => {
     ReactDOM.createRoot(root).render(<React.StrictMode><ThemeProvider><AiReplyApp /></ThemeProvider></React.StrictMode>)
-  }).catch(error => { void report(String(error?.message ?? error)) })
+  }).catch(error => report(String(error?.message ?? error)))
 } else {
   ReactDOM.createRoot(root!).render(
     <React.StrictMode><App /></React.StrictMode>,

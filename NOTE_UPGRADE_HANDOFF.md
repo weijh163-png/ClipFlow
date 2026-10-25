@@ -1,3 +1,39 @@
+# AI 生成回复白屏·根治（2026-10-25 16:35）
+
+**用户反馈**：剪贴板 → AI 处理 → 生成回复，一点开就弹白屏小窗口（多个大模型反复修未解决）。
+
+**根因（实证）**：AI 回复窗口此前在 Tauri 命令线程里直接 `WebviewWindowBuilder::build()`。
+Windows 上 WebView2 在该上下文创建的窗口可能完全不绘制页面内容——只剩空白。
+同项目便签模块早就踩过同一坑：`notes.rs` 注释
+"a synchronous command can leave the new window blank. schedule WebView2 creation on the event loop"，
+当时用 `run_on_main_thread` 解决；AI 回复窗口创建时未沿用，故一直白屏。
+
+**修复**（lib.rs `open_ai_reply_window_impl`）：
+1. 函数改 async；窗口创建经 `app.run_on_main_thread(...)` 调度到主线程事件循环执行，
+   用 oneshot channel 把 build 结果传回 await 点；
+2. 快捷键入口 `open_ai_reply_window_impl(...)` 补 `.await`（async fn 的 Future 不 await 不执行，
+   之前该入口会静默失效）；
+3. 前端三处调用（剪贴板弹窗 / 剪贴板历史 AI 菜单 / 便签 AI）无需改动——invoke 透明兼容 async 命令。
+
+**端到端验证（真实程序、用户真实路径）**：探针日志全链路闭合：
+```
+16:27:49.074 frontend invoke open_ai_reply_window   ← 前端发起命令
+16:27:49.228 invoke ok                              ← 主线程建窗完成(154ms)
+16:27:49.261 ai-reply branch                        ← 页面加载、分支正确
+16:27:49.271 render payload=no                      ← 组件挂载
+16:27:49.276 render payload=yes                     ← 剪贴板内容读到、正常渲染
+```
+（此前历次"验证通过"不可信的原因：诊断写盘走 fs 插件，其默认 scope 为空，一直静默失败；
+本轮诊断改用 Rust 命令直写，通道可靠。）
+
+**回归**：tsc 0 错误；前端便签测试 30/30；`cargo test --lib clipboard_ai` 5/5；
+正式 exe 内 grep 不到任何临时代码字符串；启动冒烟正常（主窗口 47MB 常驻）。
+
+**交付**：`portable-build/财务小秘书-白屏根治-20261025-1635.zip`（23.72MB）。
+首次打开会弹一次授权确认，点"继续"即开始生成。
+
+---
+
 # AI 回复窗口“卡在黄色便签界面”定位与修复（2026-10-25 午后）
 
 **现象**：点 AI 回复后，窗口只有一片便签纸色（黄），功能界面不出现。
