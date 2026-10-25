@@ -495,7 +495,6 @@ fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String
     tauri::WebviewWindowBuilder::new(&app, "ai-reply", tauri::WebviewUrl::App("index.html?window=ai-reply".into()))
         .title("AI 处理")
         .inner_size(500.0, 680.0).min_inner_size(360.0, 440.0)
-        .background_color(tauri::webview::Color(255, 248, 221, 255))
         .decorations(false).center()
         .build().map_err(|e| format!("打开 AI 回复窗口失败：{e}"))?;
     Ok(())
@@ -512,6 +511,10 @@ fn ai_reply_payload(app: tauri::AppHandle) -> Option<serde_json::Value> {
 }
 
 /// 用户点“取消”：登记请求号，Rust 侧在模型返回后立即丢弃，不再做无谓的重试调用。
+
+
+
+
 
 
 #[tauri::command]

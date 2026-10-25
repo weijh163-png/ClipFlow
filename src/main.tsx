@@ -11,11 +11,6 @@ const root = document.getElementById("root")!
 if (new URLSearchParams(window.location.search).get("window") === "ai-reply") {
   const report = async (message: string) => {
     root.innerHTML = `<div style="padding:16px;font:12px/1.7 system-ui,'Microsoft YaHei';color:#b3261e;white-space:pre-wrap;word-break:break-all">AI 回复窗口加载失败：\n${message}</div>`
-    try {
-      const { writeTextFile } = await import("@tauri-apps/plugin-fs")
-      const { appDataDir } = await import("@tauri-apps/api/path")
-      await writeTextFile(`${await appDataDir()}ai-reply-error.log`, `[${new Date().toISOString()}] ${message}\n`, { append: true })
-    } catch { /* 诊断日志写不了也不影响主流程 */ }
   }
   window.addEventListener("error", event => { void report(String(event.message ?? event.error ?? "未知错误")) })
   window.addEventListener("unhandledrejection", event => {

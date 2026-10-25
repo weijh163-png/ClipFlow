@@ -33,6 +33,8 @@ export default function AiReplyApp() {
   const activeRequest = useRef(0)
 
 
+
+
   const noteMode = payload?.source === "note"
   const noteAction = payload?.action ?? "note_key_points"
 
