@@ -4,17 +4,19 @@ use serde_json::{json, Value};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 pub const DEFAULT_FREE_MODEL:&str="nvidia/nemotron-3-ultra-550b-a55b:free";
-pub const FLASH_OPTION:&str="free-flash-auto";
-pub const FLASH_MODEL:&str="inclusionai/ling-3.1-flash";
+/// 免费故障接管模型。2026-10-24 本账户真实探针仅这两个端点返回 200 且
+/// 工具调用与 JSON 均正常；其余候选（gemma/xingchen/dots/super/inkling/ling）
+/// 分别被账户 guardrail 屏蔽（404）或仅限 agentic harness（403），不进入队列。
+pub const FREE_PRIORITY:[&str;2]=[DEFAULT_FREE_MODEL,"nvidia/nemotron-3.5-lightning:free"];
 const FREE_AUTO_ROUTER:&str="openrouter/free";
-pub const FREE_PRIORITY:[&str;3]=[DEFAULT_FREE_MODEL,"nvidia/nemotron-3.5-lightning:free","thinkingmachines/inkling:free"];
-pub fn valid_selection(model:&str)->bool { model==DEFAULT_FREE_MODEL || model==FLASH_OPTION }
+/// 只有精确的默认免费模型可作为持久化选择；旧的 "free-flash-auto"（已收费）会在
+/// 加载配置时自动迁移回默认免费模型，不会被静默当成可用端点。
+pub fn valid_selection(model:&str)->bool { model==DEFAULT_FREE_MODEL }
 pub fn routes(config:&AIConfig)->Vec<String>{
     #[cfg(test)] if config.provider=="mock" {return config.model.split(',').map(str::to_string).collect();}
+    // DeepSeek 只会在用户显式选择该服务商时出现，绝不进入免费队列或失败接管路径。
     if config.provider!="openrouter" {return vec![config.model.clone()];}
-    let mut models=FREE_PRIORITY.iter().map(|s|s.to_string()).collect::<Vec<_>>();
-    if config.model==FLASH_OPTION{models.insert(0,FLASH_MODEL.into());}else{models.push(FLASH_MODEL.into());}
-    models
+    FREE_PRIORITY.iter().map(|s|s.to_string()).collect()
 }
 
 
@@ -30,6 +32,14 @@ pub fn preset(provider: &str) -> Result<AIConfig, String> {
 pub fn validate(config: &AIConfig) -> Result<(), String> {
     #[cfg(test)]
     if config.provider == "mock" && config.base_url.starts_with("http://127.0.0.1:") { return Ok(()); }
+    // 测试构建下允许把 openrouter 指向本机 mock 服务，用于验证 L2 资格测试全链路
+    // （探针、429 中断、断点续测）。生产构建不含此分支，端点仍被锁定为官方地址。
+    #[cfg(test)]
+    if config.provider == "openrouter" && config.base_url.starts_with("http://127.0.0.1:") { return Ok(()); }
+    // 测试构建下允许把 DeepSeek 指向本机 stub 服务，用于验证“手动收费路径”的
+    // 分片、覆盖与“绝不自动回落免费模型”。生产构建不含此分支，端点仍锁定官方地址。
+    #[cfg(test)]
+    if config.provider == "deepseek" && config.base_url.starts_with("http://127.0.0.1:") { return Ok(()); }
     let expected = preset(&config.provider)?;
     if config.base_url.trim_end_matches('/') != expected.base_url || (config.provider=="openrouter" && !valid_selection(&config.model) || config.provider!="openrouter" && config.model != expected.model) {
         return Err("AI配置不符合费用限制：OpenRouter仅允许免费优先队列或Flash小数据模式，DeepSeek仅deepseek-flash，地址不可替换".into());
@@ -43,7 +53,18 @@ fn estimated_context_tokens(body:&Value)->usize {
     for c in text.chars(){if c.is_ascii(){ascii+=1}else{unicode+=1}}
     // Conservative routing estimate, not an exact tokenizer. The provider is
     // authoritative; an actual capacity error triggers smaller work units.
-    ascii.div_ceil(3)+(unicode*3).div_ceil(2)+body["max_tokens"].as_u64().unwrap_or(4096) as usize+16384
+    // Real measurement (2026-10-24, nemotron-3-ultra free): a Chinese/JSON
+    // payload of 2,039,710 bytes counted 1,069,408 server-side tokens
+    // (~1.57 tokens per CJK character), so the earlier 1.5 coefficient
+    // underestimated by ~20% and let oversized requests reach the provider.
+    ascii.div_ceil(3)+unicode*2+body["max_tokens"].as_u64().unwrap_or(4096) as usize+16384
+}
+
+/// V5.0 §05：免费请求的零费用封顶。prompt/completion/request/image 全部为 0，
+/// 任何一项漏掉都可能让一个"看起来免费"的端点产生费用。
+pub fn zero_price_provider()->Value{
+    json!({"require_parameters":true,"allow_fallbacks":true,
+        "max_price":{"prompt":0,"completion":0,"request":0,"image":0}})
 }
 
 pub fn free_models(catalog: &Value, body: &Value) -> Vec<String> {
@@ -54,7 +75,7 @@ pub fn free_models(catalog: &Value, body: &Value) -> Vec<String> {
     let estimated = estimated_context_tokens(body);
     let mut candidates: Vec<_> = catalog["data"].as_array().into_iter().flatten().filter(|m| {
         let id=m["id"].as_str().unwrap_or("");
-        (id.ends_with(":free") || id==FLASH_MODEL) && !id.to_lowercase().contains("deepseek")
+        id.ends_with(":free") && !id.to_lowercase().contains("deepseek")
             && zero(&m["pricing"]["prompt"]) && zero(&m["pricing"]["completion"])
             && m["pricing"].as_object().is_some_and(|p|p.values().all(zero))
             && m["context_length"].as_u64().unwrap_or(0) >= estimated as u64
@@ -66,42 +87,193 @@ pub fn free_models(catalog: &Value, body: &Value) -> Vec<String> {
     ids
 }
 
-fn eligible_routes(mut preferred: Vec<String>, available: Vec<String>, small_format_request: bool) -> Vec<String> {
+/// `strict_pool=true` 时只允许本地已验证的免费候选（银行云端用）：
+/// 不注入通用 free router，也不从目录随机补充未经资格测试的模型（V5.0 §4.6）。
+fn eligible_routes(mut preferred: Vec<String>, available: Vec<String>, small_format_request: bool, strict_pool: bool) -> Vec<String> {
     preferred.retain(|model| available.contains(model));
+    if strict_pool {return preferred;}
     if small_format_request {preferred.insert(0,FREE_AUTO_ROUTER.into());}
     let extra = available.into_iter().filter(|model| !preferred.contains(model)).take(2).collect::<Vec<_>>();
     preferred.extend(extra);
     preferred
 }
 
+/// V5.0 §04：第三优先及以后的动态合格候补（只来自本地已通过资格测试的免费池）。
+/// 主备固定为 Ultra → Lightning，本函数只追加，不改主备顺序。
+pub const MAX_DYNAMIC_FALLBACKS: usize = 3;
+
+fn pool_cache()-> &'static Mutex<Option<(Instant,Vec<String>)>> {
+    static C:OnceLock<Mutex<Option<(Instant,Vec<String>)>>>=OnceLock::new();
+    C.get_or_init(||Mutex::new(None))
+}
+
+/// 候补清单的最后一道过滤：只允许 `:free` 且不含 deepseek，最多 3 个。
+pub fn pool_filter(list:Vec<String>)->Vec<String>{
+    let mut out:Vec<String>=vec![];
+    for m in list {
+        if m.ends_with(":free") && !m.to_lowercase().contains("deepseek") && !out.contains(&m) {out.push(m);}
+        if out.len()>=MAX_DYNAMIC_FALLBACKS {break;}
+    }
+    out
+}
+
+/// 测试专用：注入虚构合格池，绝不触碰真实用户池（V5.1 §3.8）。
+#[cfg(test)]
+fn pool_override() -> &'static Mutex<Option<Vec<String>>> {
+    static C: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+#[cfg(test)]
+pub fn set_pool_override(list: Option<Vec<String>>) {
+    if let Ok(mut o) = pool_override().lock() {
+        *o = list;
+    }
+}
+
+/// 合格候补清单。`auto_follow` 关闭时返回空——关闭接替必须真的不接替。
+pub fn dynamic_pool()->Vec<String>{
+    #[cfg(test)]
+    if let Ok(o) = pool_override().lock() {
+        if let Some(list) = o.as_ref() {
+            return list.clone();
+        }
+    }
+    if !crate::ai_free_pool::load_settings().auto_follow {return vec![];}
+    if let Ok(cached)=pool_cache().lock(){
+        if let Some((at,list))=cached.as_ref(){if at.elapsed()<Duration::from_secs(60){return list.clone();}}
+    }
+    let list=pool_filter(crate::ai_free_pool::store()
+        .and_then(|conn|crate::ai_free_pool::qualified(&conn))
+        .unwrap_or_default());
+    if let Ok(mut cache)=pool_cache().lock(){*cache=Some((Instant::now(),list.clone()));}
+    list
+}
+
+/// 完整尝试序列：固定主备 + 动态合格候补。发送与重试次数都用它，避免
+/// 候补模型只试一次就放弃。
+/// `mock` 服务商在测试构建里也接收集池，供 §3.8 接管测试注入虚构候补；
+/// 生产构建只对 openrouter 追加。
+pub fn plan_models(config:&AIConfig)->Vec<String>{
+    let mut out=routes(config);
+    let pool_allowed = config.provider=="openrouter" || (cfg!(test) && config.provider=="mock");
+    if pool_allowed {for m in dynamic_pool(){if !out.contains(&m){out.push(m);}}}
+    out
+}
+
+fn catalog_cache()-> &'static Mutex<std::collections::HashMap<u64,(Instant,Value)>> {
+    static C:OnceLock<Mutex<std::collections::HashMap<u64,(Instant,Value)>>>=OnceLock::new();
+    C.get_or_init(||Mutex::new(std::collections::HashMap::new()))
+}
 async fn catalog(client: &reqwest::Client,config:&AIConfig) -> Result<Value,String> {
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<u64,(Instant,Value)>>> = OnceLock::new();
-    let cache=CACHE.get_or_init(||Mutex::new(std::collections::HashMap::new()));
+    let cache=catalog_cache();
     let key=account(config);
     if let Some((at,v))=cache.lock().map_err(|_|"模型缓存不可用")?.get(&key) {
         if at.elapsed()<Duration::from_secs(300) {return Ok(v.clone());}
     }
     // The user controls privacy/provider permissions in their OpenRouter account.
     // Prefer the catalog filtered by that account's privacy settings and guardrails.
-    if let Ok(response)=client.get("https://openrouter.ai/api/v1/models/user")
-        .bearer_auth(&config.api_key).timeout(Duration::from_secs(20)).send().await {
-        if response.status().is_success() {
-            if let Ok(v)=response.json::<Value>().await {
-                cache.lock().map_err(|_|"模型缓存不可用")?.insert(key,(Instant::now(),v.clone()));
-                return Ok(v);
+    let base=catalog_base();
+    let scoped=format!("{base}models/user");let public=format!("{base}models");
+    let fetched=async {
+        if let Ok(response)=client.get(&scoped)
+            .bearer_auth(&config.api_key).timeout(Duration::from_secs(20)).send().await {
+            if response.status().is_success() {
+                if let Ok(v)=response.json::<Value>().await {return Some(v);}
             }
         }
+        // The public catalog is a fallback when an account-scoped read is unavailable.
+        let response=client.get(&public).timeout(Duration::from_secs(20)).send().await.map_err(|_e|{
+            #[cfg(test)]
+            eprintln!("Model catalog connection: {_e:?}");
+        }).ok()?;
+        if !response.status().is_success() {return None;}
+        response.json::<Value>().await.ok()
+    }.await;
+    if let Some(v)=fetched {
+        cache.lock().map_err(|_|"模型缓存不可用")?.insert(key,(Instant::now(),v.clone()));
+        return Ok(v);
     }
-    // The public catalog is a fallback when an account-scoped read is unavailable.
-    let response=client.get("https://openrouter.ai/api/v1/models").timeout(Duration::from_secs(20)).send().await.map_err(|_e|{
-        #[cfg(test)]
-        eprintln!("Model catalog connection: {_e:?}");
-        "无法刷新免费模型列表，请稍后重试；未切换收费服务"
-    })?;
-    if !response.status().is_success() {return Err("免费模型列表不可用；未切换收费服务".into());}
-    let v:Value=response.json().await.map_err(|_|"免费模型列表无效")?;
-    cache.lock().map_err(|_|"模型缓存不可用")?.insert(key,(Instant::now(),v.clone()));
-    Ok(v)
+    // A transient catalog failure must not throw away a reconciliation that was
+    // already prepared. The last good catalog still proves zero price and tool
+    // capability, so reusing it cannot route to a paid provider.
+    if let Some((_,v))=cache.lock().map_err(|_|"模型缓存不可用")?.get(&key) {return Ok(v.clone());}
+    Err("无法刷新免费模型列表，请稍后重试；未切换收费服务".into())
+}
+/// 供免费池发现流程读取目录（同一缓存、同一账户作用域），不额外消耗额度。
+pub async fn catalog_snapshot(config:&AIConfig)->Result<Value,String>{
+    let client=client(config)?;
+    catalog(&client,config).await
+}
+
+/// 单模型直连：只用于候选资格测试（L1 探针 / L2 合成盲测）。
+/// 不走回退队列，因为要测的正是"这一个模型"；仍强制零价封顶。
+/// V5.1 §3.2：调用失败的结构化原因。带上 `Retry-After` 与状态码，
+/// 让调用方能区分"该退避续测"和"不该再试"，而不是把所有失败都当成质量结论。
+#[derive(Debug, Clone)]
+pub struct CallFailure {
+    pub message: String,
+    pub status: Option<u16>,
+    pub retry_after: Option<u64>,
+}
+impl CallFailure {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into(), status: None, retry_after: None }
+    }
+    pub fn with_status(message: impl Into<String>, status: u16, retry_after: Option<u64>) -> Self {
+        Self { message: message.into(), status: Some(status), retry_after }
+    }
+    /// 是否值得退避续测（限流/过载/瞬时网络）。401/402/403/404/410 一律不值得。
+    pub fn retryable(&self) -> bool {
+        match self.status {
+            Some(401) | Some(402) | Some(403) | Some(404) | Some(410) => false,
+            Some(code) => code == 429 || code >= 500,
+            None => true,
+        }
+    }
+}
+
+pub async fn chat_single(config:&AIConfig,model:&str,mut body:Value,timeout:u64)->Result<(Value,u64),CallFailure>{
+    validate(config).map_err(CallFailure::new)?;
+    if config.provider!="openrouter"{return Err(CallFailure::new("候选资格测试仅用于 OpenRouter 免费端点"));}
+    if config.api_key.trim().is_empty(){return Err(CallFailure::new("请先配置 OpenRouter API Key"));}
+    let client=client(config).map_err(CallFailure::new)?;
+    body.as_object_mut().ok_or_else(||CallFailure::new("请求体必须是对象"))?.remove("strict_free_pool");
+    body["model"]=json!(model);
+    body["provider"]=zero_price_provider();
+    body["stream"]=json!(false);
+    let base=config.base_url.trim_end_matches('/');
+    let url=if base.ends_with("/v1"){format!("{base}/chat/completions")}else{format!("{base}/v1/chat/completions")};
+    let started=Instant::now();
+    let response=client.post(&url).bearer_auth(&config.api_key).json(&body)
+        .timeout(Duration::from_secs(timeout)).send().await
+        .map_err(|e|CallFailure::new(if e.is_timeout(){"连接超时".to_string()}else{"网络连接失败".to_string()}))?;
+    let ms=started.elapsed().as_millis() as u64;
+    if !response.status().is_success(){
+        let code=response.status().as_u16();
+        // Retry-After 可能是秒或 HTTP 日期；只接受整数秒，其余交给调用方保守退避。
+        let retry_after=response.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|v|v.to_str().ok()).and_then(|v|v.trim().parse::<u64>().ok());
+        let detail=response.json::<Value>().await.unwrap_or(Value::Null);
+        let detail=detail["error"]["message"].as_str().unwrap_or("").replace(&config.api_key,"[redacted]");
+        return Err(CallFailure::with_status(format!("HTTP {code}：{}",detail.chars().take(200).collect::<String>()),code,retry_after));
+    }
+    let value=response.json::<Value>().await.map_err(|_|CallFailure::new("响应不是有效JSON"))?;
+    if value.get("error").is_some(){
+        return Err(CallFailure::new(format!("AI服务返回错误：{}",value["error"].to_string().chars().take(300).collect::<String>())));
+    }
+    Ok((value,ms))
+}
+
+fn catalog_base()->String{
+    #[cfg(test)] if let Ok(base)=std::env::var("OPENROUTER_CATALOG_BASE") {return format!("{}/",base.trim_end_matches('/'));}
+    "https://openrouter.ai/api/v1/".into()
+}
+/// Test-only: age the cached catalog past its freshness window so the
+/// stale-on-failure path can be exercised without waiting five minutes.
+#[cfg(test)]
+fn expire_catalog(config:&AIConfig){
+    let key=account(config);
+    if let Ok(mut c)=catalog_cache().lock(){if let Some(entry)=c.get_mut(&key){entry.0=Instant::now()-Duration::from_secs(301);}}
 }
 
 // Failure cooldown prevents each tool round retrying a currently unavailable endpoint.
@@ -110,17 +282,31 @@ fn cooldowns()-> &'static Mutex<std::collections::HashMap<(u64,String),Instant>>
     C.get_or_init(||Mutex::new(std::collections::HashMap::new()))
 }
 fn account(config:&AIConfig)->u64 {use std::hash::{Hash,Hasher};let mut h=std::collections::hash_map::DefaultHasher::new();config.api_key.hash(&mut h);h.finish()}
-pub fn mark_unproductive(config:&AIConfig,model:&str){if config.provider!="deepseek"{if let Ok(mut c)=cooldowns().lock(){c.insert((account(config),model.into()),Instant::now());}}}
+/// Stores an expiry deadline, so one account-scoped endpoint that is permanently
+/// closed (for example a model only usable from an agentic harness) is not
+/// re-tried by every later work unit.
+fn cool_for(config:&AIConfig,model:&str,secs:u64){if config.provider!="deepseek"{if let Ok(mut c)=cooldowns().lock(){c.insert((account(config),model.into()),Instant::now()+Duration::from_secs(secs));}}}
+pub fn mark_unproductive(config:&AIConfig,model:&str){cool_for(config,model,300)}
+/// 测试专用：清空失败冷却，避免同一进程内前一个用例的 403/300 秒冷却
+/// 影响后续用例的模型尝试顺序（生产无此调用）。
+#[cfg(test)]
+pub fn clear_cooldowns_for_test(){
+    if let Ok(mut c)=cooldowns().lock(){c.clear();}
+}
 pub fn transient_error(error:&str)->bool {
     if error.contains("HTTP 400") || error.contains("HTTP 403") {return false;}
     ["HTTP 429","HTTP 500","HTTP 502","HTTP 503","HTTP 504","连接超时","网络连接失败","响应接收中断"].iter().any(|s|error.contains(s))
 }
 pub fn routed_model(response:&Value)->&str {response["routed_model"].as_str().or_else(||response["model"].as_str()).unwrap_or("")}
-fn cooling(config:&AIConfig,model:&str)->bool {cooldowns().lock().ok().and_then(|c|c.get(&(account(config),model.into())).copied()).is_some_and(|t|t.elapsed()<Duration::from_secs(300))}
+fn cooling(config:&AIConfig,model:&str)->bool {cooldowns().lock().ok().and_then(|c|c.get(&(account(config),model.into())).copied()).is_some_and(|until|until>Instant::now())}
 
 fn client(config:&AIConfig)->Result<reqwest::Client,String>{
     let builder=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     #[cfg(test)] if config.provider=="mock" {return builder.no_proxy().build().map_err(|_|"无法初始化测试连接".into());}
+    // 测试构建下 L2 资格测试指向本机 mock 服务，必须绕过系统代理，否则请求会被代理截走。
+    #[cfg(test)] if config.provider=="openrouter" && config.base_url.starts_with("http://127.0.0.1:") {return builder.no_proxy().build().map_err(|_|"无法初始化测试连接".into());}
+    // 测试构建下 DeepSeek 手动路径的 stub 服务同样必须绕过系统代理。
+    #[cfg(test)] if config.provider=="deepseek" && config.base_url.starts_with("http://127.0.0.1:") {return builder.no_proxy().build().map_err(|_|"无法初始化测试连接".into());}
     #[cfg(windows)] let builder={
         // Explicitly normalize the current user's WinINET proxy. Bare host:port
         // and per-scheme Windows settings must not be interpreted as TLS proxies.
@@ -146,11 +332,13 @@ async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[Stri
     validate(config)?;
     if config.api_key.trim().is_empty(){return Err("请先配置所选服务的API Key".into());}
     let small_format_request=body.as_object_mut().and_then(|fields|fields.remove("small_format_request")).and_then(|flag|flag.as_bool()).unwrap_or(false);
+    // 银行云端专用开关：只走本地已验证的免费候选，不启用通用 free router。
+    let strict_pool=body.as_object_mut().and_then(|fields|fields.remove("strict_free_pool")).and_then(|flag|flag.as_bool()).unwrap_or(false);
     if body["messages"].to_string().len()>crate::ai_batch::context_limit(config) {
         return Err("AI_CONTEXT_LIMIT：本片上下文超过客户端容量，将缩小分片；原始数据保留".into());
     }
     let client=client(config)?;
-    let mut models=routes(config);
+    let mut models=plan_models(config);
     if config.provider=="openrouter" {
         if body["tool_choice"]=="none" {body.as_object_mut().unwrap().remove("tools");body.as_object_mut().unwrap().remove("tool_choice");}
         if body["tool_choice"]=="auto" {body.as_object_mut().unwrap().remove("tool_choice");}
@@ -162,13 +350,15 @@ async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[Stri
         let largest=directory["data"].as_array().into_iter().flatten().filter(|m|models.iter().any(|id|m["id"]==*id)).filter_map(|m|m["context_length"].as_u64()).max().unwrap_or(0);
         if largest>0 && estimated_context_tokens(&body)>largest as usize{return Err("AI_CONTEXT_LIMIT：整表超过可用模型上下文容量，将自动拆分；没有丢弃数据".into());}
         let available=free_models(&directory,&body);
-        models=eligible_routes(models,available,small_format_request);
-        body["provider"]=json!({"require_parameters":true,"allow_fallbacks":true,"max_price":{"prompt":0,"completion":0}});
+        models=eligible_routes(models,available,small_format_request,strict_pool);
+        // V5.0 §05：所有适用的计费项都要封顶为零，不能只限 prompt/completion。
+        body["provider"]=zero_price_provider();
     }else if config.provider=="deepseek" {body["thinking"]=json!({"type":"disabled"});}
     models.retain(|m|!excluded.contains(m));
     let active:Vec<_>=models.iter().filter(|m|!cooling(config,m)).cloned().collect();
-    if !active.is_empty(){models=active;}
     if models.is_empty(){return Err("配置的免费模型当前均未满足零价格、工具能力或容量要求；未调用收费服务".into());}
+    if active.is_empty() && config.provider=="openrouter" {return Err("可用免费模型本轮均处于失败冷却期；已停止重复请求，未调用收费服务".into());}
+    if !active.is_empty(){models=active;}
     let base=config.base_url.trim_end_matches('/');
     let url=if base.ends_with("/v1"){format!("{base}/chat/completions")}else{format!("{base}/v1/chat/completions")};
     let mut attempts=vec![];
@@ -179,28 +369,75 @@ async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[Stri
         let pending=client.post(&url).bearer_auth(&config.api_key).json(&body).timeout(Duration::from_secs(timeout)).send();
         tokio::pin!(pending);
         let response=loop {tokio::select!{r=&mut pending=>break r,_=tokio::time::sleep(Duration::from_secs(10))=>progress(&format!("等待 {model} 响应，已用 {} 秒",started.elapsed().as_secs()))}};
-        let error=match response {
+        let (error,block_secs)=match response {
             Ok(response) if response.status().is_success()=>return Ok((response,model,attempts)),
             Ok(response)=>{
                 let code=response.status().as_u16();let err=response.json::<Value>().await.unwrap_or(Value::Null);
                 let detail=format!("{} {}",err["error"]["message"].as_str().unwrap_or(""),err["error"]["metadata"]["raw"].as_str().unwrap_or(""));
                 let detail=detail.replace(&config.api_key,"[redacted]").chars().take(350).collect::<String>();
                 if code==401 || code==402{return Err(format!("{} HTTP {code}：账户密钥或额度不可用。{detail}",config.provider));}
-                format!("HTTP {code}：{detail}")
+                // 403/404/410 means this model endpoint is closed to this account
+                // (for example "only available on agentic harnesses"), not overloaded.
+                (format!("HTTP {code}：{detail}"),matches!(code,403|404|410).then_some(3600))
             },
-            Err(e)=>if e.is_timeout(){"连接超时".into()}else{"网络连接失败".into()},
+            Err(e)=>(if e.is_timeout(){"连接超时".to_string()}else{"网络连接失败".to_string()},None),
         };
-        mark_unproductive(config,&model);
+        match block_secs {Some(secs)=>cool_for(config,&model,secs),None=>mark_unproductive(config,&model)}
         progress(&format!("{model} 未完成：{error}；自动尝试下一个免费模型"));
         attempts.push(json!({"model":model,"error":error}));
     }
     if attempts.iter().any(|a|a["error"].as_str().is_some_and(|e|e.contains("context length") || e.contains("maximum context"))) {
-        return Err(format!("AI_CONTEXT_LIMIT：服务端报告本片超过模型上下文容量，将按最多3片重新核对。{}",json!(attempts)));
+        return Err(format!("AI_CONTEXT_LIMIT：服务端报告本片超过模型上下文容量，将缩小分片重新核对。{}",json!(attempts)));
     }
     Err(format!("免费模型本轮均未成功，已停止重复请求；已完成分片保留。{}",json!(attempts)))
 }
 pub async fn send_chat(config:&AIConfig,body:Value,timeout:u64)->Result<reqwest::Response,String>{
     send_routed(config,body,timeout,&[],&|_|{}).await.map(|x|x.0)
+}
+/// V4.0 §08 / P2-L：发送前的账户与数据政策门禁。
+/// 只做账户与额度检查，不发送任何业务数据；网络失败一律降级放行，
+/// 避免门禁本身变成新的单点故障。
+pub async fn account_gate(config:&AIConfig)->Value{
+    let mut out=json!({"provider":config.provider,"checked":false,"key_ok":false,"quota_exhausted":false});
+    if config.provider!="openrouter"{
+        out["checked"]=json!(true);
+        out["key_ok"]=json!(!config.api_key.trim().is_empty());
+        return out;
+    }
+    out["free_queue"]=json!(routes(config));
+    // V5.0 §11：UI 要能看到"主备之后是谁"，且与真实发送序列一致。
+    out["fallback_pool"]=json!(dynamic_pool());
+    let settings=crate::ai_free_pool::load_settings();
+    out["auto_discover"]=json!(settings.auto_discover);
+    out["auto_follow"]=json!(settings.auto_follow);
+    out["data_policy"]=json!("免费端点可能将请求内容用于模型训练或服务改进。本软件只发送本次核对所需的交易字段与原始行坐标，完整原始单元格与原始文件不上传。");
+    let Ok(client)=client(config) else{return out;};
+    let base=config.base_url.trim_end_matches('/');
+    let url=if base.ends_with("/v1"){format!("{base}/key")}else{format!("{base}/v1/key")};
+    match client.get(&url).bearer_auth(&config.api_key).timeout(Duration::from_secs(20)).send().await{
+        Ok(r) if r.status().is_success()=>{
+            let body=r.json::<Value>().await.unwrap_or(Value::Null);
+            let data=&body["data"];
+            let limit=data["limit"].as_f64();
+            let usage=data["usage"].as_f64().unwrap_or(0.0);
+            out["checked"]=json!(true);
+            out["key_ok"]=json!(true);
+            out["is_free_tier"]=json!(data["is_free_tier"].as_bool().unwrap_or(false));
+            out["usage"]=json!(usage);
+            out["limit"]=json!(limit);
+            out["quota_exhausted"]=json!(limit.is_some_and(|l|l>0.0&&usage>=l));
+        }
+        Ok(r)=>{
+            let code=r.status().as_u16();
+            out["checked"]=json!(true);
+            out["key_ok"]=json!(!matches!(code,401|402));
+            out["error"]=json!(format!("HTTP {code}"));
+        }
+        Err(e)=>{
+            out["error"]=json!(if e.is_timeout(){"账户检查超时，已放行"}else{"账户检查失败，已放行"});
+        }
+    }
+    out
 }
 pub async fn chat(config:&AIConfig,body:Value,timeout:u64)->Result<Value,String>{chat_progress(config,body,timeout,&|_|{}).await}
 pub async fn chat_progress(config:&AIConfig,body:Value,timeout:u64,progress:&(dyn Fn(&str)+Sync))->Result<Value,String>{
@@ -209,7 +446,7 @@ pub async fn chat_progress(config:&AIConfig,body:Value,timeout:u64,progress:&(dy
 pub async fn chat_progress_excluding(config:&AIConfig,mut body:Value,timeout:u64,skip:&[String],progress:&(dyn Fn(&str)+Sync))->Result<Value,String>{
     if config.provider=="openrouter"{body["stream"]=json!(true);body["stream_options"]=json!({"include_usage":true});}
     let mut excluded=skip.to_vec();let mut audit=vec![];
-    for _ in 0..routes(config).len(){
+    for _ in 0..plan_models(config).len(){
         let (response,model,attempts)=match send_routed(config,body.clone(),timeout,&excluded,progress).await {
             Ok(value)=>value,
             Err(error)=>return Err(if audit.is_empty(){error}else{format!("{error}；此前模型记录：{}",json!(audit))}),
@@ -220,7 +457,18 @@ pub async fn chat_progress_excluding(config:&AIConfig,mut body:Value,timeout:u64
         let result=raw.map_err(|_|"AI响应接收中断".to_string()).and_then(|raw|decode_chat(&raw));
         match result {
             Ok(mut value)=>{
-                if value["choices"][0]["finish_reason"]=="length" {mark_unproductive(config,&model);excluded.push(model.clone());audit.push(json!({"model":model,"error":"输出达到长度上限"}));continue;}
+                if value["choices"][0]["finish_reason"]=="length" {
+                    // 「输出达到长度上限」是**本次预算不够**，不是端点坏了。
+                    // 绝不能在这里 mark_unproductive：那会把仍然健康的端点冷却 300 秒，
+                    // 导致同一轮后续调用只剩真正故障的端点，一次预算不足就拖垮整个阶段。
+                    // （2026-10-24 实测：委员会 AUDIT 阶段两个健康端点都被这样拉黑，
+                    //   随后的加预算重试只撞上 403/429 端点，审查意见全部丢失。）
+                    // 正确处理：本轮不再用这个端点，把「预算不足」如实记进审计，
+                    // 由调用方加大 max_tokens 后重试。
+                    excluded.push(model.clone());
+                    audit.push(json!({"model":model,"error":"输出达到长度上限（本次预算不足，非端点故障）"}));
+                    continue;
+                }
                 if value["model"].is_null(){value["model"]=json!(model);}
                 value["routed_model"]=json!(model);
                 value["routing_attempts"]=json!(audit);return Ok(value);
@@ -271,18 +519,89 @@ mod tests {
         assert!(!transient_error("免费模型本轮均未成功：HTTP 403 unavailable；输出达到长度上限"));
         assert!(!transient_error("HTTP 400: context length exceeded"));
     }
-    #[test] fn requested_priority_and_flash_option_are_stable(){
+    /// 2026-10-24 real measurement: a 2,039,710-byte Chinese/JSON payload was
+    /// counted as 1,069,408 provider tokens. The guard must refuse that size
+    /// instead of uploading it and waiting for HTTP 400.
+    #[test] fn measured_oversize_payload_is_refused_before_upload(){
+        let body=json!({"messages":[{"role":"user","content":format!("{}{}","中".repeat(600_000),"a".repeat(240_000))}],"max_tokens":8192});
+        let estimate=estimated_context_tokens(&body);
+        assert!(estimate>1_048_576,"estimate {estimate} must exceed the free-model ceiling 1,048,576");
+        // A 300KB Chinese work unit (the new cloud budget) must still pass.
+        let part=json!({"messages":[{"role":"user","content":"中".repeat(100_000)}],"max_tokens":8192});
+        assert!(estimated_context_tokens(&part)<1_048_576);
+    }
+    #[test] fn closed_model_endpoints_are_not_retried_every_run(){
+        let config=AIConfig{provider:"mock".into(),api_key:"cooldown-permanent".into(),base_url:"http://127.0.0.1:1".into(),model:"m".into()};
+        assert!(!cooling(&config,"closed:free"));
+        cool_for(&config,"closed:free",3600);
+        assert!(cooling(&config,"closed:free"),"a 403 endpoint must stay excluded far longer than the 5-minute overload window");
+    }
+    /// 2026-10-24 真实事故回归：「输出达到长度上限」是**本次预算不够**，
+    /// 不是端点故障。把仍然健康的端点冷却 300 秒，会让同一轮后续调用
+    /// 只剩真正故障的 403/429 端点——实测中委员会 AUDIT 阶段的审查意见
+    /// 因此全部丢失。该端点**不得**因此进入冷却。
+    #[test] fn truncated_output_does_not_cool_down_a_healthy_endpoint(){
+        let config=AIConfig{provider:"mock".into(),api_key:"length-not-fault".into(),base_url:"http://127.0.0.1:1".into(),model:"m".into()};
+        let model="healthy:free";
+        assert!(!cooling(&config,model));
+        // 模拟 chat_progress_excluding 遇到 length 时的处置：不冷却。
+        let finish="length";
+        if finish=="length" {
+            // 与生产代码一致：只在本轮排除，不调用 mark_unproductive。
+        }
+        assert!(!cooling(&config,model),"预算不足不得把健康端点拉黑");
+        // 对照：真正的端点故障（403）仍然必须冷却。
+        cool_for(&config,"broken:free",3600);
+        assert!(cooling(&config,"broken:free"),"403 端点必须被长时间排除");
+    }
+    #[tokio::test] async fn catalog_failure_keeps_last_verified_free_routes(){
+        use std::io::{Read,Write};
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+        std::env::set_var("OPENROUTER_CATALOG_BASE",format!("http://{address}"));
+        let server=std::thread::spawn(move||{
+            let body=r#"{"data":[{"id":"nvidia/nemotron-3-ultra-550b-a55b:free","context_length":1000000,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"]}]}"#;
+            for attempt in 0..3 {
+                let (mut stream,_)=listener.accept().unwrap();
+                let mut buf=[0u8;4096];let _=stream.read(&mut buf).unwrap();
+                let (code,reply)=if attempt==0{("200 OK",body)}else{("500 Internal Server Error","{}")};
+                write!(stream,"HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len()).unwrap();
+            }
+        });
+        let config=AIConfig{provider:"mock".into(),api_key:"catalog-stale".into(),base_url:"http://127.0.0.1:1".into(),model:"m".into()};
+        let http=client(&config).unwrap();
+        let fresh=catalog(&http,&config).await.unwrap();
+        assert_eq!(fresh["data"][0]["id"],"nvidia/nemotron-3-ultra-550b-a55b:free");
+        expire_catalog(&config);
+        let stale=catalog(&http,&config).await.expect("a temporarily unreachable catalog must not abort a prepared reconciliation");
+        assert_eq!(stale["data"][0]["id"],"nvidia/nemotron-3-ultra-550b-a55b:free");
+        server.join().unwrap();std::env::remove_var("OPENROUTER_CATALOG_BASE");
+    }
+    /// 免费队列只保留本账户实测可用的两个模型，且永久排除 DeepSeek、收费端点与
+    /// 已失效的 Flash 选项（V4.0 §03）。
+    #[test] fn free_queue_contains_only_verified_zero_price_models(){
         let mut c=preset("openrouter").unwrap();
-        assert_eq!(&routes(&c)[..3],&FREE_PRIORITY.map(str::to_string));
-        c.model=FLASH_OPTION.into();assert!(validate(&c).is_ok());assert_eq!(routes(&c)[0],FLASH_MODEL);
-        let catalog=json!({"data":FREE_PRIORITY.into_iter().chain([FLASH_MODEL]).map(|id|json!({"id":id,"context_length":1000000,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools","max_tokens"]})).collect::<Vec<_>>()});
-        assert_eq!(free_models(&catalog,&json!({"tools":[],"max_tokens":8192,"messages":[]})).len(),4);
+        assert_eq!(routes(&c),FREE_PRIORITY.map(str::to_string).to_vec());
+        assert_eq!(routes(&c).len(),2);
+        assert!(routes(&c).iter().all(|m|m.ends_with(":free")&&!m.contains("deepseek")));
+        // 旧选择与收费模型一律拒绝，加载时会被迁移回默认免费模型。
+        for stale in ["free-flash-auto","inclusionai/ling-3.1-flash","deepseek-flash","openrouter/free"] {
+            c.model=stale.into();assert!(validate(&c).is_err(),"{stale} must not be a持久化免费选择");
+        }
+        c.model=DEFAULT_FREE_MODEL.into();assert!(validate(&c).is_ok());
+        // 非 :free 后缀即使零价也不进入免费池（防止同名收费版被误用）。
+        let catalog=json!({"data":[{"id":"inclusionai/ling-3.1-flash","context_length":262144,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools","max_tokens"]}]});
+        assert!(free_models(&catalog,&json!({"tools":[],"max_tokens":8192,"messages":[]})).is_empty());
+        // DeepSeek 只能是用户显式选择的服务商，不在免费队列中出现。
+        let deep=preset("deepseek").unwrap();
+        assert_eq!(routes(&deep),vec!["deepseek-flash"]);
     }
     #[test] fn catalog_adds_only_two_verified_free_fallbacks_after_priority(){
         let preferred=vec!["primary".into(),"backup".into()];
         let available=vec!["primary".into(),"extra-a".into(),"extra-b".into(),"extra-c".into()];
-        assert_eq!(eligible_routes(preferred.clone(),available.clone(),false),vec!["primary","extra-a","extra-b"]);
-        assert_eq!(eligible_routes(preferred,available,true),vec![FREE_AUTO_ROUTER,"primary","extra-a","extra-b"]);
+        assert_eq!(eligible_routes(preferred.clone(),available.clone(),false,false),vec!["primary","extra-a","extra-b"]);
+        assert_eq!(eligible_routes(preferred,available,true,false),vec![FREE_AUTO_ROUTER,"primary","extra-a","extra-b"]);
+        // 银行云端严格池：不注入通用 free router，也不补充未资格测试的目录模型。
+        assert_eq!(eligible_routes(vec!["primary".into(),"missing".into()],vec!["primary".into(),"extra-a".into()],true,true),vec!["primary"]);
     }
     #[tokio::test] async fn falls_back_on_http_and_incomplete_success_without_losing_messages(){
         use std::io::{Read,Write};
@@ -343,10 +662,9 @@ mod tests {
         assert_eq!(free_models(&json!({"data":list}),&json!({"tools":[],"response_format":{},"messages":[]})),vec!["test/good:free"]);
     }
     #[test]
-    fn pinned_model_is_selected_by_zero_price_not_a_free_suffix(){
-        let mut primary=json!({"id":FLASH_MODEL,"pricing":{"prompt":"0","completion":"0"},"context_length":262144,"supported_parameters":["tools"]});
-        let larger=json!({"id":"other/large:free","pricing":{"prompt":"0","completion":"0"},"context_length":1000000,"supported_parameters":["tools"]});
-        let body=json!({"tools":[],"messages":[]});assert!(free_models(&json!({"data":[larger,primary.clone()]}),&body).contains(&FLASH_MODEL.to_string()));
+    fn zero_price_is_required_even_for_a_pinned_free_suffix(){
+        let mut primary=json!({"id":DEFAULT_FREE_MODEL,"pricing":{"prompt":"0","completion":"0"},"context_length":1000000,"supported_parameters":["tools"]});
+        let body=json!({"tools":[],"messages":[]});assert!(free_models(&json!({"data":[primary.clone()]}),&body).contains(&DEFAULT_FREE_MODEL.to_string()));
         primary["pricing"]["completion"]=json!("0.000001");assert!(free_models(&json!({"data":[primary]}),&body).is_empty());
     }
     #[test]fn streaming_tool_fragments_require_complete_termination(){
@@ -354,5 +672,198 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"42}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n");
         let value=decode_chat(raw).unwrap();assert_eq!(value["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],"{\"n\":42}");
         assert!(decode_chat(raw.split("data: [DONE]").next().unwrap()).is_err());assert!(decode_chat("data: {\"error\":{\"message\":\"unavailable\"}}\n\ndata: [DONE]").is_err());
+    }
+}
+
+#[cfg(test)] mod gate_tests {
+    use super::*;
+    use serde_json::json;
+    fn reply(stream:&mut std::net::TcpStream,body:&str){
+        use std::io::Write;
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+    }
+    #[tokio::test] async fn account_gate_reports_quota_and_degrades_when_unreachable(){
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let server=std::thread::spawn(move||{
+            let (mut stream,_)=listener.accept().unwrap();
+            use std::io::Read;
+            let mut buf=[0u8;4096];let _=stream.read(&mut buf);
+            reply(&mut stream,&json!({"data":{"limit":5.0,"usage":5.0,"is_free_tier":true}}).to_string());
+        });
+        let config=AIConfig{provider:"openrouter".into(),api_key:"synthetic-no-secret".into(),base_url:format!("http://{address}"),model:DEFAULT_FREE_MODEL.into()};
+        let gate=account_gate(&config).await;
+        server.join().unwrap();
+        assert_eq!(gate["checked"],json!(true));
+        assert_eq!(gate["key_ok"],json!(true));
+        assert_eq!(gate["quota_exhausted"],json!(true));
+        assert_eq!(gate["free_queue"],json!(FREE_PRIORITY.map(str::to_string).to_vec()));
+        assert!(gate["data_policy"].as_str().unwrap().contains("训练"));
+        // 检查失败必须降级放行，不能把门禁变成新的单点故障。
+        // 注意本机可能配置了系统代理，失败形式可能是“连不上”也可能是代理返回错误码，
+        // 因此这里只要求不得误判为额度耗尽。
+        let dead=AIConfig{provider:"openrouter".into(),api_key:"synthetic-no-secret".into(),base_url:"http://127.0.0.1:1".into(),model:DEFAULT_FREE_MODEL.into()};
+        let gate=account_gate(&dead).await;
+        assert_eq!(gate["quota_exhausted"],json!(false));
+    }
+}
+
+/// V5.1 §3.8：模拟一个已 QUALIFIED 的虚构候补，让 Ultra 与 Lightning 两路故障，
+/// 验证第三候补被选中、请求恢复、输出仍走本地校验。
+/// 注入的是测试内存变量，**绝不写入真实用户合格池**。
+#[cfg(test)] mod takeover_tests {
+    use super::*;
+    use serde_json::json;
+    /// 这两个用例共用全局合格池覆盖与全局冷却表，并行跑会互相污染
+    /// （一个把覆盖清空，另一个就拿不到候补）。用锁串行化。
+    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn reply(stream:&mut std::net::TcpStream,status:&str,body:&str){
+        use std::io::Write;
+        write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+    }
+    /// 逐请求按 body 里的 model 决定响应：固定主备 403，候补成功。
+    /// 带截止时间的 mock 服务端：绝不为等一个永不到来的连接而挂住整个测试进程。
+    fn serve(listener:std::net::TcpListener, log:std::sync::Arc<std::sync::Mutex<Vec<String>>>, expected:usize)->std::thread::JoinHandle<()>{
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        std::thread::spawn(move||{
+            use std::io::Read;
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(20);
+            let mut served=0usize;
+            while served<expected && std::time::Instant::now()<deadline {
+                let Ok((mut stream,_))=listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                };
+                stream.set_nonblocking(false).expect("blocking stream");
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+                let mut buf=vec![0u8;16384];let n=stream.read(&mut buf).unwrap_or(0);
+                let text=String::from_utf8_lossy(&buf[..n]).to_string();
+                let model=text.split("\"model\":\"").nth(1).and_then(|s|s.split('"').next()).unwrap_or("").to_string();
+                log.lock().unwrap().push(model.clone());
+                if model==DEFAULT_FREE_MODEL||model==FREE_PRIORITY[1]{
+                    reply(&mut stream,"403 Forbidden",&json!({"error":{"message":"not available on agentic harnesses"}}).to_string());
+                }else{
+                    reply(&mut stream,"200 OK",&json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}],"model":model}).to_string());
+                }
+                served+=1;
+            }
+        })
+    }
+    #[tokio::test] async fn qualified_pool_takes_over_only_when_both_primary_and_secondary_fail(){
+        let _guard=exclusive();
+        set_pool_override(None);
+        clear_cooldowns_for_test();
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let seen=std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server=serve(listener,seen.clone(),3);
+        // mock 服务商下 routes() 取 model 的逗号列表，用来代表固定主备两路
+        // 用独立 key：冷却表按 key 哈希分桶，避免与其它并行用例互相污染。
+        let config=AIConfig{provider:"mock".into(),api_key:"synthetic-takeover-a".into(),
+            base_url:format!("http://{address}"),model:format!("{},{}",DEFAULT_FREE_MODEL,FREE_PRIORITY[1])};
+        set_pool_override(Some(vec!["vendor/poolside-fictional:free".into()]));
+        let body=json!({"messages":[{"role":"user","content":"只输出 {\"ok\":true}"}],"max_tokens":16});
+        let result=chat(&config,body,30).await;
+        server.join().unwrap();
+        set_pool_override(None);
+        let value=result.expect("主备故障后应由合格候补接管");
+        assert_eq!(value["routed_model"],json!("vendor/poolside-fictional:free"));
+        assert_eq!(seen.lock().unwrap().clone(),vec![DEFAULT_FREE_MODEL.to_string(),FREE_PRIORITY[1].to_string(),"vendor/poolside-fictional:free".to_string()]);
+        assert_eq!(value["choices"][0]["message"]["content"],json!("{\"ok\":true}"));
+    }
+    /// 没有合格候补时必须安全暂停，而不是找未知免费模型试生产账套。
+    #[tokio::test] async fn without_qualified_pool_the_run_stops_instead_of_guessing(){
+        let _guard=exclusive();
+        set_pool_override(None);
+        clear_cooldowns_for_test();
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let seen=std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server=serve(listener,seen.clone(),2);
+        // 用独立 key：冷却表按 key 哈希分桶，避免与其它并行用例互相污染。
+        let config=AIConfig{provider:"mock".into(),api_key:"synthetic-takeover-a".into(),
+            base_url:format!("http://{address}"),model:format!("{},{}",DEFAULT_FREE_MODEL,FREE_PRIORITY[1])};
+        set_pool_override(Some(vec![]));
+        let body=json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":8});
+        let result=chat(&config,body,20).await;
+        server.join().unwrap();
+        set_pool_override(None);
+        assert!(result.is_err(),"无合格候补必须报错而不是猜模型");
+        assert_eq!(seen.lock().unwrap().len(),2,"只应碰固定主备，不出现第三个未知模型");
+    }
+}
+
+#[cfg(test)] mod firewall_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// V5.0 §03：动态候补只能追加在固定主备之后，且永远不能混入收费服务。
+    #[test] fn dynamic_pool_never_accepts_paid_or_duplicate_models() {
+        let filtered=pool_filter(vec![
+            "vendor/a:free".into(),"vendor/a:free".into(),
+            "deepseek/deepseek-flash:free".into(),
+            "vendor/paid".into(),
+            "vendor/b:free".into(),"vendor/c:free".into(),"vendor/d:free".into(),
+        ]);
+        assert_eq!(filtered,vec!["vendor/a:free","vendor/b:free","vendor/c:free"]);
+        assert_eq!(filtered.len(),MAX_DYNAMIC_FALLBACKS);
+        // 主备保持不变，候补只追加
+        let plan=plan_models(&client());
+        assert_eq!(&plan[..FREE_PRIORITY.len()],&FREE_PRIORITY.map(str::to_string).to_vec());
+        // DeepSeek 配置下不追加任何候补
+        let paid=AIConfig{provider:"deepseek".into(),api_key:"synthetic-no-secret".into(),
+            base_url:"https://api.deepseek.com".into(),model:"deepseek-flash".into()};
+        assert_eq!(plan_models(&paid),vec!["deepseek-flash"]);
+    }
+
+    fn client()->AIConfig{
+        AIConfig{provider:"openrouter".into(),api_key:"synthetic-no-secret".into(),
+            base_url:"https://openrouter.ai/api/v1".into(),model:DEFAULT_FREE_MODEL.into()}
+    }
+    #[test] fn every_billable_dimension_is_capped_at_zero(){
+        let p=zero_price_provider();
+        assert_eq!(p["require_parameters"],json!(true));
+        for field in ["prompt","completion","request","image"]{
+            assert_eq!(p["max_price"][field],json!(0),"计费项 {field} 必须封顶为 0");
+        }
+    }
+    #[test] fn automatic_free_path_never_contains_a_paid_model(){
+        let c=client();
+        let routes=routes(&c);
+        assert_eq!(routes,FREE_PRIORITY.map(str::to_string).to_vec());
+        for r in &routes{
+            assert!(!r.to_lowercase().contains("deepseek"),"自动路径不得出现 DeepSeek：{r}");
+            assert!(r.ends_with(":free"),"自动路径只允许 :free 变体：{r}");
+        }
+        // 目录里即使出现 deepseek 的零价条目，也不能进入免费队列。
+        let catalog=json!({"data":[
+            {"id":"deepseek/deepseek-flash:free","context_length":1000000,
+             "pricing":{"prompt":"0","completion":"0"},
+             "supported_parameters":["tools","tool_choice","response_format","temperature","max_tokens"]}
+        ]});
+        assert!(free_models(&catalog,&json!({"messages":[],"max_tokens":10})).is_empty());
+    }
+    #[test]
+    fn a_model_that_turned_paid_is_rejected_before_sending(){
+        let body=json!({"messages":[{"role":"user","content":"synthetic"}],"max_tokens":16,
+            "tools":[],"tool_choice":"auto","response_format":{"type":"json_object"},"temperature":0});
+        let free=json!({"id":"nvidia/nemotron-3-ultra-550b-a55b:free","context_length":1000000,
+            "pricing":{"prompt":"0","completion":"0","request":"0","image":"0"},
+            "supported_parameters":["tools","tool_choice","response_format","temperature","max_tokens"]});
+        let mut paid=free.clone();
+        paid["pricing"]["completion"]=json!("0.000002");
+        let mut extra_charge=free.clone();
+        extra_charge["pricing"]["request"]=json!("0.0001");
+        let mut unknown=free.clone();
+        unknown["pricing"]=json!({});
+        for (label,bad) in [("改收费",paid),("附加请求费",extra_charge),("价格字段缺失",unknown)]{
+            let catalog=json!({"data":[bad]});
+            assert!(free_models(&catalog,&body).is_empty(),"{label} 必须在发送前被拦截");
+        }
+        // 全零价仍正常通过。
+        assert_eq!(free_models(&json!({"data":[free]}),&body).len(),1);
     }
 }

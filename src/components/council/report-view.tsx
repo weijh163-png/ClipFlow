@@ -28,10 +28,19 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
   const [edited, setEdited] = useState("")
   const [mode, setMode] = useState<null | string>(null)
   const [showRaw, setShowRaw] = useState(false)
+  // V6.8 第十二章：简明 / 标准 / 完整三档阅读，默认标准。
+  const [level, setLevel] = useState<"brief" | "standard" | "full">("standard")
+  const detailed = level !== "brief"
+  const full = level === "full"
 
   const status = bundle.session.status
   const decided = ["APPROVED", "APPROVED_WITH_EDITS", "REJECTED", "NEEDS_EVIDENCE", "PILOT_FIRST", "DEFERRED"].includes(status)
-  const flagged = report?.status === "DRAFT_PENDING_HUMAN_REVIEW_FLAGGED"
+  // V6.8 第十一章：报告生成即发布，不再挂在「待人工审批」上。
+  // 标旗仍然要认：PUBLISHED_AUTO_FLAGGED = 复核提了 HIGH 或闸门抓到问题；
+  // DRAFT_FLAGGED 是旧库里遗留的状态，同样不能当成通过。
+  const flagged = report?.status === "PUBLISHED_AUTO_FLAGGED"
+    || report?.status === "DRAFT_PENDING_HUMAN_REVIEW_FLAGGED"
+    || report?.status === "DRAFT_FLAGGED"
 
   const steps: any[] = Array.isArray(rec.steps) ? rec.steps : []
   const evidenceItems: any[] = Array.isArray(payload.evidence?.items) ? payload.evidence.items : []
@@ -47,7 +56,8 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
       { label: "可执行步骤", ok: steps.length > 0 },
       { label: "保留反对意见", ok: Boolean(payload.dissent?.text) },
       { label: "条件与失效边界", ok: (payload.failure_conditions?.length || 0) > 0 },
-      { label: "独立复核通过", ok: report?.status === "DRAFT_PENDING_HUMAN_REVIEW" },
+      // 标旗状态一律不算"复核通过"——闸门拦截或复核提了 HIGH 都不是通过。
+      { label: "独立复核通过", ok: report?.status === "PUBLISHED_AUTO" || report?.status === "DRAFT_PENDING_HUMAN_REVIEW" },
     ]
     return items
   }, [payload, evidenceItems.length, steps.length, report?.status, bundle.contract])
@@ -70,8 +80,28 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
     setComment("")
   }
 
+  const lens = payload.lens || null
+
   return (
     <div className="space-y-3 cv-report">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex gap-1">
+          {([["brief", "简明"], ["standard", "标准"], ["full", "完整"]] as const).map(([key, label]) => (
+            <button
+              key={key}
+              className={`cv-btn ${level === key ? "cv-btn-primary" : ""}`}
+              onClick={() => setLevel(key)}
+              title={key === "brief" ? "只看结论、步骤和下一步" : key === "standard" ? "结论 + 依据 + 风险 + 证据" : "全部章节，含逐字记录与原文"}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className="cv-sub cv-muted">
+          {level === "brief" ? "只看要做什么" : level === "standard" ? "结论与依据" : "逐字记录全展开"}
+        </span>
+      </div>
+
       {flagged && (
         <div className="cv-card" style={{ borderColor: "color-mix(in oklab, var(--warning) 50%, var(--border))", background: "color-mix(in oklab, var(--warning) 8%, var(--card))" }}>
           <p className="cv-h mb-0" style={{ color: "color-mix(in oklab, var(--warning) 75%, var(--foreground))" }}>
@@ -87,7 +117,7 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
       <div className="cv-card is-focus">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <p className="cv-eyebrow">报告 v{report.version} · {report.status === "DRAFT_PENDING_HUMAN_REVIEW" ? "草稿，等待你裁决" : report.status}</p>
+            <p className="cv-eyebrow">报告 v{report.version} · {report.status === "PUBLISHED_AUTO" ? "已生成，可直接查看" : report.status === "PUBLISHED_AUTO_FLAGGED" ? "已生成但有标旗，请先看复核记录" : report.status}</p>
             <p className="cv-title">{rec.title || "未命名方案"}</p>
           </div>
           <div className="flex shrink-0 gap-1.5">
@@ -96,6 +126,22 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
           </div>
         </div>
         <p className="cv-sub">{rec.summary}</p>
+
+        {/* 双镜鉴复议后的最终建议：用户的第一屏必须看到统一结论 */}
+        {lens?.final_recommendation && (
+          <div className="mt-2 border-t border-border/60 pt-2">
+            <p className="cv-h mb-0.5">双镜鉴复议后的最终建议</p>
+            <p className="whitespace-pre-wrap text-[11.5px] leading-relaxed">{lens.final_recommendation}</p>
+            {lens.changed === false && lens.keep_reason && (
+              <p className="mt-1 text-[10.5px] leading-relaxed text-muted-foreground">维持原方案：{lens.keep_reason}</p>
+            )}
+            {lens.changed === true && (
+              <p className="mt-1 text-[10.5px] leading-relaxed text-muted-foreground">
+                与原专家方案有实质修改，原方案保留在本报告下方与前一版本中。
+              </p>
+            )}
+          </div>
+        )}
 
         <div className="mt-3 grid grid-cols-6 gap-1.5 border-t border-border/60 pt-2.5">
           {checklist.map(item => (
@@ -106,6 +152,7 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
         </div>
       </div>
 
+      {detailed && (<>
       <div className="cv-grid2">
         <div className="cv-card">
           <p className="cv-h">执行步骤</p>
@@ -186,6 +233,30 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
         </div>
       </div>
 
+      {lens && (
+        <div className="cv-card">
+          <p className="cv-h">双镜鉴复议过程（{lens.mode === "DUAL_LENS_ONLY" ? "双镜鉴独立决策" : lens.mode === "EXPERT_PLUS_DUAL_REVIEW" ? "专家 + 双镜鉴复议" : lens.mode}）</p>
+          {lens.partial && (
+            <p className="mb-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10.5px] leading-relaxed text-amber-900">
+              本次有辅助环节没跑完，以下是部分完成的结果；已拿到的部分照常可用，未跑完的在下面如实列出。
+            </p>
+          )}
+          <LensSkillList lens={lens} role="practice_strategy_advisor" label="毛选方法论视角本次用到的方法" />
+          <LensSkillList lens={lens} role="historical_decision_researcher" label="历史抉择视角本次用到的方法" />
+          <LensRoundsTable lens={lens} />
+          {Array.isArray(lens.failures) && lens.failures.length > 0 && (
+            <div className="mt-2">
+              <p className="text-[10px] text-muted-foreground">未跑完的环节</p>
+              <ul className="space-y-0.5">
+                {lens.failures.map((f: string, i: number) => <li key={i} className="text-[11px] leading-relaxed text-muted-foreground">· {f}</li>)}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+      </>)}
+
+      {full && (<>
       <div className="cv-card">
         <p className="cv-h">审查与复核记录（{reviews.length}）</p>
         {reviews.length === 0 && <p className="cv-sub cv-muted">本轮没有审查记录 —— 缺少交叉质询，可靠性应打折。</p>}
@@ -225,18 +296,19 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
       <button className="cv-btn cv-btn-ghost" onClick={() => setShowRaw(value => !value)}>
         {showRaw ? "收起 Markdown 原文" : "查看 Markdown 原文"}
       </button>
+      </>)}
 
-      {/* 审批区 */}
+      {/* 裁决记录区（V6.8 第十一章：报告已自动发布，这里只是留痕，不再阻塞使用） */}
       <div className="cv-card is-focus">
-        <p className="cv-h"><Gavel className="h-3 w-3" /> 人工裁决（只有你能做）</p>
+        <p className="cv-h"><Gavel className="h-3 w-3" /> 记录你的裁决（可选）</p>
         {decided ? (
           <p className="cv-sub">
-            本场已裁决为「{status}」。如需新的结论，请发起定向复议并重新审批；旧报告与审批痕迹会保留。
+            本场已裁决为「{status}」。如需新的结论，请发起定向复议并重新裁决；旧报告与审批痕迹会保留。
           </p>
         ) : (
           <>
             <p className="cv-sub cv-muted">
-              AI 不会自行批准。你的选择会写入审批痕迹，并成为这份报告的唯一正式结论。
+              报告已经自动生成并可以直接使用。这里只是把你的判断留痕，不记录也不影响查看和执行。
             </p>
             <div className="mt-2 flex flex-wrap gap-1.5">
               {ACTIONS.map(action => {
@@ -317,5 +389,63 @@ function ListBlock({ title, items }: { title: string; items?: any }) {
         {list.map((item, index) => <li key={index} className="text-[11px] leading-relaxed">· {item}</li>)}
       </ul>
     </div>
+  )
+}
+
+const ROLE_LABEL: Record<string, string> = {
+  practice_strategy_advisor: "毛选方法论",
+  historical_decision_researcher: "历史抉择",
+}
+
+const PARSE_STATE_LABEL: Record<string, string> = {
+  STRUCTURED: "结构化成功",
+  REPAIRED: "整理后可用",
+  PROSE_KEPT: "保留原文（非 JSON）",
+  FAILED: "失败",
+}
+
+/// 双镜鉴某一方「本次真正用到的开源方法」。只列用到的，不罗列全部 25 个。
+function LensSkillList({ lens, role, label }: { lens: any; role: string; label: string }) {
+  const rounds: any[] = Array.isArray(lens.rounds) ? lens.rounds : []
+  const skills = [...new Set(
+    rounds
+      .filter((r: any) => r.role === role)
+      .flatMap((r: any) => Array.isArray(r.skills) ? r.skills : []),
+  )] as string[]
+  if (skills.length === 0) return null
+  return (
+    <div className="mt-1.5">
+      <p className="text-[10px] text-muted-foreground">{label}</p>
+      <div className="flex flex-wrap gap-1">
+        {skills.map(s => (
+          <span key={s} className="cv-chip">{s}</span>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+/// 各轮次执行情况：如实标出结构化 / 整理 / 保留原文 / 失败，不粉饰。
+function LensRoundsTable({ lens }: { lens: any }) {
+  const rounds: any[] = Array.isArray(lens.rounds) ? lens.rounds : []
+  if (rounds.length === 0) return null
+  return (
+    <table className="cv-table mt-2">
+      <thead><tr><th style={{ width: 90 }}>角色</th><th>轮次</th><th style={{ width: 130 }}>解析状态</th><th style={{ width: 70 }}>方法路由</th></tr></thead>
+      <tbody>
+        {rounds.map((r: any, i: number) => (
+          <tr key={i}>
+            <td>{ROLE_LABEL[r.role] || r.role}</td>
+            <td>{r.round}</td>
+            <td>
+              {r.error
+                ? <span className="council-badge border-rose-200 bg-rose-50 text-rose-800" title={r.error}>{PARSE_STATE_LABEL[r.parse_state] || r.parse_state}</span>
+                : <span className="council-badge border-border/60 bg-secondary/60 text-muted-foreground">{PARSE_STATE_LABEL[r.parse_state] || r.parse_state}</span>}
+            </td>
+            <td className="cv-muted">{r.routed_by_model ? "模型选择" : "本地规则"}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   )
 }

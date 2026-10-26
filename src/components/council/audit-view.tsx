@@ -1,6 +1,83 @@
 import { useState } from "react"
-import { Activity, BookLock, Pencil, Save } from "lucide-react"
+import { Activity, BookLock, ChevronDown, ChevronRight, MessageSquareText, Pencil, Save } from "lucide-react"
 import { api, type Bundle } from "./api"
+
+const LENS_ROLE_LABEL: Record<string, string> = {
+  practice_strategy_advisor: "毛选方法论",
+  historical_decision_researcher: "历史抉择",
+}
+
+const LENS_STATE_LABEL: Record<string, { label: string; tone: string }> = {
+  STRUCTURED: { label: "结构化成功", tone: "border-emerald-200 bg-emerald-50 text-emerald-800" },
+  REPAIRED: { label: "整理后可用", tone: "border-sky-200 bg-sky-50 text-sky-800" },
+  PROSE_KEPT: { label: "保留原文（非 JSON）", tone: "border-border/60 bg-secondary/60 text-muted-foreground" },
+  FAILED: { label: "失败", tone: "border-rose-200 bg-rose-50 text-rose-800" },
+}
+
+/// 双镜鉴调用留痕（V6.8 §11 审计 / §12 "原始发言可查"）。
+///
+/// 模型当时返回的原文一字不改地展示，解析状态并列展示，
+/// 用户可以自己核对"AI 到底说了什么"和"系统怎么解析的"是否一致。
+function LensRunPanel({ sessionId }: { sessionId: string }) {
+  const [open, setOpen] = useState(false)
+  const [runs, setRuns] = useState<any[] | null>(null)
+
+  const toggle = async () => {
+    const next = !open
+    setOpen(next)
+    if (next && runs === null) {
+      try {
+        const v = await api.lensRuns(sessionId)
+        setRuns(v.runs || [])
+      } catch {
+        setRuns([])
+      }
+    }
+  }
+
+  return (
+    <div className="cv-card">
+      <div className="flex items-center justify-between">
+        <div className="cv-h mb-0"><MessageSquareText className="h-3 w-3" /> 双镜鉴调用留痕</div>
+        <button className="cv-btn cv-btn-ghost" onClick={toggle}>
+          {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+          {open ? "收起" : "展开"}
+        </button>
+      </div>
+      {!open ? (
+        <p className="cv-sub cv-muted">双镜鉴模式的每一次调用（含模型原文）都留在这里，供你核对。</p>
+      ) : runs === null ? (
+        <p className="cv-sub cv-muted">读取中…</p>
+      ) : runs.length === 0 ? (
+        <p className="cv-sub cv-muted">本场没有双镜鉴调用（标准模式不会调用镜鉴角色）。</p>
+      ) : (
+        <div className="mt-2 space-y-2">
+          {runs.map(run => {
+            const meta = LENS_STATE_LABEL[run.parse_state] || { label: run.parse_state, tone: "" }
+            let skills: string[] = []
+            try { skills = JSON.parse(run.skill_ids || "[]") } catch { /* 旧数据无清单 */ }
+            return (
+              <div key={run.id} className="rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="cv-chip">{LENS_ROLE_LABEL[run.role_id] || run.role_id}</span>
+                  <span className="cv-chip">{run.round}</span>
+                  <span className={`council-badge ${meta.tone}`}>{meta.label}</span>
+                  <span className="cv-chip">{run.routed_by_model ? "模型选方法" : "本地规则选方法"}</span>
+                  {skills.map((s: string) => <span key={s} className="cv-chip">{s}</span>)}
+                </div>
+                {run.raw_reply && (
+                  <pre className="cv-mono mt-1.5 max-h-56 overflow-auto whitespace-pre-wrap rounded-md bg-secondary/40 p-2 text-[10px] leading-relaxed">
+                    {run.raw_reply}
+                  </pre>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
 
 export function AuditView({ bundle }: { bundle: Bundle }) {
   const [editing, setEditing] = useState(false)
@@ -132,6 +209,8 @@ export function AuditView({ bundle }: { bundle: Bundle }) {
           不记录 Authorization 头；模型名称为接口真实返回的名字，不是我们写死的清单。
         </p>
       </div>
+
+      <LensRunPanel sessionId={bundle.session.id} />
 
       {bundle.role_snapshot && (
         <div className="cv-card">

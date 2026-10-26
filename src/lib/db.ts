@@ -2,6 +2,7 @@ import Database from "@tauri-apps/plugin-sql"
 import type { Task } from "@/components/task-card"
 import { suggestClipboardTask, clipboardTaskKey, type ClipboardTaskSource } from "@/lib/clipboard-task"
 import { emit } from "@tauri-apps/api/event"
+import { listNotes } from "@/lib/notes"
 
 let db: Database | null = null
 let initialized = false
@@ -390,11 +391,15 @@ export async function exportAllData(): Promise<string> {
   const tasks = await loadTasks()
   const clipboardItems = await loadClipboard()
   const snippets = await loadSnippets()
-  return JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), tasks, clipboardItems, snippets }, null, 2)
+  const notes = await listNotes()
+  return JSON.stringify({ version: 2, exportedAt: new Date().toISOString(), tasks, clipboardItems, snippets, notes }, null, 2)
 }
 
 export async function importAllData(json: string): Promise<void> {
   const data = JSON.parse(json)
+  if (data.notes != null && !Array.isArray(data.notes)) throw new Error("便签备份格式不正确")
+  if (data.snippets != null && !Array.isArray(data.snippets)) throw new Error("旧短语备份格式不正确")
+  if (Array.isArray(data.notes)) await listNotes() // Mark legacy migration before importing the backup's old snippets.
   if (data.tasks) await saveAllTasks(data.tasks.map((task: any) => ({
     ...task,
     deadline: task.deadline ? new Date(task.deadline) : null,
@@ -406,6 +411,27 @@ export async function importAllData(json: string): Promise<void> {
     const d = await getDb()
     await d.execute("DELETE FROM snippets")
     for (const s of data.snippets) await saveSnippet(s)
+  }
+  if (data.notes || data.snippets) {
+    await listNotes() // Rust initializes the new table and runs the one-time migration.
+    const d = await getDb()
+    const source = Array.isArray(data.notes) ? data.notes : data.snippets
+    for (const n of source) {
+      if (!n || typeof n.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(n.id) || typeof n.content !== "string") continue
+      await d.execute(`INSERT OR ${Array.isArray(data.notes) ? "REPLACE" : "IGNORE"} INTO sticky_notes
+        (id,title,content,category,created_at,updated_at,pinned,auto_hide,detached,x,y,width,height,color,opacity)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,$9,$10,$11,$12,$13,$14)`, [
+        n.id, typeof n.title === "string" ? n.title : "未命名便签", n.content,
+        typeof n.category === "string" ? n.category : null,
+        Number(n.created_at ?? n.createdAt) || Date.now(), Number(n.updated_at) || Number(n.created_at ?? n.createdAt) || Date.now(),
+        n.pinned ? 1 : 0, n.auto_hide ? 1 : 0,
+        Number.isFinite(n.x) ? n.x : null, Number.isFinite(n.y) ? n.y : null,
+        Number.isFinite(n.width) ? n.width : null, Number.isFinite(n.height) ? n.height : null,
+        ["yellow", "pink", "blue", "green", "purple"].includes(n.color) ? n.color : "yellow",
+        Number.isFinite(n.opacity) && n.opacity >= 0.4 && n.opacity <= 1 ? n.opacity : 1,
+      ])
+    }
+    await emit("notes-changed", "*")
   }
   await emit("tasks-changed")
   await emit("clipboard-recorded")

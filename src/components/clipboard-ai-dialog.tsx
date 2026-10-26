@@ -5,12 +5,11 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
-export type ClipboardAiAction = "table" | "extract" | "reply" | "redact" | "form"
+export type ClipboardAiAction = "table" | "extract" | "redact" | "form"
 
 export const clipboardAiLabels: Record<ClipboardAiAction, string> = {
   table: "整理成表格",
   extract: "提取金额和日期",
-  reply: "生成简短回复",
   redact: "去除敏感信息",
   form: "AI 填表助手",
 }

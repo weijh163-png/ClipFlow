@@ -4604,7 +4604,9 @@ fn source_batch_from_path(fp: &str) -> String {
     }
 }
 
-fn load_rows(fp: &str) -> Result<Vec<Vec<String>>, String> {
+/// 通用只读行加载器（CSV/TXT/TSV + Excel 只读，GB18030 解码）。
+/// 决策委员会复用此实现，避免另写一套 Excel 解析产生口径差异（V6.1 P1.3）。
+pub(crate) fn load_rows(fp: &str) -> Result<Vec<Vec<String>>, String> {
     if let Ok(meta) = std::fs::metadata(fp) {
         if meta.len() > 100_000_000 { return Err("文件过大(>100MB),请分批导入".into()); }
     }

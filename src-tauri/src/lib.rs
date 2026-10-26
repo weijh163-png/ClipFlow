@@ -990,6 +990,10 @@ pub fn run() {
             decision_council::dc_history_reverify,
             decision_council::dc_history_cache,
             decision_council::dc_history_review,
+            decision_council::dc_set_decision_mode,
+            decision_council::dc_decision_modes,
+            decision_council::dc_skill_sources,
+            decision_council::dc_list_lens_runs,
             // 「历史抉择镜鉴」V6.2（委员会内部子能力，不新增顶层窗口）
             paste_snippet, trigger_screenshot, light_screenshot::screenshot_get_capture, light_screenshot::screenshot_ready,
             light_screenshot::screenshot_copy, light_screenshot::screenshot_cancel,

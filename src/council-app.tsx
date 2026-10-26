@@ -5,7 +5,7 @@ import { writeTextFile } from "@tauri-apps/plugin-fs"
 import {
   Plus, RefreshCw, Settings2, Activity, Download, Pause, Play, XCircle,
   MessageSquare, Layers, FileText, Scale, ChevronRight, AlertTriangle,
-  ShieldCheck, FlaskConical,
+  ShieldCheck, FlaskConical, History,
 } from "lucide-react"
 import {
   api, STAGES, STATUS_LABEL, STATUS_TONE, timeAgo,
@@ -16,15 +16,17 @@ import { ChatView } from "./components/council/chat-view"
 import { EvidenceView } from "./components/council/evidence-view"
 import { ReportView } from "./components/council/report-view"
 import { AuditView } from "./components/council/audit-view"
+import { HistoryLensView } from "./components/council/history-view"
 import { NewSessionDialog, RolesDialog, EvalDialog, ModelDialog } from "./components/council/dialogs"
 import "./components/council/council.css"
 
-type Tab = "cockpit" | "chat" | "evidence" | "report" | "audit"
+type Tab = "cockpit" | "chat" | "evidence" | "history" | "report" | "audit"
 
 const TABS: { key: Tab; label: string; icon: typeof Layers }[] = [
   { key: "cockpit", label: "决策驾驶舱", icon: Layers },
   { key: "chat", label: "专家群聊", icon: MessageSquare },
   { key: "evidence", label: "证据", icon: Scale },
+  { key: "history", label: "历史镜鉴", icon: History },
   { key: "report", label: "报告", icon: FileText },
   { key: "audit", label: "过程审计", icon: Activity },
 ]
@@ -367,6 +369,13 @@ export default function CouncilApp() {
                     notify(`已验算：${result.result.formatted}（已登记为已验算证据）`, "ok")
                   })}
                   notify={notify}
+                />
+              )}
+              {tab === "history" && (
+                <HistoryLensView
+                  sessionId={bundle.session.id}
+                  issueText={bundle.session.issue_text}
+                  onToast={notify}
                 />
               )}
               {tab === "report" && bundle.report && (

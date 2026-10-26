@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-use super::{evidence, prompt, store};
+use super::{evidence, history_lens, prompt, store};
 
 pub fn report_payload(
     conn: &rusqlite::Connection,
@@ -44,6 +44,20 @@ pub fn report_payload(
         "SELECT action,comment,created_at FROM dc_approvals WHERE session_id=?1 ORDER BY created_at",
         &[&session_id],
     )?;
+    // 历史抉择镜鉴：读取该会话已落库的历史案例卡（口径 §3「报告里显示单独的章节」）。
+    // 表可能因旧库尚未迁移而不存在，这里降级为空数组，不得让报告渲染整体失败。
+    let history_cases = history_lens::schema::list_for_session(conn, session_id).unwrap_or_default();
+    let history_enabled = history_lens::intent::session_state(conn, session_id)
+        .map(|s| {
+            s.get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || s.get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(|m| m == history_lens::MODE_ON)
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
     let evidence_items: Vec<Value> = evidence_rows
         .iter()
         .map(|e| {
@@ -84,6 +98,11 @@ pub fn report_payload(
         "reviews": reviews,
         "disputes": disputes,
         "approvals": approvals,
+        "history_lens": {
+            "enabled": history_enabled,
+            "case_count": history_cases.len(),
+            "cases": history_cases,
+        },
         "status": "DRAFT_PENDING_HUMAN_REVIEW",
         "generated_at": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
     }))
@@ -111,11 +130,25 @@ pub fn markdown(payload: &Value) -> String {
     let mut out = String::new();
 
     out.push_str(&format!("# 决策建议：{}\n\n", nz(&prompt::s(rec, "title"), "未命名方案")));
-    out.push_str(&format!("> 状态：草稿，等待你本人审批 · 生成于 {}\n\n", payload["generated_at"].as_str().unwrap_or("")));
+    // 第十一章：报告生成即交付，不再挂在"等待审批"上。
+    out.push_str(&format!(
+        "> 状态：已生成 · {} · 生成于 {}\n\n",
+        if payload["status"].as_str().unwrap_or("").contains("FLAGGED") {
+            "有标旗项，请重点看风险部分"
+        } else {
+            "AI 辅助结论，最终决定仍在你"
+        },
+        payload["generated_at"].as_str().unwrap_or("")
+    ));
+    // 第十二章：第一屏就给用户能直接行动的四个答案。
+    out.push_str(&first_screen(payload));
 
     out.push_str("## 一、推荐做什么\n\n");
     out.push_str(&format!("{}\n\n", nz(&prompt::s(rec, "summary"), "（模型未给出摘要）")));
-    out.push_str(&format!("**置信度**：{}（须结合下方证据状态阅读，不等于事实验证）\n\n", nz(&prompt::s(rec, "confidence"), "未标注")));
+    out.push_str(&format!(
+        "**置信度**：{}。这是模型自己说的把握程度，不是客观概率，请结合下方证据状态一起看。\n\n",
+        nz(&prompt::s(rec, "confidence"), "未标注")
+    ));
 
     out.push_str("## 二、为什么是它\n\n");
     out.push_str(&format!("{}\n\n", nz(&prompt::s(rec, "why_this"), "（未说明）")));
@@ -148,11 +181,18 @@ pub fn markdown(payload: &Value) -> String {
     }
 
     out.push_str("## 四、什么情况会改变这个建议\n\n");
-    out.push_str(&format!("{}\n\n", lines_or(&rec["conditions"], "（未声明前提，建议视为未定条件）")));
-    out.push_str("**预警阈值**\n\n");
-    out.push_str(&format!("{}\n\n", lines_or(&rec["warning_thresholds"], "（未设定）")));
-    out.push_str("**决定性失效条件**\n\n");
-    out.push_str(&format!("{}\n\n", lines_or(&payload["failure_conditions"], "（未列出）")));
+    out.push_str(&format!(
+        "这个建议在下面的前提下才成立：\n\n{}\n\n",
+        lines_or(&rec["conditions"], "（未声明前提，建议视为未定条件）")
+    ));
+    out.push_str(&format!(
+        "一旦出现下面这些变化，就要重新评估：\n\n{}\n\n",
+        lines_or(&rec["warning_thresholds"], "（未设定）")
+    ));
+    out.push_str(&format!(
+        "最需要盯住的是这几种情形：\n\n{}\n\n",
+        lines_or(&payload["failure_conditions"], "（未列出）")
+    ));
 
     out.push_str("## 五、最强反对意见\n\n");
     let dissent = &payload["dissent"];
@@ -176,7 +216,7 @@ pub fn markdown(payload: &Value) -> String {
     let verify = &payload["most_worth_verifying"];
     if !prompt::s(verify, "fact").is_empty() {
         out.push_str(&format!(
-            "**最值得先验证的一项事实**：{}\n- 怎么验：{}\n- 若被推翻：{}\n\n",
+            "最值得先验证的是{}。怎么验：{}；如果验下来不是这样，{}\n\n",
             prompt::s(verify, "fact"),
             nz(&prompt::s(verify, "method"), "未说明"),
             nz(&prompt::s(verify, "impact"), "未说明")
@@ -185,7 +225,7 @@ pub fn markdown(payload: &Value) -> String {
     let pilot = &payload["pilot"];
     if !prompt::s(pilot, "action").is_empty() {
         out.push_str(&format!(
-            "**最小验证实验**：{}\n- 看什么指标：{}\n- 继续/停止规则：{}\n\n",
+            "如果要做一个最小验证实验：{}。看{}；{}\n\n",
             prompt::s(pilot, "action"),
             nz(&prompt::s(pilot, "metric"), "未说明"),
             nz(&prompt::s(pilot, "decision_rule"), "未说明")
@@ -236,7 +276,22 @@ pub fn markdown(payload: &Value) -> String {
         }
     }
 
-    out.push_str("## 九、讨论与审查记录（展开）\n\n");
+    // ── 历史抉择镜鉴（口径 §3：报告里显示单独章节）──────────────────
+    // 只在该会话确实产生了历史案例时插入章节，避免空标题。
+    let history = &payload["history_lens"];
+    let history_cases = history["cases"].as_array().cloned().unwrap_or_default();
+    if !history_cases.is_empty() {
+        out.push_str(&history_lens::report::render_markdown(&history_cases));
+    }
+
+    // ── 双镜鉴（V6.8 §12）────────────────────────────────────────
+    // 只在真的跑过镜鉴时才出现，避免出现空章节。
+    let lens = &payload["lens"];
+    if lens.is_object() && !lens.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+        out.push_str(&render_lens(lens));
+    }
+
+    out.push_str("## 十一、讨论与审查记录（展开）\n\n");
     if let Some(plans) = payload["plans"].as_array() {
         out.push_str("### 候选方案\n\n");
         for plan in plans {
@@ -286,10 +341,12 @@ pub fn markdown(payload: &Value) -> String {
         }
     }
 
-    out.push_str("## 十、审批\n\n");
+    out.push_str("## 十二、审批\n\n");
     let approvals = payload["approvals"].as_array().cloned().unwrap_or_default();
     if approvals.is_empty() {
-        out.push_str("尚未审批。本报告为 `DRAFT_PENDING_HUMAN_REVIEW`，AI 不会自行批准。\n\n");
+        // 第十一章：报告自动生成即交付，不要求先审批。
+        // 用户仍可随时补一条审批记录，流程不卡在这里。
+        out.push_str("报告已自动生成并交付，无需先审批即可查看。你随时可以补一条审批或备注。\n\n");
     } else {
         for approval in approvals {
             out.push_str(&format!(
@@ -391,8 +448,10 @@ mod tests {
         // 必须保留反对意见与未核实项
         assert!(markdown.contains("现金只能撑两个月"));
         assert!(markdown.contains("客户去年真实回款天数"));
-        // 未经人工审批前不能出现任何"已批准"的表述
-        assert!(markdown.contains("DRAFT_PENDING_HUMAN_REVIEW"));
+        // 第十一章：报告自动生成即交付，不再挂在"待人工审批"状态上。
+        // 但底线不变 —— 报告仍不得声称已经被批准。
+        assert!(markdown.contains("无需先审批即可查看"));
+        assert!(!markdown.contains("DRAFT_PENDING_HUMAN_REVIEW"));
         assert!(!markdown.contains("已批准"));
         // 无联网时必须显式说明
         assert!(markdown.contains("未联网核验"));
@@ -408,4 +467,359 @@ mod tests {
         let markdown = markdown(&payload);
         assert!(markdown.contains("没有登记任何证据"));
     }
+
+    /// 插一张已核验的历史案例卡。
+    fn seed_history(conn: &rusqlite::Connection, state: &str) {
+        conn.execute(
+            "INSERT INTO dc_hist_cases(
+                case_id,session_id,title,work_title,volume_or_chapter,characters,event_period,
+                source_url,exact_quote,quote_location,retrieval_time,quote_verification_state,
+                historical_context,info_at_decision,actual_choice,
+                observed_outcome,mechanism_similarity,material_differences,transferable_lessons,
+                warnings,created_at,updated_at)
+             VALUES('h1','s1','商鞅与甘龙论法','史记','卷068','商鞅、甘龙','战国',
+                'https://zh.wikisource.org/wiki/史記/卷068',
+                '治世不一道，便國不法古。','n7618','2026-10-25 09:20',?1,
+                '秦孝公问是否变法','当时只知旧法积弊，不知新法成效','商鞅主张变法','秦强',
+                '旧法在位者利益深厚，新法须一次性替换执行者','现代股东可依法退出，古代无退出机制',
+                '先换执行者再谈方案','不可套用古代刑名与现代劳动法',1,1)",
+            [state],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn history_cases_render_as_their_own_chapter() {
+        let conn = seed();
+        seed_history(&conn, "VERIFIED");
+        let payload = report_payload(&conn, "s1", &synth(), &[]).unwrap();
+        let md = markdown(&payload);
+
+        // 口径 §3：报告里必须有单独的「历史抉择镜鉴」章节。
+        assert!(md.contains("历史抉择镜鉴"));
+        assert!(md.contains("治世不一道，便國不法古。"));
+        assert!(md.contains("已核验原文"));
+        assert!(md.contains("相似机制"));
+        assert!(md.contains("关键差异"));
+        // 历史视角不得被表述成现代事实验证。
+        assert!(md.contains("不是现代事实验证"));
+        // 章节编号必须顺延，不能出现两个「九、」。
+        assert!(md.contains("## 九、历史抉择镜鉴"));
+        assert!(md.contains("## 十一、讨论与审查记录"));
+        assert!(md.contains("## 十二、审批"));
+        assert!(!md.contains("## 九、讨论与审查记录"));
+    }
+
+    #[test]
+    fn pending_history_case_is_never_dressed_up_as_verified() {
+        let conn = seed();
+        seed_history(&conn, "PENDING");
+        let payload = report_payload(&conn, "s1", &synth(), &[]).unwrap();
+        let md = markdown(&payload);
+        assert!(md.contains("历史抉择镜鉴"));
+        assert!(md.contains("待核验"));
+        assert!(!md.contains("已核验原文"));
+    }
+
+    #[test]
+    fn report_without_history_cases_has_no_empty_chapter() {
+        let conn = seed();
+        let payload = report_payload(&conn, "s1", &synth(), &[]).unwrap();
+        let md = markdown(&payload);
+        assert!(!md.contains("历史抉择镜鉴"));
+        assert_eq!(payload["history_lens"]["case_count"], 0);
+    }
+
+    #[test]
+    fn history_chapter_never_overrides_modern_evidence_status() {
+        // 历史章节存在时，现代证据的状态与措辞不得被改写。
+        let conn = seed();
+        seed_history(&conn, "VERIFIED");
+        let evidence = vec![serde_json::json!({
+            "id": "ev_1", "title": "客户回款流水", "kind": "file", "status": "USER_ASSERTED",
+            "source": "用户", "source_date": "2026-10-20", "limitations": "未核验", "hash": "abc"
+        })];
+        let payload = report_payload(&conn, "s1", &synth(), &evidence).unwrap();
+        let md = markdown(&payload);
+        // 现代证据仍是"未核验"，不能因为有已核验的历史案例就变成已核验。
+        assert!(md.contains("未核验 1 条"));
+        // 历史案例已核验，也不得把现代证据的核验状态一并抬上去
+        assert!(!md.contains("已核验 1 条"));
+    }
+
+    /// 第十二章：报告第一屏必须直接给出四个能行动的答案。
+    #[test]
+    fn first_screen_gives_four_actionable_answers() {
+        let payload = json!({
+            "recommendation": {
+                "title": "先稳现金流",
+                "summary": "先接这一单，但把付款拆成两笔。",
+                "why_this": "账期从 30 天拖到 90 天，一次性铺货撑不住。",
+                "confidence": "HIGH",
+                "steps": []
+            },
+            "top_risk": "客户回款再拖就会断现金流",
+            "next_step": "先让法务确认保函文本",
+            "status": "PUBLISHED_AUTO",
+            "generated_at": "2026-10-26",
+        });
+        let md = markdown(&payload);
+        assert!(md.contains("先看结论"), "缺少第一屏结论区");
+        assert!(md.contains("现在建议怎么做"));
+        assert!(md.contains("为什么这样建议"));
+        assert!(md.contains("最主要的风险"));
+        assert!(md.contains("下一步先做什么"));
+        let first = md.find("先看结论").unwrap();
+        let detail = md.find("## 一、推荐做什么").unwrap();
+        assert!(first < detail, "结论必须排在详细章节之前");
+    }
+
+    /// 双镜鉴章节：列出本次真正用到的 Skill，不罗列全部 25 个。
+    #[test]
+    fn lens_chapter_lists_only_skills_actually_used() {
+        let md = markdown(&lens_payload(false, &[]));
+        assert!(md.contains("双镜鉴复议记录"));
+        assert!(md.contains("矛盾分析法"), "应列出本次用到的方法中文名");
+        assert!(md.contains("maodun-fenxi"));
+        assert!(!md.contains("十六字诀"), "只列本次用到的，不该出现未使用的方法");
+    }
+
+    /// 部分完成必须如实标出，不能伪装成完整结果。
+    #[test]
+    fn partial_lens_result_is_marked_honestly() {
+        let md = markdown(&lens_payload(true, &["历史角色第二轮超时"]));
+        assert!(md.contains("部分完成"));
+        assert!(md.contains("历史角色第二轮超时"));
+    }
+
+    /// 解析状态如实展示：散文保留不能被粉饰成结构化成功。
+    #[test]
+    fn parse_states_are_shown_not_sugarcoated() {
+        let mut p = lens_payload(false, &[]);
+        p["lens"]["rounds"][0]["parse_state"] = json!("PROSE_KEPT");
+        let md = markdown(&p);
+        assert!(md.contains("保留原文（非 JSON）"), "散文保留必须如实标注");
+        assert!(!md.contains("结构化成功"));
+    }
+
+    /// 模式 B 必须有「复议后的最终建议」和「与原方案的差异」。
+    #[test]
+    fn lens_review_shows_final_recommendation_and_diff() {
+        let mut p = lens_payload(false, &[]);
+        p["lens"]["final_recommendation"] = json!("先小批量试单，三个月后再决定是否加产线。");
+        p["lens"]["changed"] = json!(true);
+        p["lens"]["expert_original_summary"] = json!("先接这一单，但把付款拆成两笔。");
+        let md = markdown(&p);
+        assert!(md.contains("复议后的最终建议"));
+        assert!(md.contains("先小批量试单"));
+        assert!(md.contains("与原专家方案的差异"));
+        assert!(md.contains("先接这一单"), "原专家方案必须保留可见");
+    }
+
+    /// 没有实质修改时允许维持原方案，但必须写明理由，不能假装改过。
+    #[test]
+    fn lens_review_may_keep_original_with_reason() {
+        let mut p = lens_payload(false, &[]);
+        p["lens"]["changed"] = json!(false);
+        p["lens"]["keep_reason"] = json!("复议没有带来实质性修改，维持原专家方案");
+        let md = markdown(&p);
+        assert!(md.contains("维持原方案"));
+        assert!(md.contains("复议没有带来实质性修改"));
+    }
+
+    fn lens_payload(partial: bool, failures: &[&str]) -> Value {
+        json!({
+            "recommendation": {
+                "title": "先稳现金流", "summary": "先接这一单，但把付款拆成两笔。",
+                "confidence": "HIGH", "steps": []
+            },
+            "status": "PUBLISHED_AUTO", "generated_at": "2026-10-26",
+            "lens": {
+                "mode": "EXPERT_PLUS_DUAL_REVIEW",
+                "partial": partial,
+                "failures": failures,
+                "rounds": [
+                    {"role": "practice_strategy_advisor", "round": "独立初稿",
+                     "parse_state": "STRUCTURED", "skills": ["maodun-fenxi"], "routed_by_model": true},
+                    {"role": "historical_decision_researcher", "round": "独立初稿",
+                     "parse_state": "PROSE_KEPT", "skills": ["shiji-tongjian-decisions"], "routed_by_model": false}
+                ]
+            }
+        })
+    }
+}
+
+
+/// 第一屏：用户打开报告最先看到的四个答案。
+///
+/// 第十二章要求：先说现在建议怎么做、为什么、最主要的风险、下一步做什么，
+/// 依据、分歧、证据全都往后放。**专业性保留在判断里，不堆在措辞里。**
+fn first_screen(payload: &Value) -> String {
+    let rec = &payload["recommendation"];
+    let mut out = String::new();
+    out.push_str("### 先看结论\n\n");
+
+    let what = super::lenient::pick_str(rec, &["summary", "conclusion", "title"]);
+    let why = super::lenient::pick_str(rec, &["why_this", "reason", "basis"]);
+    let risk = {
+        let direct = super::lenient::pick_str(payload, &["top_risk", "risk", "main_risk"]);
+        if !direct.is_empty() {
+            direct
+        } else {
+            // 退到失效条件里最要紧的一条
+            super::lenient::pick_list(payload, &["failure_conditions"])
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    let next = {
+        let direct = super::lenient::pick_str(payload, &["next_step", "first_action"]);
+        if !direct.is_empty() {
+            direct
+        } else {
+            let v = &payload["most_worth_verifying"];
+            super::lenient::pick_str(v, &["fact"])
+        }
+    };
+
+    out.push_str(&format!("**现在建议怎么做**：{}\n\n", nz(&what, "（模型未给出建议）")));
+    if !why.is_empty() {
+        out.push_str(&format!("**为什么这样建议**：{}\n\n", why));
+    }
+    if !risk.is_empty() {
+        out.push_str(&format!("**最主要的风险**：{}\n\n", risk));
+    }
+    if !next.is_empty() {
+        out.push_str(&format!("**下一步先做什么**：{}\n\n", next));
+    }
+    out.push_str("---\n\n");
+    out
+}
+
+/// 双镜鉴章节：用了哪些方法、案例，双方分歧在哪，原方案改了什么。
+fn render_lens(lens: &Value) -> String {
+    let mut out = String::new();
+    let mode = lens["mode"].as_str().unwrap_or("");
+    let mode_name = super::dual_lens::modes::display_name(mode);
+    out.push_str("## 十、双镜鉴复议记录（展开）\n\n");
+    out.push_str(&format!("本次模式：{}。\n\n", if mode_name.is_empty() { mode } else { mode_name }));
+
+    if lens["partial"].as_bool().unwrap_or(false) {
+        out.push_str(
+            "> 本次有辅助环节没跑完，下面是**部分完成**的结果；             已经拿到的部分照常可用，未跑完的部分在下面如实列出。\n\n",
+        );
+    }
+
+    // 复议后的最终统一建议（第八章：修订 → 与原方案对比 → 综合 → 自动展示）
+    let final_rec = lens["final_recommendation"].as_str().unwrap_or("").trim();
+    if !final_rec.is_empty() {
+        out.push_str("**复议后的最终建议**\n\n");
+        out.push_str(final_rec);
+        out.push_str("\n\n");
+    }
+    // 原方案是否被改动：允许「维持原方案」，但必须写明理由。
+    if lens.get("changed").map(|v| v.is_boolean()).unwrap_or(false) {
+        if lens["changed"].as_bool().unwrap_or(false) {
+            out.push_str("**与原专家方案的差异**：有实质修改。\n\n");
+            let orig = lens["expert_original_summary"].as_str().unwrap_or("").trim();
+            if !orig.is_empty() {
+                out.push_str(&format!("原专家方案：{}\n\n", orig));
+            }
+        } else {
+            let reason = lens["keep_reason"].as_str().unwrap_or("").trim();
+            out.push_str(&format!(
+                "**与原专家方案的差异**：本次维持原方案{}。\n\n",
+                if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{reason}）")
+                }
+            ));
+        }
+    }
+
+    // 毛选侧：实际加载的方法（不罗列 25 个，只列本次用到的）
+    let rounds = lens["rounds"].as_array().cloned().unwrap_or_default();
+    let mao_skills: Vec<String> = rounds
+        .iter()
+        .filter(|r| r["role"].as_str() == Some("practice_strategy_advisor"))
+        .filter_map(|r| r["skills"].as_array())
+        .flatten()
+        .filter_map(|s| s.as_str())
+        .map(|s| s.to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !mao_skills.is_empty() {
+        out.push_str("**毛选方法论视角本次用到的方法**\n\n");
+        for s in &mao_skills {
+            let name = super::skill_adapter::registry::find(s)
+                .map(|m| m.display_name)
+                .unwrap_or_default();
+            out.push_str(&format!("- {}（{}）\n", name, s));
+        }
+        out.push('\n');
+    }
+
+    // 历史侧：本次用到的 Skill
+    let hist_skills: Vec<String> = rounds
+        .iter()
+        .filter(|r| r["role"].as_str() == Some("historical_decision_researcher"))
+        .filter_map(|r| r["skills"].as_array())
+        .flatten()
+        .filter_map(|s| s.as_str())
+        .map(|s| s.to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !hist_skills.is_empty() {
+        out.push_str("**历史抉择视角本次用到的方法**\n\n");
+        for s in &hist_skills {
+            let m = super::skill_adapter::registry::find(s);
+            out.push_str(&format!(
+                "- {}\n",
+                m.as_ref().map(|x| x.display_name.clone()).unwrap_or_else(|| s.clone())
+            ));
+        }
+        out.push('\n');
+    }
+
+    // 各轮次的解析状态：如实标出哪些是散文保留、哪些失败
+    if !rounds.is_empty() {
+        out.push_str("**各轮次执行情况**\n\n");
+        out.push_str("| 角色 | 轮次 | 解析状态 | 路由 |\n|---|---|---|---|\n");
+        for r in &rounds {
+            let role = match r["role"].as_str().unwrap_or("") {
+                "practice_strategy_advisor" => "毛选方法论",
+                "historical_decision_researcher" => "历史抉择",
+                other => other,
+            };
+            let state = match r["parse_state"].as_str().unwrap_or("") {
+                "STRUCTURED" => "结构化成功",
+                "REPAIRED" => "整理后可用",
+                "PROSE_KEPT" => "保留原文（非 JSON）",
+                "FAILED" => "失败",
+                other => other,
+            };
+            out.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                role,
+                r["round"].as_str().unwrap_or(""),
+                state,
+                if r["routed_by_model"].as_bool().unwrap_or(false) { "模型选择" } else { "本地规则" }
+            ));
+        }
+        out.push('\n');
+    }
+
+    let failures = lens["failures"].as_array().cloned().unwrap_or_default();
+    if !failures.is_empty() {
+        out.push_str("**未跑完的环节**\n\n");
+        for f in failures {
+            out.push_str(&format!("- {}\n", f.as_str().unwrap_or("")));
+        }
+        out.push('\n');
+    }
+    out
 }

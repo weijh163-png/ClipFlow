@@ -28,7 +28,9 @@ export function NewSessionDialog({
   const [files, setFiles] = useState<string[]>([])
   const [clip, setClip] = useState("")
   const [includeClip, setIncludeClip] = useState(false)
-  const [consent, setConsent] = useState(false)
+  // 第十一章：不再要求每次勾选授权。配置好模型、点开始，就是同意。
+  const [consent] = useState(true)
+  const [mode, setMode] = useState("STANDARD_EXPERT")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
 
@@ -56,9 +58,10 @@ export function NewSessionDialog({
         include_clipboard: includeClip,
         clipboard_text: includeClip ? clip : "",
         consent,
+        decision_mode: mode,
       })
       setIssue(""); setGoal(""); setBackground(""); setScope(""); setConstraints("")
-      setFiles([]); setClip(""); setIncludeClip(false); setConsent(false)
+      setFiles([]); setClip(""); setIncludeClip(false); setMode("STANDARD_EXPERT")
       onCreated(id)
     } catch (reason) {
       setError(String(reason))
@@ -165,6 +168,31 @@ export function NewSessionDialog({
         </div>
 
         <div className="rounded-lg border border-border/60 bg-secondary/25 p-2">
+          <p className="text-[10.5px] font-medium">决策模式</p>
+          <div className="mt-1.5 space-y-1">
+            {[
+              { id: "STANDARD_EXPERT", name: "标准专家决策（默认）", desc: "常规专家委员会讨论，最快出结论。" },
+              { id: "EXPERT_PLUS_DUAL_REVIEW", name: "专家 + 双镜鉴复议", desc: "先出专家方案，再由毛选方法论和历史抉择两个视角分别复审、互相挑刺后合并。" },
+              { id: "DUAL_LENS_ONLY", name: "双镜鉴独立决策", desc: "跳过常规专家流程，由两个镜鉴视角独立分析、交叉讨论后直接出方案。" },
+            ].map(item => (
+              <label key={item.id} className="flex items-start gap-1.5 text-[10.5px] leading-relaxed">
+                <input
+                  type="radio"
+                  name="decision-mode"
+                  className="mt-0.5"
+                  checked={mode === item.id}
+                  onChange={() => setMode(item.id)}
+                />
+                <span>
+                  <span className="font-medium">{item.name}</span>
+                  <span className="block text-[10px] text-muted-foreground">{item.desc}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-border/60 bg-secondary/25 p-2">
           <p className="text-[10.5px] font-medium">将要发送给免费模型的内容</p>
           <ul className="mt-1 space-y-0.5 text-[10px] leading-relaxed text-muted-foreground">
             <li>· 议题 / 目标 / 背景 / 约束：约 {chars} 字</li>
@@ -172,10 +200,10 @@ export function NewSessionDialog({
             <li>· 剪贴板：{includeClip ? `是（${clip.length} 字）` : "否"}</li>
             <li>· 服务商：OpenRouter 免费模型队列（不会自动使用任何收费模型）</li>
           </ul>
-          <label className="mt-1.5 flex items-start gap-1.5 text-[10.5px] leading-relaxed">
-            <input type="checkbox" className="mt-0.5" checked={consent} onChange={event => setConsent(event.target.checked)} />
-            <span>我确认以上内容可以发送给免费模型用于本次分析。免费端点可能将请求内容用于模型训练或服务改进。</span>
-          </label>
+          <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
+            以上内容只发送给你在设置里配置的 OpenRouter 免费模型，不会自动改用收费模型，
+            也不会把你没勾选的本地资料带出去。开始讨论即表示同意本次发送。
+          </p>
         </div>
 
         {error && (
@@ -205,10 +233,17 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
   const [busy, setBusy] = useState(false)
   const [draft, setDraft] = useState({ name: "", duty: "", capability: "", system_prompt: "" })
   const [adding, setAdding] = useState(false)
+  const [overrideDraft, setOverrideDraft] = useState<Record<string, string>>({})
+  const [fallback, setFallback] = useState("fail")
 
   const load = async () => {
     try {
-      setRoles(await api.listRoles())
+      const [roleList, prefs] = await Promise.all([api.listRoles(), api.getPreferences()])
+      setRoles(roleList)
+      setFallback(prefs.override_fallback || "fail")
+      const next: Record<string, string> = {}
+      for (const role of roleList) next[role.id] = role.model_override || ""
+      setOverrideDraft(next)
     } catch (error) {
       notify(`读取角色失败：${String(error)}`, "error")
     }
@@ -223,6 +258,29 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
     try {
       await api.saveRole({ id: role.id, enabled: role.enabled !== 1 })
       await load()
+    } catch (error) {
+      notify(String(error), "error")
+    } finally { setBusy(false) }
+  }
+
+  const saveOverride = async (role: Role) => {
+    const value = (overrideDraft[role.id] ?? "").trim()
+    setBusy(true)
+    try {
+      await api.saveRole({ id: role.id, model_override: value })
+      await load()
+      notify(value ? `${role.name} 将固定使用 ${value}（不可用时按回退策略处理）` : `${role.name} 已恢复自动免费队列`, "ok")
+    } catch (error) {
+      notify(String(error), "error")
+    } finally { setBusy(false) }
+  }
+
+  const saveFallback = async (value: string) => {
+    setBusy(true)
+    try {
+      await api.setPreference("override_fallback", value)
+      setFallback(value)
+      notify(value === "auto" ? "指定模型不可用时将回退到自动免费队列（调用记录会标注）" : "指定模型不可用时将明确失败，不擅自换模型", "ok")
     } catch (error) {
       notify(String(error), "error")
     } finally { setBusy(false) }
@@ -279,6 +337,7 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
                         {role.name}
                         <span className="cv-chip ml-1.5">{role.phases || "按需"}</span>
                         {role.builtin === 1 && <span className="cv-chip ml-1">内置</span>}
+                        {role.model_override && <span className="cv-chip ml-1">固定 {role.model_override}</span>}
                       </p>
                       <p className="mt-0.5 text-[10px] leading-relaxed text-muted-foreground">{role.duty}</p>
                     </div>
@@ -291,9 +350,23 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
                     </button>
                   </div>
                   {expanded === role.id && (
-                    <pre className="cv-mono mt-1.5 max-h-52 overflow-auto whitespace-pre-wrap rounded-md bg-secondary/50 p-2 leading-relaxed">
-                      {role.system_prompt}
-                    </pre>
+                    <div className="mt-1.5 space-y-1.5">
+                      <pre className="cv-mono max-h-52 overflow-auto whitespace-pre-wrap rounded-md bg-secondary/50 p-2 leading-relaxed">
+                        {role.system_prompt}
+                      </pre>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          className="cv-input flex-1"
+                          placeholder="模型覆盖：留空=自动免费队列；仅接受 :free 端点"
+                          value={overrideDraft[role.id] ?? ""}
+                          onChange={event => setOverrideDraft({ ...overrideDraft, [role.id]: event.target.value })}
+                        />
+                        <button className="cv-btn shrink-0" disabled={busy} onClick={() => saveOverride(role)}>保存覆盖</button>
+                      </div>
+                      <p className="text-[10px] leading-relaxed text-muted-foreground">
+                        固定后该角色的每次调用都直连指定免费模型；不可用时按下方回退策略处理，不会无提示换模型。
+                      </p>
+                    </div>
                   )}
                 </div>
               ))}
@@ -321,6 +394,30 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
           内置角色的提示词不可修改（保证历史可复现），只能启停；自定义角色可随时删除。
           自动创建的角色必须经你确认才入库。
         </p>
+
+        <div className="rounded-lg border border-border/60 p-2">
+          <p className="cv-label">指定模型不可用时的回退策略</p>
+          <div className="mt-1 flex gap-1.5">
+            <button
+              className={`cv-btn ${fallback === "fail" ? "cv-btn-primary" : ""}`}
+              disabled={busy}
+              onClick={() => saveFallback("fail")}
+            >
+              明确失败（默认）
+            </button>
+            <button
+              className={`cv-btn ${fallback === "auto" ? "cv-btn-primary" : ""}`}
+              disabled={busy}
+              onClick={() => saveFallback("auto")}
+            >
+              回退自动免费队列
+            </button>
+          </div>
+          <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
+            「明确失败」：角色指定的免费模型暂不可用时，本轮直接报错并说明原因，不擅自更换模型。
+            「回退自动队列」：按自动免费队列继续，群聊消息与调用记录（dc_api_calls）都会标注实际用的模型。
+          </p>
+        </div>
       </div>
       <div className="cv-modal-foot">
         <button className="cv-btn" onClick={onClose}>关闭</button>

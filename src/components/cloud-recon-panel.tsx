@@ -57,12 +57,36 @@ export function CloudReconPanel({ report, busy, progress, error, rules, onDecisi
   const attention = decisions.filter(d => ['pending', 'local_review', 'invalid'].includes(d.status))
   const history = decisions.filter(d => !['pending', 'local_review', 'invalid'].includes(d.status))
   const blocked = !!report?.parser_errors?.length || !!report?.parse_findings?.length
+  // V4.0 §07：“已提交”不等于“已有效审阅”，状态口径必须分开显示。
+  const settled = ['completed', 'completed_verified', 'pending_review'].includes(report?.status || '')
+  const reviewed = ['completed', 'completed_verified'].includes(report?.status || '')
+  // V5.1 §2.3：completed_verified 只表示"本轮规定的工作单元已执行并校验了找到的匹配"，
+  // 绝不能被读成"全部交易已成功核销/无未匹配差异"。
+  const statusLabel = (status?: string) => status === 'completed_verified' ? '本轮工作单元已执行并通过校验'
+    : status === 'pending_review' ? '云端未产出可确认结论'
+    : status === 'partial' ? '部分批次未完成'
+    : status === 'failed' ? '云端复核失败'
+    : status === 'completed' ? '复核完成' : '尚未全部完成'
   const labels: Record<string, string> = { applied: '已应用', confirmed: '已确认', pending: '待确认', invalid: '校验未通过', rejected: '已撤销 / 拒绝', local_review: '原匹配待复核' }
+  // V5.1 §2.3 / §2.5：六个口径必须分开计数，不允许用"发现 2 组"暗示全面结账。
+  const totalRows = (report?.total_book || 0) + (report?.total_bank || 0)
+  const reviewedRows = (report?.sent_book || 0) + (report?.sent_bank || 0)
+  const unmatchedRows = (report?.unmatched_book || 0) + (report?.unmatched_bank || 0)
+  const pendingGroups = attention.filter(d => d.status === 'pending').length
+  const validGroups = decisions.filter(d => ['applied', 'confirmed'].includes(d.status)).length
+  const limitedOrFailed = (report?.limited_records || 0) + (report?.unreviewed_records || 0)
+  const notFullyReviewed = report?.status === 'partial'
+    || report?.status === 'pending_review'
+    || !!report?.capacity_exceeded
+    || (report?.unreviewed_records || 0) > 0
+    || (report?.limited_records || 0) > 0
+  const aiIndependent = typeof report?.ai_independent_groups === 'number' ? report.ai_independent_groups : null
+  const hintAssisted = typeof report?.local_hint_groups === 'number' ? report.local_hint_groups : null
   const total = (rows: any[]) => rows.reduce((n, r) => n + r.cents, 0)
   const renderDecision = (d: any) => {
     const color = colors[decisions.findIndex(x => x.id === d.id) % colors.length]
     return <article key={d.id} className="cloud-match" aria-label={`${labels[d.status] || d.status} ${d.id}`} style={{ '--match-color': color } as React.CSSProperties}>
-      <div className="cloud-match-heading"><b>{[...new Set(d.book_items.map((r: any) => r.voucher).filter(Boolean))].join('、') || d.id}</b><span className="cloud-status">{labels[d.status] || d.status}</span><span className="cloud-muted">账套 {d.book_items.length} 笔 ↔ 银行 {d.bank_items.length} 笔</span></div>
+      <div className="cloud-match-heading"><b>{[...new Set(d.book_items.map((r: any) => r.voucher).filter(Boolean))].join('、') || d.id}</b><span className="cloud-status">{labels[d.status] || d.status}</span><span className="cloud-muted">账套 {d.book_items.length} 笔 ↔ 银行 {d.bank_items.length} 笔{d.candidate_source === 'local_hint_assisted' ? ' · 本地线索辅助' : d.candidate_source === 'ai_independent' ? ' · AI独立发现' : ''}</span></div>
       <div className="cloud-pair-grid">
         {([['账套记录', d.book_items], ['银行流水', d.bank_items]] as [string, any[]][]).map(([title, rows]) => <div key={title} className="cloud-pair-side">
           <div className="cloud-side-heading"><b>{title}</b><strong>¥{money(total(rows))}</strong></div>
@@ -98,21 +122,36 @@ export function CloudReconPanel({ report, busy, progress, error, rules, onDecisi
     </article>
   }
   return <section aria-label="全量云端分析" className="cloud-review">
-    <div className="cloud-review-heading"><strong>AI 核对结果</strong><span className="cloud-muted">{busy ? '正在核对' : report?.status === 'completed' ? '复核完成' : report ? '尚未全部完成' : ''}</span>
-      {report && <span className="cloud-overview">待处理 <b>{attention.length}</b> 组 · 已应用 / 确认 <b>{decisions.filter(d => ['applied', 'confirmed'].includes(d.status)).length}</b> 组</span>}
+    <div className="cloud-review-heading"><strong>AI辅助增强结果</strong><span className="cloud-muted">{busy ? '正在核对' : report ? statusLabel(report.status) : ''}</span>
+      {report && <span className="cloud-overview">待确认 <b>{pendingGroups}</b> 组 · 已应用 / 确认 <b>{validGroups}</b> 组{aiIndependent !== null && <> · AI独立发现 <b>{aiIndependent}</b> · 本地线索辅助 <b>{hintAssisted}</b></>}</span>}
     </div>
     {busy && <p role="status">{progress || '正在处理，请稍候…'}</p>}
     {(error || report?.error) && <p role="alert" className="cloud-alert">{error || report.error}</p>}
     {report && <>
-      {report.status !== 'completed' && !busy && <p role="alert" className="cloud-alert">复核尚未完成：已覆盖 {(report.sent_book || 0) + (report.sent_bank || 0)} / {(report.total_book || 0) + (report.total_bank || 0)} 条。已验证结果保留，其余继续待核实。</p>}
+      {/* V5.1 §2.3：六个口径分开显示，互不替代 */}
+      <dl className="cloud-metrics" aria-label="对账口径统计">
+        <div><dt>已读取记录</dt><dd>{totalRows}<small>账套 {report.total_book || 0} · 银行 {report.total_bank || 0}</small></dd></div>
+        <div><dt>已执行工作单元</dt><dd>{reviewedRows}<small>占已读取 {totalRows ? Math.round(reviewedRows / totalRows * 100) : 0}%{report.resumed_batches ? ` · 含复用 ${report.resumed_batches} 批` : ''}</small></dd></div>
+        <div><dt>有效匹配组</dt><dd>{validGroups}<small>已应用或已确认</small></dd></div>
+        <div><dt>待确认组</dt><dd>{pendingGroups}<small>需人工核实后才生效</small></dd></div>
+        <div><dt>未匹配原始记录</dt><dd>{unmatchedRows}<small>账套 {report.unmatched_book || 0} · 银行 {report.unmatched_bank || 0}</small></dd></div>
+        <div><dt>受限 / 未完成</dt><dd>{limitedOrFailed}<small>{[
+          (report.limited_records || 0) > 0 ? `组合受限 ${report.limited_records} 条` : '',
+          (report.unreviewed_records || 0) > 0 ? `未审阅 ${report.unreviewed_records} 条` : '',
+          report.capacity_exceeded ? '已达分片容量上限' : ''
+        ].filter(Boolean).join(' · ') || '无'}</small></dd></div>
+      </dl>
+      {/* V5.1 §2.3：有受限/未完成时，绝不允许表述为"全量有效复核完成" */}
+      {notFullyReviewed && <p role="alert" className="cloud-alert"><b>本轮未形成全量有效结论。</b>工作单元已执行不代表每笔均找到业务依据；请核查未匹配明细、受限项和未审阅记录。</p>}
+      {!settled && !busy && <p role="alert" className="cloud-alert">复核尚未完成：已覆盖 {reviewedRows} / {totalRows} 条。已验证结果保留，其余继续待核实。</p>}
       {blocked && <div role="alert" className="cloud-alert"><b>原表解析待核实，已暂停确认匹配。</b><details><summary>查看解析问题（{(report.parser_errors?.length || 0) + (report.parse_findings?.length || 0)}）</summary>{report.parser_errors?.map((v: string, i: number) => <p key={i}>{v}</p>)}{report.parse_findings?.map((v: any, i: number) => <p key={i}>{v.side === 'book' ? '账套' : '银行'} · {v.sheet} 第{v.row}行：{v.reason}</p>)}</details></div>}
-      {attention.length > 0 ? <div className="cloud-attention-list">{attention.map(renderDecision)}</div> : <p className="cloud-empty">{report.status === 'completed' && !blocked ? '没有需要确认的 AI 建议。剩余差异请查看下方账套、银行未匹配明细。' : '暂无可处理的 AI 建议，请先查看上方任务状态。'}</p>}
+      {attention.length > 0 ? <div className="cloud-attention-list">{attention.map(renderDecision)}</div> : <p className="cloud-empty">{reviewed && !blocked ? '没有需要确认的 AI 建议。剩余差异请查看下方账套、银行未匹配明细。' : '暂无可处理的 AI 建议，请先查看上方任务状态。'}</p>}
       <div className="cloud-secondary">
         <details><summary>已处理记录（{history.length}）</summary><div className="cloud-history-list">{history.map(renderDecision)}</div></details>
         {!!report.issues?.length && <details><summary>其他核对提示（{report.issues.length}）</summary><ul>{report.issues.map((v: string, i: number) => <li key={i}>{v}</li>)}</ul></details>}
         <details><summary>模型与运行记录</summary>
-          <p>{report.provider} / {report.model}<br />已复核：账套 {report.sent_book}/{report.total_book} 条 · 银行 {report.sent_bank}/{report.total_bank} 条<br />任务：{report.session_id}<br />数据指纹：{report.dataset_id}<br />适用范围：{report.scope || '旧任务'}</p>
-          <div className="cloud-source-cells">{report.tool_audit?.map((a: any, i: number) => <p key={i}>{a.event === 'model_response' ? `模型 ${a.model} · 第 ${a.round} 轮` : a.event === 'batch_start' ? `批次 ${a.batch} · ${a.rows} 行` : a.event === 'batch_completed' ? `批次 ${a.batch} 完成 · 累计 ${a.covered} 行` : a.event === 'batch_summary' ? `复核${a.complete ? '全部' : '部分'}完成 · ${a.covered_records}/${a.total_records} 行` : a.event === 'batch_failed' ? `批次 ${a.batch} 未完成：${a.error}` : `${a.name || a.event || '校验'} · ${a.success ? '执行成功' : '详情'} · ${JSON.stringify(a.arguments || '')}`}</p>)}</div>
+          <p>{report.provider} / {report.model}<br />工作单元覆盖：账套 {report.sent_book}/{report.total_book} 条 · 银行 {report.sent_bank}/{report.total_bank} 条<br />任务：{report.session_id}<br />数据指纹：{report.dataset_id}<br />适用范围：{report.scope || '旧任务'}</p>
+          <div className="cloud-source-cells">{report.tool_audit?.map((a: any, i: number) => <p key={i}>{a.event === 'model_response' ? `模型 ${a.model} · 第 ${a.round} 轮` : a.event === 'batch_start' ? `批次 ${a.batch} · ${a.rows} 行` : a.event === 'batch_completed' ? `批次 ${a.batch} 完成 · 累计 ${a.covered} 行` : a.event === 'batch_resumed' ? `复用已完成批次 · ${a.rows} 行（未重新提交）` : a.event === 'candidate_index' ? `全表候选索引 ${a.records} 条 · ${a.ms}ms${a.limited ? ` · 受限 ${a.unexpanded} 条` : ''}` : a.event === 'phase_done' ? `批次 ${a.batch} 阶段${a.phase} · ${a.ms}ms · 请求 ${a.requests} 次${a.retries ? ` · 重试 ${a.retries} 次` : ''}` : a.event === 'batch_summary' ? `复核${a.complete ? '全部' : '部分'}完成 · ${a.covered_records}/${a.total_records} 行${typeof a.total_ms === 'number' ? ` · 共 ${(a.total_ms / 1000).toFixed(1)} 秒` : ''}${a.resumed_batches ? ` · 复用 ${a.resumed_batches} 批` : ''}` : a.event === 'batch_failed' ? `批次 ${a.batch} 未完成：${a.error}` : `${a.name || a.event || '校验'} · ${a.success ? '执行成功' : '详情'} · ${JSON.stringify(a.arguments || '')}`}</p>)}</div>
         </details>
       </div>
     </>}

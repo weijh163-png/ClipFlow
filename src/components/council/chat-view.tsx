@@ -23,6 +23,13 @@ const PHASE_LABEL: Record<string, string> = {
 
 const KEY_KINDS = new Set(["proposal", "review", "revision", "synthesis", "challenge", "report_review", "failure_mode", "error"])
 
+/** 审查结论的中文说法。机器可读的原值仍保留在 meta 里，这里只给人看。 */
+const VERDICT_TEXT: Record<string, string> = {
+  PASS: "通过",
+  CONCERN: "有疑问",
+  BLOCK: "不通过",
+}
+
 export function ChatView({ bundle, onSay, onRecheck, notify }: Props) {
   const [text, setText] = useState("")
   const [focus, setFocus] = useState("")
@@ -85,7 +92,11 @@ export function ChatView({ bundle, onSay, onRecheck, notify }: Props) {
                     <span className="font-medium text-foreground">{message.role_name || "系统"}</span>
                     <span className="cv-chip">{KIND_LABEL[message.kind] || message.kind}</span>
                     {message.meta?.plan_key && <span className="cv-chip">{message.meta.plan_key}</span>}
-                    {message.meta?.verdict && <span className="cv-chip">{String(message.meta.verdict)}</span>}
+                    {message.meta?.verdict && (
+                      <span className="cv-chip" title={String(message.meta.verdict)}>
+                        {VERDICT_TEXT[String(message.meta.verdict)] ?? String(message.meta.verdict)}
+                      </span>
+                    )}
                     <span className="ml-auto text-[9.5px] opacity-70">{clock(message.created_at)}</span>
                   </div>
                   <div className="cv-msg-text">{message.content}</div>

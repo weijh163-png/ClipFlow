@@ -27,6 +27,77 @@ pub fn status_label(status: &str) -> &'static str {
     }
 }
 
+// ── 附件路径安全检查（V6.1 P1）────────────────────────────────────
+
+/// 允许作为证据读取的扩展名白名单。
+///
+/// 不做"未知格式就当二进制"的事：只有明确知道怎么安全只读解析的类型才放行，
+/// 其余一律只记哈希（内容需人工核对）。
+pub const ALLOWED_EXTENSIONS: &[&str] = &[
+    "txt", "md", "csv", "tsv", "json", "log", "xml", "yaml", "yml", "xlsx", "xls",
+];
+
+/// 附件体积上限：32MB。超限不静默截断，直接拒绝并说明。
+pub const MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 附件路径检查结果。
+#[derive(Debug, Clone)]
+pub struct PathCheck {
+    /// 规范化后的绝对路径。
+    pub resolved: std::path::PathBuf,
+    /// 文件扩展名（小写，不含点）。
+    pub extension: String,
+    /// 是否被判定为符号链接（已拒绝）。
+    pub symlink: bool,
+}
+
+/// 检查附件路径：符号链接、路径穿越、扩展名白名单、体积上限。
+///
+/// 规则：
+/// - 路径必须能规范化成绝对路径，且**不得**包含 `..` 残留；
+/// - 符号链接一律拒绝（防止把链接指向的文件当证据读）；
+/// - 扩展名必须在白名单内；
+/// - 体积不得超过上限。
+pub fn check_attachment_path(path: &std::path::Path) -> Result<PathCheck, String> {
+    // 1. 符号链接检查：先看链接本身，再看它的父目录链。
+    if path.is_symlink() {
+        return Err("不接受符号链接（防止指向范围外的文件）".into());
+    }
+    let resolved = path
+        .canonicalize()
+        .map_err(|e| format!("路径无法解析：{e}"))?;
+    // 规范化后再查一次：Windows 的 junction/联接点也会让 canonicalize 指向别处，
+    // 但原始路径里残留的 `..` 必须先排除。
+    let raw = path.to_string_lossy();
+    if raw.split(['/', '\\']).any(|part| part == "..") {
+        return Err("路径包含上级目录跳转（..），已拒绝".into());
+    }
+    if resolved.is_symlink() {
+        return Err("不接受符号链接（防止指向范围外的文件）".into());
+    }
+    let meta = std::fs::metadata(&resolved).map_err(|e| format!("读取文件信息失败：{e}"))?;
+    if !meta.is_file() {
+        return Err("不是普通文件（目录或设备文件不作为证据）".into());
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "文件超过 {}MB 上限，本模块不做整份读取",
+            MAX_ATTACHMENT_BYTES / 1024 / 1024
+        ));
+    }
+    let extension = resolved
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ALLOWED_EXTENSIONS.contains(&extension.as_str()) {
+        return Err(format!(
+            "{extension:?} 不在可解析白名单内；仅登记文件哈希，内容需人工核对"
+        ));
+    }
+    Ok(PathCheck { resolved, extension, symlink: false })
+}
+
 // ── 确定性计算器：只支持四则运算、括号与百分号，绝不 eval ────────────────
 
 struct Parser<'a> {
@@ -48,6 +119,17 @@ impl<'a> Parser<'a> {
                 '×' | '＊' => '*',
                 '÷' | '／' => '/',
                 '％' => '%',
+                // 全角数字（中文财务文档常见粘贴来源）同样归一化。
+                '０' => '0',
+                '１' => '1',
+                '２' => '2',
+                '３' => '3',
+                '４' => '4',
+                '５' => '5',
+                '６' => '6',
+                '７' => '7',
+                '８' => '8',
+                '９' => '9',
                 other => other,
             })
             .collect();
@@ -190,14 +272,18 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
 }
 
 /// 读取附件为只读证据。只做文本类抽取（txt/md/csv/tsv/json/log），
-/// 其它格式仅记录元数据 + 哈希，并明确标注"内容未解析"——不假装读到了内容。
+/// Excel/CSV 走 `read_sheet`（行级可定位），其它格式仅记录元数据 + 哈希，
+/// 并明确标注"内容未解析"——不假装读到了内容。
 pub fn read_attachment(path: &std::path::Path, limit: usize) -> Result<(String, String, String), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("读取文件信息失败：{e}"))?;
     if !meta.is_file() {
         return Err("不是文件".into());
     }
-    if meta.len() > 32 * 1024 * 1024 {
-        return Err("文件超过 32MB，本模块不做整份读取".into());
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "文件超过 {}MB 上限，本模块不做整份读取",
+            MAX_ATTACHMENT_BYTES / 1024 / 1024
+        ));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
     let hash = hash_bytes(&bytes);
@@ -226,6 +312,413 @@ pub fn read_attachment(path: &std::path::Path, limit: usize) -> Result<(String, 
         "文本已完整读取（本地只读，未上传）".to_string()
     };
     Ok((content, hash, note))
+}
+
+// ── Excel 只读取证（复用既有安全只读解析，不另写解析器）──────────────
+
+/// Excel/CSV 证据的行级定位。
+#[derive(Debug, Clone)]
+pub struct SheetRow {
+    /// 1 起的行号，与 Excel 界面一致，便于人工回查。
+    pub row: usize,
+    /// 该行拼成的一段可读文本。
+    pub text: String,
+}
+
+/// 读取 Excel/CSV 的前若干行作为可定位证据。
+///
+/// 复用项目内既有的 `invoice_db::load_rows`（calamine 只读 + GB18030 解码），
+/// 不另写一套 Excel 解析器，避免两套实现对同一文件给出不同数字。
+pub fn read_sheet(path: &std::path::Path, max_rows: usize) -> Result<(Vec<SheetRow>, String), String> {
+    let check = check_attachment_path(path)?;
+    let path_text = check.resolved.to_string_lossy().to_string();
+    let rows = crate::invoice_db::load_rows(&path_text)?;
+    if rows.is_empty() {
+        return Err("表格没有可读内容".into());
+    }
+    let mut out = Vec::new();
+    for (index, row) in rows.iter().take(max_rows).enumerate() {
+        let text = row
+            .iter()
+            .map(|cell| cell.trim())
+            .filter(|cell| !cell.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if !text.is_empty() {
+            out.push(SheetRow { row: index + 1, text });
+        }
+    }
+    let note = format!(
+        "表格只读解析：共 {} 行，本次取前 {} 行（行号与表格界面一致，可回查单元格）",
+        rows.len(),
+        out.len()
+    );
+    Ok((out, note))
+}
+
+/// 在表格行文本里定位一个数值（金额/数量），返回可回查的定位串。
+///
+/// 用于「报告里的数字能不能在原表里找到」这类硬校验：
+/// 找不到就如实报告找不到，而不是替模型圆场。
+pub fn locate_number(rows: &[SheetRow], needle: &str) -> Option<String> {
+    let target = needle.trim().trim_matches(|c: char| c == ',' || c == '，' || c == '¥' || c == '元');
+    if target.is_empty() {
+        return None;
+    }
+    let variants = {
+        let mut set = vec![target.to_string()];
+        // 1,286,400.00 与 1286400 / 1286400.00 视为同一个数。
+        let plain: String = target.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+        if !plain.is_empty() {
+            set.push(plain.clone());
+            if let Ok(value) = plain.parse::<f64>() {
+                set.push(format!("{}", value));
+                set.push(format!("{:.2}", value));
+                set.push(format!("{:.0}", value));
+            }
+        }
+        set
+    };
+    for row in rows {
+        let compact: String = row
+            .text
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if variants.iter().any(|v| row.text.contains(v.as_str()))
+            || (!compact.is_empty() && variants.iter().any(|v| compact.contains(v.as_str())))
+        {
+            return Some(format!("第 {} 行：{}", row.row, row.text));
+        }
+    }
+    None
+}
+
+
+// ── 外部检索：可插拔接口 + 明确不可用时的替代流程 ────────────────────
+
+/// 一次外部检索的结果条目。
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub excerpt: String,
+    pub source_date: String,
+}
+
+/// 外部检索服务接口。
+///
+/// 本模块**默认不配置任何检索服务**——配置了就必须真的能返回结果，
+/// 拿不到就明确报错，绝不伪造"已联网核验"。
+pub trait SearchProvider: Send + Sync {
+    fn name(&self) -> &str;
+    fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, String>;
+}
+
+/// 默认实现：永远明确报"未配置"，不返回空结果冒充成功。
+pub struct UnconfiguredSearch;
+
+impl SearchProvider for UnconfiguredSearch {
+    fn name(&self) -> &str {
+        "none"
+    }
+    fn search(&self, _query: &str, _limit: usize) -> Result<Vec<SearchHit>, String> {
+        Err("本模块未配置联网检索服务".into())
+    }
+}
+
+/// 检索能力总览：告诉前端"现在能不能联网"，以及不能联网时该走哪条替代流程。
+pub fn search_capability(provider: &dyn SearchProvider) -> Value {
+    match provider.search("连通性探针", 1) {
+        Ok(_) => json!({
+            "available": true,
+            "provider": provider.name(),
+            "note": "外部检索可用，命中条目仍需人工核对原文",
+            "fallback": null,
+        }),
+        Err(reason) => json!({
+            "available": false,
+            "provider": provider.name(),
+            "note": format!("外部检索不可用：{reason}。所有外部事实按未联网核验标注。"),
+            "fallback": "粘贴网址或原文摘录（dc_add_pasted_source），并注明来源与日期；本模块会标为 SOURCE_PRESENT，由用户人工核对后升级为 SOURCE_CHECKED。",
+        }),
+    }
+}
+
+/// 记录"用户粘贴的网址 / 原文摘录"这条替代路径。
+///
+/// 只登记，不抓取：状态是 SOURCE_PRESENT（已取得），不是 SOURCE_CHECKED（已核对）。
+///
+/// 返回 (摘录正文, 网址, 局限说明)。
+pub fn pasted_source(
+    _title: &str,
+    url: &str,
+    excerpt: &str,
+    source_date: &str,
+    _locality: &str,
+    applies_to: &str,
+    effective_date: &str,
+) -> (String, String, String) {
+    let mut limitations = Vec::new();
+    if url.trim().is_empty() {
+        limitations.push("仅粘贴摘录，未提供网址".to_string());
+    } else {
+        limitations.push("记录了网址，本模块未抓取网页".to_string());
+    }
+    limitations.push("内容由用户提供，未经独立核验".to_string());
+    if source_date.trim().is_empty() {
+        limitations.push("未标注来源时间".to_string());
+    }
+    if applies_to.trim().is_empty() {
+        limitations.push("未标注适用范围".to_string());
+    }
+    if effective_date.trim().is_empty() {
+        limitations.push("未标注生效日期".to_string());
+    }
+    (
+        excerpt.trim().to_string(),
+        url.trim().to_string(),
+        limitations.join("；"),
+    )
+}
+
+// ── 外发预览：实际摘录 / 数量 / 脱敏 / 提供商 ───────────────────────────
+
+/// 脱敏结果：把常见的账号、金额区间、手机号等替换成掩码。
+///
+/// 目的不是"保证安全"（无法保证），而是让用户在确认前看见将要外发的形状。
+///
+/// 2026-10-24 修正：规则表里身份证/邮箱两条模式都**含多个片段**
+/// （`[0-9]{17}[0-9Xx]`、`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+`）。
+/// 旧的手写解析器只读第一个字符类，量词与后续片段全被忽略，
+/// 于是两条规则分别退化成"任意 1 位数字"与"任意 1 个字母"，
+/// 把整篇正文逐字符打烂（外发留痕里出现"脱敏字符数 > 原文长度"）。
+/// 现改为支持多片段的匹配器，见 `Pattern`。
+pub fn redact(text: &str) -> (String, Vec<String>) {
+    // (模式, 掩码, 说明)
+    //
+    // 顺序有讲究：规则按"从具体到宽泛"排列，否则宽规则会抢走本该由
+    // 窄规则命中的片段（例：19 位卡号会被 18 位身份证规则先吃掉前半段，
+    // 手机号会被卡号规则先命中，结果是掩码位置错乱、片段被切碎）。
+    // 关键点：每条规则匹配的是**完整片段**，命中即整段替换，
+    // 因此"卡号 19 位"必须排在"身份证 18 位"之前。
+    const RULES: &[(&str, &str, &str)] = &[
+        ("sk-[A-Za-z0-9]{16,}", "***密钥***", "疑似 API Key 已掩码"),
+        (
+            "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+",
+            "***邮箱***",
+            "邮箱已掩码",
+        ),
+        ("[0-9]{16,19}", "***卡号***", "疑似银行卡号已掩码"),
+        ("[0-9]{17}[0-9Xx]", "***身份证***", "身份证号已掩码"),
+        ("[0-9]{11}", "***手机号***", "手机号已掩码"),
+    ];
+    let mut out = text.to_string();
+    let mut notes = Vec::new();
+    for (pattern, mask, note) in RULES {
+        let parsed = match Pattern::parse(pattern) {
+            Some(v) => v,
+            None => continue,
+        };
+        if parsed.find(&out).is_some() {
+            out = parsed.replace(&out, mask);
+            notes.push((*note).to_string());
+        }
+    }
+    (out, notes)
+}
+
+/// 一个模式片段：字面字符类（可带量词）或单个字面字符。
+#[derive(Debug, Clone)]
+enum Fragment {
+    /// 字符集 + 最小/最大重复次数
+    Class { set: Vec<char>, min: usize, max: usize },
+    /// 单个字面字符
+    Literal(char),
+}
+
+/// 极简模式：片段序列，整体必须**依次连续**匹配。
+///
+/// 只支持上表用到的语法（字符类、字面量、`{n}` / `{n,m}` / `+` 量词），
+/// 不引入正则依赖，避免为一个脱敏步骤增加供应链面。
+#[derive(Debug, Clone)]
+struct Pattern {
+    fragments: Vec<Fragment>,
+}
+
+impl Pattern {
+    fn parse(pattern: &str) -> Option<Pattern> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut fragments: Vec<Fragment> = Vec::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == '[' {
+                let close = chars[i..].iter().position(|c| *c == ']')? + i;
+                let set = parse_class(&chars[i + 1..close])?;
+                i = close + 1;
+                // 量词
+                let (min, max) = parse_quantifier(&chars, &mut i)?;
+                fragments.push(Fragment::Class { set, min, max });
+            } else {
+                fragments.push(Fragment::Literal(chars[i]));
+                i += 1;
+            }
+        }
+        if fragments.is_empty() {
+            None
+        } else {
+            Some(Pattern { fragments })
+        }
+    }
+
+    /// 从 `start` 开始尝试匹配整个模式，成功返回结束位置。
+    fn match_at(&self, text: &[char], start: usize) -> Option<usize> {
+        self.match_fragments(&self.fragments, text, start)
+    }
+
+    fn match_fragments(
+        &self,
+        fragments: &[Fragment],
+        text: &[char],
+        pos: usize,
+    ) -> Option<usize> {
+        match fragments.first() {
+            None => Some(pos),
+            Some(Fragment::Literal(c)) => {
+                if pos < text.len() && text[pos] == *c {
+                    self.match_fragments(&fragments[1..], text, pos + 1)
+                } else {
+                    None
+                }
+            }
+            Some(Fragment::Class { set, min, max }) => {
+                // 贪婪吃掉尽可能多的连续匹配字符，再回溯。
+                let mut end = pos;
+                let mut count = 0usize;
+                while count < *max && end < text.len() && set_matches(set, text[end]) {
+                    end += 1;
+                    count += 1;
+                }
+                if count < *min {
+                    return None;
+                }
+                // 从长到短回溯，保证整体匹配成功（而非只有片段成功）。
+                let mut take = count;
+                loop {
+                    if let Some(done) =
+                        self.match_fragments(&fragments[1..], text, pos + take)
+                    {
+                        return Some(done);
+                    }
+                    if take == *min {
+                        return None;
+                    }
+                    take -= 1;
+                }
+            }
+        }
+    }
+
+    /// 找出第一个匹配（起始下标, 结束下标）。
+    fn find(&self, text: &str) -> Option<(usize, usize)> {
+        let chars: Vec<char> = text.chars().collect();
+        for start in 0..=chars.len() {
+            if let Some(end) = self.match_at(&chars, start) {
+                if end > start {
+                    return Some((start, end));
+                }
+            }
+        }
+        None
+    }
+
+    /// 全量替换（不重叠，从左到右）。
+    fn replace(&self, text: &str, replacement: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0usize;
+        while i < chars.len() {
+            match self.match_at(&chars, i) {
+                Some(end) if end > i => {
+                    out.push_str(replacement);
+                    i = end;
+                }
+                _ => {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 解析字符类内容（`[...]` 内部），支持 `a-z` 范围与 `\` 转义。
+fn parse_class(inner: &[char]) -> Option<Vec<char>> {
+    let mut set = Vec::new();
+    let mut i = 0usize;
+    while i < inner.len() {
+        if inner[i] == '\\' && i + 1 < inner.len() {
+            set.push(inner[i + 1]);
+            i += 2;
+            continue;
+        }
+        // 范围 `a-z`：'-' 后面必须还有至少一个字符作为区间终点，
+        // 且前面必须已经有一个字符作为起点（否则 '-' 只是字面量）。
+        if inner[i] == '-' && i + 1 < inner.len() && !set.is_empty() {
+            let a = set.pop().unwrap();
+            let b = inner[i + 1];
+            let mut code = a as u32;
+            while code <= b as u32 {
+                set.push(char::from_u32(code)?);
+                code += 1;
+            }
+            i += 2;
+            continue;
+        }
+        set.push(inner[i]);
+        i += 1;
+    }
+    if set.is_empty() {
+        None
+    } else {
+        Some(set)
+    }
+}
+
+/// 解析量词：`{n}` / `{n,m}` / `+`。无量词时为恰好 1 次。
+fn parse_quantifier(chars: &[char], i: &mut usize) -> Option<(usize, usize)> {
+    if *i < chars.len() && chars[*i] == '{' {
+        let close = chars[*i..].iter().position(|c| *c == '}')? + *i;
+        let body: String = chars[*i + 1..close].iter().collect();
+        *i = close + 1;
+        return match body.split_once(',') {
+            // 开放区间 `{16,}`：上限取一个足够大的值（脱敏只需"贪婪吃掉这一段"）。
+            Some((a, b)) => {
+                let min: usize = a.trim().parse().ok()?;
+                let max: usize = if b.trim().is_empty() {
+                    4096
+                } else {
+                    b.trim().parse().ok()?
+                };
+                Some((min, max))
+            }
+            None => {
+                let n: usize = body.trim().parse().ok()?;
+                Some((n, n))
+            }
+        };
+    }
+    if *i < chars.len() && chars[*i] == '+' {
+        *i += 1;
+        // 上限给一个足够大的值：脱敏只需要"贪婪吃掉这一段"。
+        return Some((1, 4096));
+    }
+    Some((1, 1))
+}
+
+fn set_matches(set: &[char], c: char) -> bool {
+    set.iter().any(|s| *s == c)
 }
 
 // ── 证据包文本渲染：喂给模型的唯一证据口径 ────────────────────────────
@@ -324,5 +817,53 @@ mod tests {
         assert_eq!(summary["unverified"], 1);
         assert_eq!(summary["conflicted"], 1);
         assert_eq!(summary["search_configured"], false);
+    }
+
+    /// 脱敏必须**只**打掉敏感片段，绝不能误伤正常内容。
+    ///
+    /// 2026-10-24 实测缺陷：手写正则解析器只读模式里的**第一个字符类**，
+    /// 于是
+    /// - `[0-9]{17}[0-9Xx]` → 量词解析失败退化成"任意 1 位数字"；
+    /// - `[A-Za-z0-9._%+-]+@...` → `+` 不是 `{` 开头，同样退化成"任意 1 个字母"。
+    /// 结果：一句普通的中文议题里，每个数字和每个英文字母都被单独替换成
+    /// `***身份证***` / `***邮箱***`，正文被彻底打烂
+    /// （外发留痕里出现"脱敏字符数 > 原文长度"的自相矛盾记录）。
+    #[test]
+    fn redaction_does_not_damage_ordinary_content() {
+        let sample = "议题：关联公司 A 与我方互挂往来差 48.6 万元。\
+                     事实：发票已开具但未认证，金额 486000.00 元，日期 2026-10-01。\
+                     字段：claims, steps, recommendation；联系人 张三。";
+        let (masked, notes) = redact(sample);
+        // 没有敏感信息时，不应产生任何掩码。
+        assert!(
+            notes.is_empty(),
+            "普通文本不应产生掩码说明，实际说明：{notes:?}；掩码结果：{masked}"
+        );
+        assert_eq!(masked, sample, "普通文本必须逐字符保持原样");
+    }
+
+    /// 反过来，真实敏感片段必须被打掉，且**只**打掉对应片段。
+    #[test]
+    fn redaction_masks_exact_sensitive_fragments_only() {
+        let sample = "联系人 13800138000，邮箱 a.b@example.com，\
+                      密钥 sk-abcdefghijklmnopqrstuvwx，账号 6222021234567890123，\
+                      备注金额 486000.00 元待核。";
+        let (masked, notes) = redact(sample);
+        assert!(!masked.contains("13800138000"), "手机号必须被掩码：{masked}");
+        assert!(!masked.contains("a.b@example.com"), "邮箱必须被掩码：{masked}");
+        assert!(
+            !masked.contains("sk-abcdefghijklmnopqrstuvwx"),
+            "密钥必须被掩码：{masked}"
+        );
+        assert!(
+            !masked.contains("6222021234567890123"),
+            "卡号必须被掩码：{masked}"
+        );
+        // 无关数字不能被误伤。
+        assert!(
+            masked.contains("486000.00"),
+            "普通金额不能被当成敏感信息打掉：{masked}"
+        );
+        assert!(notes.len() >= 3, "必须逐项说明掩码了什么：{notes:?}");
     }
 }

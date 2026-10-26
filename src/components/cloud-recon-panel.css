@@ -36,3 +36,38 @@
 .cloud-alert { background: #fff1f2; color: #9f1239; padding: 10px; border-radius: 6px; margin-top: 10px; }
 .cloud-empty { color: #64748b; }
 @media (max-width: 760px) { .cloud-pair-grid { gap: 6px; padding: 8px; } .cloud-side-heading, .cloud-transaction-meta { align-items: flex-start; flex-direction: column; gap: 2px; } .cloud-review { padding: 10px; } }
+
+/* V5.1 §2.3：六个对账口径分开显示，互不替代 */
+.cloud-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin: 10px 0 12px;
+}
+.cloud-metrics > div {
+  border: 1px solid var(--cloud-border, #E2E8F0);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #FCFDFD;
+}
+.cloud-metrics dt {
+  font-size: 11px;
+  color: #6B7280;
+  margin-bottom: 2px;
+}
+.cloud-metrics dd {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  color: #1F2937;
+  line-height: 1.2;
+}
+.cloud-metrics dd small {
+  display: block;
+  font-size: 10px;
+  font-weight: 400;
+  color: #9CA3AF;
+  margin-top: 3px;
+  line-height: 1.4;
+  word-break: break-all;
+}

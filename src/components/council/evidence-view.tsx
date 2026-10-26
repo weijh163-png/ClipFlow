@@ -1,6 +1,6 @@
-import { useState } from "react"
-import { Calculator, FileCheck2, Plus, ShieldQuestion, Upload } from "lucide-react"
-import { STATUS_TEXT, STATUS_TONE, type Bundle } from "./api"
+import { useEffect, useState } from "react"
+import { Calculator, FileCheck2, Plus, ShieldQuestion, Upload, Send, GlobeOff } from "lucide-react"
+import { STATUS_TEXT, STATUS_TONE, api, type Bundle, type OutboundPreview, type SearchCapability } from "./api"
 
 type Props = {
   bundle: Bundle
@@ -21,9 +21,28 @@ export function EvidenceView({ bundle, onAdd, onMark, onCalc, notify }: Props) {
   const [calcLabel, setCalcLabel] = useState("")
   const [markingId, setMarkingId] = useState<string | null>(null)
   const [note, setNote] = useState("")
+  const [preview, setPreview] = useState<OutboundPreview | null>(null)
+  const [capability, setCapability] = useState<SearchCapability | null>(null)
+  const [previewing, setPreviewing] = useState(false)
 
   const summary = bundle.evidence_summary
   const noEvidence = bundle.evidence.length === 0
+
+  // 检索能力是静态事实：只查一次，明确告诉用户能不能联网。
+  useEffect(() => {
+    void api.searchCapability().then(setCapability).catch(() => undefined)
+  }, [])
+
+  const loadPreview = async () => {
+    setPreviewing(true)
+    try {
+      setPreview(await api.previewOutbound(bundle.session.id))
+    } catch (error) {
+      notify(`外发预览失败：${String(error)}`, "error")
+    } finally {
+      setPreviewing(false)
+    }
+  }
 
   return (
     <div className="space-y-3">
@@ -37,6 +56,15 @@ export function EvidenceView({ bundle, onAdd, onMark, onCalc, notify }: Props) {
           </div>
           <span className="cv-chip">未配置联网检索</span>
         </div>
+        {capability && !capability.available && (
+          <p className="mt-1.5 flex items-start gap-1 text-[10.5px] leading-relaxed text-muted-foreground">
+            <GlobeOff className="mt-0.5 h-3 w-3 shrink-0" />
+            <span>
+              {capability.note}
+              {capability.fallback ? ` ${capability.fallback}` : ""}
+            </span>
+          </p>
+        )}
         <div className="mt-2 grid grid-cols-4 gap-2 text-[10.5px]">
           <StatusTile label="已取得" value={countBy(bundle, "SOURCE_PRESENT")} />
           <StatusTile label="来源已核对" value={countBy(bundle, "SOURCE_CHECKED")} />
@@ -125,6 +153,62 @@ export function EvidenceView({ bundle, onAdd, onMark, onCalc, notify }: Props) {
             </p>
           )}
         </div>
+      </div>
+
+      {/* 外发预览：开始讨论前先看清将要交给免费模型的内容（V6.1 P1） */}
+      <div className="cv-card">
+        <div className="flex items-center justify-between">
+          <div className="cv-h mb-0"><Send className="h-3 w-3" /> 外发预览（将要发送给免费模型的内容）</div>
+          <button className="cv-btn cv-btn-ghost" onClick={loadPreview} disabled={previewing}>
+            {previewing ? "生成中…" : preview ? "重新生成" : "生成预览"}
+          </button>
+        </div>
+        {!preview ? (
+          <p className="mt-1.5 text-[10.5px] leading-relaxed text-muted-foreground">
+            讨论会把证据包文本发给 OpenRouter 免费模型。先生成预览，逐条看清摘录与脱敏情况再决定是否开始。
+          </p>
+        ) : (
+          <div className="mt-2 space-y-2">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+              <span>服务商 {preview.provider}</span>
+              <span>证据 {preview.evidence_count} 条</span>
+              <span>外发 {preview.total_chars} 字符</span>
+              <span>脱敏后 {preview.redacted_chars} 字符</span>
+              {preview.redaction_notes.length > 0 && (
+                <span style={{ color: "var(--destructive)" }}>已掩码：{preview.redaction_notes.join("、")}</span>
+              )}
+            </div>
+            <p className="text-[10px] leading-relaxed text-muted-foreground">{preview.consent_hint}</p>
+            <div className="max-h-64 overflow-auto rounded-lg border border-border/60">
+              <table className="cv-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 74 }}>编号</th>
+                    <th>将要外发的摘录</th>
+                    <th style={{ width: 96 }}>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {preview.items.map(item => (
+                    <tr key={item.id}>
+                      <td className="cv-mono text-[10px]">{item.id.slice(0, 10)}</td>
+                      <td>
+                        <p className="text-[10.5px] leading-relaxed">{item.preview || "（无正文）"}</p>
+                        <p className="mt-0.5 text-[9.5px] text-muted-foreground">
+                          {item.chars} 字符
+                          {item.source_date ? ` · 来源日期 ${item.source_date}` : ""}
+                          {item.effective_date ? ` · 生效 ${item.effective_date}` : ""}
+                          {item.applies_to ? ` · 适用 ${item.applies_to}` : ""}
+                        </p>
+                      </td>
+                      <td><span className={STATUS_TONE[item.status] || ""}>{item.status_label}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="cv-card">

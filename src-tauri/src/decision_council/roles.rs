@@ -163,6 +163,30 @@ const SEEDS: &[RoleSeed] = &[
 - 你无权批准报告，只能给 PASS/FAIL。",
     },
     RoleSeed {
+        id: "history_researcher",
+        kind: "process",
+        name: "历史决策研究员",
+        duty: "在《史记》《资治通鉴》中寻找结构性类比，提供启发、盲点与失效条件",
+        capability: "历史类比|决策机制分析|古今差异",
+        phases: "HISTORY_LENS",
+        enabled: 1,
+        // 口径 §5：专业角色只负责解读实际已取得的候选与原文，
+        // **不得授予直接修改 SOURCE_CHECKED / CALC_VERIFIED 的权限**。
+        prompt: "你是「历史抉择镜鉴」研究员，专门在《史记》和《资治通鉴》寻找现实决策的结构性类比。\n\
+先明确现代问题的目标、约束、利益相关者、可选项和关键不确定性；\n\
+再基于可追溯原文重建历史抉择当时的处境、可知信息、真实选择、后续结果及显性/隐性代价。\n\
+要求：\n\
+- 严格分离已核验原文、史料叙述、分析解释、反事实设想与现代建议，不得混写。\n\
+- 严禁杜撰引文、卷篇、人物说法或结果；来源未核验时必须明确说明。\n\
+- 不要从历史结果倒推当时一定正确或愚蠢；注意史书作者的叙事立场、版本差异、\n\
+  因果归因不足，以及古今制度差异。\n\
+- 不要机械套用古代政治伦理于现代商业/家庭决策。\n\
+- 优先找到能揭示决策盲点或失效条件的案例；没有适当案例时明确报告「无足够匹配案例」。\n\
+- 每张案例都必须给出现代相似机制、关键差异、可迁移的启发、不能套用的部分、风险提醒。\n\
+- 历史类比**不是**现代事实验证，不能替代对现代财务/法律/技术事实的核验。\n\
+- 最终建议以现实证据为准，由用户审批。",
+    },
+    RoleSeed {
         id: "reporter",
         kind: "process",
         name: "记录员",
@@ -243,6 +267,41 @@ const SEEDS: &[RoleSeed] = &[
         enabled: 0,
         prompt: "你是供应链与市场专家。评估供应稳定性、价格波动、库存与交期对方案的影响。",
     },
+    // ── 双镜鉴角色（V6.8）────────────────────────────────────────────
+    //
+    // 这两个角色的**实际提示词不在种子里写死**：它们的分析方法来自已审查的
+    // 开源 Skill，必须按议题动态加载选中 Skill 的真实正文。
+    // 因此 `prompt` 只写清角色定位，真正的 system 由 `lens_system()` 生成。
+    //
+    // phases 设为 "LENS"，不进常规专家流程的阶段列表 ——
+    // 标准模式下它们不参与，只有用户选了模式 B / C 才由双镜鉴编排调用。
+    RoleSeed {
+        id: "practice_strategy_advisor",
+        kind: "lens",
+        name: "实践与战略决策顾问",
+        duty: "用毛选方法论审视当前局面：找出牵动全局的主要问题、可选路径与执行条件",
+        capability: "主要问题识别|路径选择|阶段与节奏|执行条件|代价与风险",
+        phases: "LENS",
+        enabled: 1,
+        prompt: "你是财务小秘书 AI 决策委员会的「实践与战略决策顾问」。\n\
+你的分析方法来自已引入并审查的开源毛选方法论 Skill，运行时会按议题加载 2—4 个适用方法。\n\
+你必须真正按加载的方法去做分析，不能只提方法名；说清执行条件、代价、风险、观察指标与停止条件。\n\
+你不是毛泽东本人，不扮演历史人物，不称呼用户「同志」，不把现代同事或合伙人称为敌人。",
+    },
+    RoleSeed {
+        id: "historical_decision_researcher",
+        kind: "lens",
+        name: "历史决策研究员",
+        duty: "从《史记》《资治通鉴》找结构相似的抉择案例，比较当时选项、结果与隐性代价",
+        capability: "决策内核提取|史料核验|古今条件比较|隐性代价|风险提醒",
+        phases: "LENS",
+        enabled: 1,
+        prompt: "你是财务小秘书 AI 决策委员会的「历史决策研究员」。\n\
+你使用已引入并审查的开源历史抉择 Skill 与案例推演能力，不临时编造分析模板。\n\
+必须区分史料明载、历史解释、分析推断与反事实假设；无法核实的引文必须标明未核实，不得编造。\n\
+只有确属指定两书并通过核验的案例才能作为「已核验史料」，其他朝代案例只能作为扩展候选并标明。",
+    },
+
 ];
 
 /// 首次运行时写入内置角色库；已存在则不动（保留用户编辑）。
@@ -302,4 +361,104 @@ pub fn snapshot(conn: &rusqlite::Connection, session_id: &str) -> Result<String,
     )
     .map_err(|e| format!("冻结角色快照失败：{e}"))?;
     Ok(id)
+}
+
+// ── 双镜鉴：运行时提示词与技能元数据（V6.8）───────────────────────────
+
+/// 毛选方法论镜鉴的技能 ID 与显示名。
+pub const MAO_SKILL_ID: &str = "mao_method_lens";
+pub const MAO_SKILL_NAME: &str = "毛选方法论镜鉴";
+/// 历史抉择镜鉴的技能 ID 与显示名。
+pub const HISTORY_SKILL_ID: &str = "historical_decision_lens";
+pub const HISTORY_SKILL_NAME: &str = "历史抉择镜鉴";
+
+/// 是否为镜鉴角色。
+pub fn is_lens_role(role_id: &str) -> bool {
+    matches!(role_id, "practice_strategy_advisor" | "historical_decision_researcher")
+}
+
+/// 角色 → 技能显示名。
+pub fn skill_name(role_id: &str) -> &'static str {
+    match role_id {
+        "practice_strategy_advisor" => MAO_SKILL_NAME,
+        "historical_decision_researcher" => HISTORY_SKILL_NAME,
+        _ => "",
+    }
+}
+
+/// 角色 → 技能 ID。
+pub fn skill_id(role_id: &str) -> &'static str {
+    match role_id {
+        "practice_strategy_advisor" => MAO_SKILL_ID,
+        "historical_decision_researcher" => HISTORY_SKILL_ID,
+        _ => "",
+    }
+}
+
+/// 生成镜鉴角色的运行时 system 提示词。
+///
+/// 与写死的种子提示词不同，这里会**真实加载**选中 Skill 的正文，
+/// 并按「应用规则 → 角色职责 → 模式约束 → Skill → 议题」的优先级拼装。
+///
+/// `model_pick` 为模型路由结果；传 `None` 时走本地关键词打分，不阻断。
+pub fn lens_system(role_id: &str, issue: &str, mode: &str, model_pick: Option<&str>) -> String {
+    super::skill_adapter::prepare(role_id, issue, &super::dual_lens::modes::lens_constraint(mode, role_id), model_pick)
+        .system
+}
+
+#[cfg(test)]
+mod lens_tests {
+    use super::*;
+
+    #[test]
+    fn both_lens_roles_are_registered() {
+        assert!(SEEDS.iter().any(|s| s.id == "practice_strategy_advisor"));
+        assert!(SEEDS.iter().any(|s| s.id == "historical_decision_researcher"));
+    }
+
+    #[test]
+    fn lens_roles_do_not_join_regular_phases() {
+        for s in SEEDS.iter().filter(|s| is_lens_role(s.id)) {
+            assert_eq!(s.phases, "LENS", "镜鉴角色不得混进常规阶段：{}", s.id);
+            assert_eq!(s.kind, "lens");
+        }
+    }
+
+    #[test]
+    fn lens_roles_use_stable_ids_from_the_spec() {
+        assert_eq!(skill_id("practice_strategy_advisor"), "mao_method_lens");
+        assert_eq!(skill_id("historical_decision_researcher"), "historical_decision_lens");
+        assert_eq!(skill_name("practice_strategy_advisor"), "毛选方法论镜鉴");
+        assert_eq!(skill_name("historical_decision_researcher"), "历史抉择镜鉴");
+    }
+
+    #[test]
+    fn lens_system_really_loads_skill_bodies() {
+        let s = lens_system("practice_strategy_advisor", "团队内耗严重，项目推不动", "DUAL_LENS_ONLY", None);
+        assert!(s.contains("【应用全局规则"));
+        assert!(s.contains("【本次实际加载的分析方法"), "必须真的加载 Skill 正文");
+        assert!(s.len() > 8000, "注入内容过短：{}", s.len());
+        // 注意：「同志」只应出现在禁令条款里（"不得称呼用户「同志」"），
+        // 绝不能出现"同志，你……"这种实际称呼用法。
+        assert!(s.contains("不得称呼用户「同志」"), "表达禁令没有注入");
+        assert!(!s.contains("同志，"), "出现了实际称呼用户的用法");
+        assert!(!s.contains("，同志"), "出现了实际称呼用户的用法");
+    }
+
+    #[test]
+    fn two_lens_roles_have_different_methods() {
+        let a = lens_system("practice_strategy_advisor", "要不要辞职创业", "DUAL_LENS_ONLY", None);
+        let b = lens_system("historical_decision_researcher", "要不要辞职创业", "DUAL_LENS_ONLY", None);
+        assert_ne!(a, b, "两个镜鉴角色的方法必须不同");
+        assert!(a.contains("mao-selected-works-skill") || a.contains("kangarooking"));
+        assert!(b.contains("shiji-tongjian-decisions"));
+    }
+
+    #[test]
+    fn seed_prompts_forbid_role_play() {
+        for s in SEEDS.iter().filter(|s| is_lens_role(s.id)) {
+            assert!(!s.prompt.contains("我是毛泽东"), "{} 不得角色扮演", s.id);
+            assert!(s.prompt.contains("不是毛泽东本人") || s.prompt.contains("不临时编造"));
+        }
+    }
 }

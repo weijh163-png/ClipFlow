@@ -11,7 +11,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-pub const SCHEMA_VERSION: i64 = 2;
+/// V4（2026-10-26）：双镜鉴、开源 Skill 注册表、无阻断输出留痕、决策模式。
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub fn db_path() -> PathBuf {
     crate::ai_db::app_data_dir().join("decision_council.db")
@@ -41,7 +42,9 @@ pub fn open() -> Result<Connection, String> {
 
 /// 事务化、幂等的迁移。外键关掉是刻意的：历史记录删除会话后仍需保留审计线索，
 /// 关联完整性由应用层显式维护，不依赖级联删除造成静默数据丢失。
-pub(crate) fn migrate(conn: &Connection) -> Result<(), String> {
+///
+/// 对外公开是为了让集成测试能在内存库上复现真实库的表结构。
+pub fn migrate(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         r#"
 CREATE TABLE IF NOT EXISTS dc_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -172,6 +175,49 @@ CREATE TABLE IF NOT EXISTS dc_claim_evidence (
   PRIMARY KEY (claim_id, evidence_id)
 );
 
+-- V6.1：claim→evidence 映射的完整取证字段（原文摘录、定位、来源时间、
+-- 获取时间、支持/反对关系、核验方式）。旧的两列关联保留不动，只加列。
+CREATE TABLE IF NOT EXISTS dc_claim_evidence_detail (
+  claim_id TEXT NOT NULL,
+  evidence_id TEXT NOT NULL,
+  excerpt TEXT NOT NULL DEFAULT '',
+  locator TEXT NOT NULL DEFAULT '',
+  source_date TEXT NOT NULL DEFAULT '',
+  accessed_at TEXT NOT NULL DEFAULT '',
+  relation TEXT NOT NULL DEFAULT 'SUPPORTS',
+  verification TEXT NOT NULL DEFAULT 'UNVERIFIED',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (claim_id, evidence_id)
+);
+
+-- V6.1：外发预览与确认留痕。每次真正把内容交给免费模型前必须落一条，
+-- 记录实际摘录条数、脱敏后字符数、提供商与模型，供事后核对。
+CREATE TABLE IF NOT EXISTS dc_outbound_previews (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  excerpt_count INTEGER NOT NULL,
+  redacted_chars INTEGER NOT NULL,
+  total_chars INTEGER NOT NULL,
+  redaction_note TEXT NOT NULL,
+  confirmed INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_outbound_session ON dc_outbound_previews(session_id);
+
+-- V6.1：决策质量闸门结果（可逐条复核）。hard blocker 会让报告落到 DRAFT_FLAGGED。
+CREATE TABLE IF NOT EXISTS dc_quality_gates (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  report_id TEXT NOT NULL,
+  result TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_gate_session ON dc_quality_gates(session_id);
+
 CREATE TABLE IF NOT EXISTS dc_disputes (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -279,6 +325,41 @@ CREATE TABLE IF NOT EXISTS dc_eval_results (
             .map_err(|e| format!("新增分析角度列失败：{e}"))?;
     }
 
+    // V6.1：证据补两个政策/税法/价格必需字段——适用对象与生效日期。
+    // 「2024 年增值税加计抵减」这类结论没有生效日期与适用范围就是不可用的。
+    for (column, ddl) in [
+        ("effective_date", "ALTER TABLE dc_evidence ADD COLUMN effective_date TEXT"),
+        ("applies_to", "ALTER TABLE dc_evidence ADD COLUMN applies_to TEXT"),
+        ("provider_name", "ALTER TABLE dc_evidence ADD COLUMN provider_name TEXT"),
+    ] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('dc_evidence') WHERE name=?1",
+                [column],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            conn.execute(ddl, []).map_err(|e| format!("新增证据列 {column} 失败：{e}"))?;
+        }
+    }
+
+    // V6.1 P0-2/P0-3：本场会议的**实测可用端点名单**。
+    // 存在会话里而不是只放在内存里，是为了让检查点恢复后的阶段
+    // 仍然使用同一批实测通过的端点（否则恢复后会退回公共目录，
+    // 重新撞上 403/429 端点）。
+    let has_roster: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('dc_sessions') WHERE name='model_roster'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_roster == 0 {
+        conn.execute("ALTER TABLE dc_sessions ADD COLUMN model_roster TEXT", [])
+            .map_err(|e| format!("新增模型名单列失败：{e}"))?;
+    }
+
     let current: Option<String> = conn
         .query_row("SELECT value FROM dc_meta WHERE key='schema_version'", [], |r| r.get(0))
         .optional()
@@ -291,6 +372,16 @@ CREATE TABLE IF NOT EXISTS dc_eval_results (
         )
         .map_err(|e| format!("写入架构版本失败：{e}"))?;
     }
+
+    // 历史抉择镜鉴的 `dc_hist_*` 表由技能模块自建（独立版本号，便于单独回滚）。
+    // 这里顺带迁移一次，保证任何走主库迁移的连接都能直接读到历史案例卡；
+    // `history_lens::store::open()` 也会迁移，双保险且完全幂等。
+    super::history_lens::store::migrate(conn)?;
+
+    // V4：双镜鉴与开源 Skill 适配层。
+    // 同样完全幂等，且与历史镜鉴的独立版本号互不影响。
+    super::dual_lens::migrate(conn)?;
+
     Ok(())
 }
 

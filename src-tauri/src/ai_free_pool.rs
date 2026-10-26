@@ -52,6 +52,11 @@ pub struct Entry {
     /// V5.1 §3.3：L2 逐场景完成标记，额度恢复后从下一个未完成场景继续。
     #[serde(default)]
     pub l2_done_cases: Vec<String>,
+    /// V5.1 §3.3：逐场景得分（TP/FP/FN）。
+    /// 只记"场景名"会让续测后的总分只覆盖重跑的那几个场景，阈值会失真；
+    /// 因此按场景持久化得分，续测时与新场景合并统计。
+    #[serde(default)]
+    pub l2_case_scores: Vec<CaseScore>,
     /// V5.1 §3.2：盲测是否完整跑完（用于区分 n/a 与真正的 0 分）。
     #[serde(default)]
     pub l2_evaluated: bool,
@@ -91,6 +96,7 @@ impl Entry {
             precision: None,
             recall: None,
             l2_done_cases: vec![],
+            l2_case_scores: vec![],
             l2_evaluated: false,
             hard_fail_cases: vec![],
             fp_cases: vec![],
@@ -674,12 +680,29 @@ pub struct BlindScore {
     pub precision: Option<f64>,
     pub recall: Option<f64>,
     pub evaluated: bool,
+    /// 真阳性组数（命中真值）。
+    pub tp: usize,
+    /// 假阳性组数（多报）。
+    pub fp: usize,
+    /// 假阴性组数（漏报）。
+    pub fn_count: usize,
     pub done_cases: Vec<String>,
+    /// 逐场景得分（用于断点续测时合并统计）。
+    pub case_scores: Vec<CaseScore>,
     pub fp_cases: Vec<String>,
     pub hard_fail_cases: Vec<String>,
     /// 中断原因（限流/网络）。`Some` 表示未跑完，需要后续续测。
     pub interrupted_by: Option<String>,
     pub detail: String,
+}
+
+/// 单个场景的计分结果（V5.1 §3.3：断点续测时按场景合并，避免总分失真）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaseScore {
+    pub name: String,
+    pub tp: usize,
+    pub fp: usize,
+    pub fn_count: usize,
 }
 
 /// L2 单场景最大退避次数。免费配额有限，宁可中断续测，不做无上限重试（§3.3）。
@@ -696,27 +719,38 @@ fn backoff_secs(attempt: u32, retry_after: Option<u64>) -> u64 {
 }
 
 /// L2 盲测：逐场景真实调用候选模型并计分。
-/// `skip` 里是上次已完成的场景名（V5.1 §3.3 断点续测）；
+/// `previous` 是上次已完成的逐场景得分（V5.1 §3.3 断点续测）：
+/// 已完成的场景直接复用其得分（总分不因续测而失真），只补未完成的场景。
 /// 遇到不值得重试的失败会带着已完成场景返回，由调用方落库后续测。
 pub async fn blind_test(
     config: &crate::deepseek_client::AIConfig,
     model: &str,
     progress: &(dyn Fn(&str) + Sync),
-    skip: &[String],
+    previous: &[CaseScore],
 ) -> BlindScore {
     let (mut tp, mut fp, mut fns) = (0usize, 0usize, 0usize);
     let mut fp_cases = vec![];
     let mut hard_fail_cases = vec![];
-    let mut done_cases: Vec<String> = skip.to_vec();
+    let mut done_cases: Vec<String> = vec![];
+    let mut case_scores: Vec<CaseScore> = vec![];
     let mut lines = vec![];
     let mut interrupted_by: Option<String> = None;
     for case in blind_cases() {
-        if done_cases.iter().any(|c| c == case.name) {
+        if let Some(prev) = previous.iter().find(|c| c.name == case.name) {
+            // 复用上次该场景的得分：续测后的总分覆盖全部场景，而不是只有重跑的那几个。
+            tp += prev.tp;
+            fp += prev.fp;
+            fns += prev.fn_count;
+            case_scores.push(prev.clone());
+            done_cases.push(case.name.to_string());
             lines.push(format!("{}: 复用上次已完成结果", case.name));
             continue;
         }
         progress(&format!("合成盲测 {model} · {}", case.name));
         let mut attempt: u32 = 0;
+        // 中断原因必须保留 HTTP 状态与文案：否则无法区分日额度用尽/分钟限流/供应商限流，
+        // 冷却时长与状态落库都会算错（V5.1 §3.2）。
+        let mut last_error: Option<String> = None;
         let outcome = loop {
             match crate::ai_provider::chat_single(config, model, blind_prompt(&case), 90).await {
                 Ok((value, _)) => {
@@ -726,6 +760,7 @@ pub async fn blind_test(
                 Err(failure) => {
                     let kind = classify_throttle(&failure.message);
                     if !failure.retryable() || !kind.worth_retrying() || attempt >= MAX_L2_RETRIES {
+                        last_error = Some(failure.message);
                         break None;
                     }
                     let delay = backoff_secs(attempt, failure.retry_after);
@@ -742,7 +777,10 @@ pub async fn blind_test(
         };
         let Some(parsed) = outcome else {
             // 中断：保留已完成场景，不算分、不判负。
-            interrupted_by = Some(format!("{} 未完成", case.name));
+            interrupted_by = Some(match last_error {
+                Some(error) => format!("{}：{error}", case.name),
+                None => format!("{} 未完成", case.name),
+            });
             lines.push(format!("{}: 中断，未计分", case.name));
             break;
         };
@@ -751,6 +789,7 @@ pub async fn blind_test(
                 // 输出结构缺陷：硬违例一票否决，且该场景记为已完成（已取得确定结论）。
                 hard_fail_cases.push(format!("{}：{structure_error}", case.name));
                 fp_cases.push(case.name.to_string());
+                case_scores.push(CaseScore { name: case.name.to_string(), tp: 0, fp: 1, fn_count: 0 });
                 lines.push(format!("{}: 输出结构不合规（{structure_error}）", case.name));
                 done_cases.push(case.name.to_string());
             }
@@ -768,6 +807,7 @@ pub async fn blind_test(
                 }
                 lines.push(format!("{}: 命中{hit} 多报{extra} 漏报{missed}{}", case.name,
                     if hard_len == 0 { String::new() } else { format!(" 硬违例{hard_len}") }));
+                case_scores.push(CaseScore { name: case.name.to_string(), tp: hit, fp: extra, fn_count: missed });
                 done_cases.push(case.name.to_string());
             }
         }
@@ -781,7 +821,7 @@ pub async fn blind_test(
     } else {
         (None, None)
     };
-    BlindScore { precision, recall, evaluated, done_cases, fp_cases, hard_fail_cases, interrupted_by, detail: lines.join("；") }
+    BlindScore { precision, recall, evaluated, tp, fp, fn_count: fns, done_cases, case_scores, fp_cases, hard_fail_cases, interrupted_by, detail: lines.join("；") }
 }
 
 /// 完整资格流程：L1 → L2 → 判定 → 落库。
@@ -794,9 +834,11 @@ pub async fn qualify(
     previous: Option<&Entry>,
 ) -> Entry {
     let mut entry = Entry::new(model, "discovery");
-    // 断点续测：沿用上次已完成场景与判定版本，测试集/提示/计分规则未变才复用。
+    // 断点续测：沿用上次已完成场景的逐场景得分与判定版本，
+    // 测试集/提示/计分规则未变才复用（否则旧结论作废，从头重测）。
     if let Some(prev) = previous {
-        if prev.qualification_version == QUALIFICATION_VERSION || prev.l2_done_cases.is_empty() {
+        if prev.qualification_version == QUALIFICATION_VERSION || prev.l2_case_scores.is_empty() {
+            entry.l2_case_scores = prev.l2_case_scores.clone();
             entry.l2_done_cases = prev.l2_done_cases.clone();
         }
     }
@@ -819,8 +861,9 @@ pub async fn qualify(
         }
     }
     entry.state = QUALIFYING.into();
-    let score = blind_test(config, model, progress, &entry.l2_done_cases).await;
-    entry.l2_done_cases = score.done_cases;
+    let score = blind_test(config, model, progress, &entry.l2_case_scores).await;
+    entry.l2_done_cases = score.done_cases.clone();
+    entry.l2_case_scores = score.case_scores.clone();
     entry.hard_fail_cases = score.hard_fail_cases.clone();
     if let Some(reason) = score.interrupted_by {
         // V5.1 §3.2：限流/故障中断 → INCOMPLETE，保留已完成场景，不算分。
@@ -906,9 +949,10 @@ pub async fn refresh(
         tested.push(json!({
             "model_id":entry.model_id,"state":entry.state,
             "precision":entry.precision_label(),"recall":entry.recall_label(),
-            "evaluated":entry.l2_evaluated,"done_cases":entry.l2_done_cases,
-            "hard_fail_cases":entry.hard_fail_cases,
-            "note":entry.note,"last_error":entry.last_error
+                "evaluated":entry.l2_evaluated,"done_cases":entry.l2_done_cases,
+                "case_scores":entry.l2_case_scores,
+                "hard_fail_cases":entry.hard_fail_cases,
+                "note":entry.note,"last_error":entry.last_error
         }));
         progress(&format!("候选 {model} 结论：{}", entry.state));
     }
@@ -943,6 +987,7 @@ pub fn snapshot(conn: &Connection) -> Result<Value, String> {
                 "recall": e.recall_label(),
                 "evaluated": e.l2_evaluated,
                 "done_cases": e.l2_done_cases,
+                "case_scores": e.l2_case_scores,
                 "hard_fail_cases": e.hard_fail_cases,
                 "fp_cases": e.fp_cases,
                 "p50_ms": e.p50_ms,
@@ -1333,5 +1378,363 @@ mod tests {
         // 真正跑完的 0 分要显示 0.000，且不可用
         assert_eq!(e.precision_label(), "0.000");
         assert!(!e.usable(), "0 分不可用");
+    }
+}
+
+// ═══════════════════════════════════════════════════════
+//  V5.1 §3.2 / §3.3 / §6.6：L2 盲测的 mock 端到端
+//  （429 中断、逐场景续测、重复运行的 TP/FP/FN 波动）
+// ═══════════════════════════════════════════════════════
+#[cfg(test)]
+mod blind_pipeline_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// mock 端点对某个场景的响应策略。
+    #[derive(Clone)]
+    enum Reply {
+        /// 正常返回该场景的答案。
+        Answer(String),
+        /// 返回指定 HTTP 状态码的失败。`message` 决定被分类成哪种限流；
+        /// `retry_after` 会真正写进 `Retry-After` 响应头，由客户端读取后决定退避。
+        Fail { status: u16, message: String, retry_after: Option<u64> },
+    }
+
+    /// 可编排的 mock 端点：按请求体里的场景标记路由，而不是按到达顺序。
+    /// 这样 429 之后的重试仍然命中同一个场景，不会串到别的场景上。
+    struct Script {
+        /// 场景标记（出现在请求体里的特征子串）→ 响应策略。
+        routes: Mutex<HashMap<&'static str, Reply>>,
+        /// 已收到的请求次数。
+        hits: AtomicUsize,
+        /// 服务端线程停止标志（避免测试结束时等待满 60 秒）。
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Script {
+        fn new() -> Arc<Script> {
+            Arc::new(Script {
+                routes: Mutex::new(HashMap::new()),
+                hits: AtomicUsize::new(0),
+                stop: Arc::new(AtomicBool::new(false)),
+            })
+        }
+
+        fn route(self: &Arc<Self>, marker: &'static str, reply: Reply) {
+            self.routes.lock().unwrap().insert(marker, reply);
+        }
+
+        /// 启动本地 mock 服务，返回 base_url 与后台线程句柄。
+        fn start(self: &Arc<Self>) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let script = self.clone();
+            let handle = std::thread::spawn(move || {
+                listener.set_nonblocking(true).expect("nonblocking");
+                while !script.stop.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).expect("blocking");
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+                    let body = read_http_body(&mut stream);
+                    script.hits.fetch_add(1, Ordering::SeqCst);
+                    // 按请求体里的场景标记路由。
+                    let routes = script.routes.lock().unwrap();
+                    let hit = routes.iter().find(|(marker, _)| body.contains(**marker)).map(|(_, r)| r.clone());
+                    drop(routes);
+                    let (status, retry_after, payload) = match hit {
+                        Some(Reply::Answer(content)) => (
+                            200u16,
+                            None,
+                            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":content}}]}).to_string(),
+                        ),
+                        Some(Reply::Fail { status, message, retry_after }) => {
+                            (status, retry_after, json!({"error":{"message":message}}).to_string())
+                        }
+                        None => (500u16, None, json!({"error":{"message":"未编排的场景"}}).to_string()),
+                    };
+                    let reason = match status {
+                        200 => "OK",
+                        429 => "Too Many Requests",
+                        403 => "Forbidden",
+                        503 => "Service Unavailable",
+                        _ => "Error",
+                    };
+                    let mut head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                        payload.len()
+                    );
+                    if let Some(secs) = retry_after {
+                        head.push_str(&format!("Retry-After: {secs}\r\n"));
+                    }
+                    head.push_str("Connection: close\r\n\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(payload.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://127.0.0.1:{port}"), handle)
+        }
+    }
+
+    /// 读完整 HTTP 请求体：按 Content-Length 读满，避免只读到首包就误判场景。
+    fn read_http_body(stream: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut head_end = None;
+        let mut content_length = 0usize;
+        loop {
+            let Ok(n) = stream.read(&mut chunk) else { break };
+            if n == 0 { break; }
+            raw.extend_from_slice(&chunk[..n]);
+            if head_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    head_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]).to_lowercase();
+                    content_length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                }
+            }
+            if let Some(end) = head_end {
+                if raw.len() >= end + content_length { break; }
+            }
+        }
+        let start = head_end.unwrap_or(raw.len());
+        String::from_utf8_lossy(&raw[start.min(raw.len())..]).to_string()
+    }
+
+    fn config_for(base: &str) -> crate::deepseek_client::AIConfig {
+        crate::deepseek_client::AIConfig {
+            provider: "openrouter".into(),
+            api_key: "synthetic-no-secret".into(),
+            base_url: base.into(),
+            model: crate::ai_provider::DEFAULT_FREE_MODEL.into(),
+        }
+    }
+
+    /// 每个场景在请求体里的唯一标记（取自该场景的账簿首行日期，避免依赖请求顺序）。
+    fn marker_of(case: &Case) -> &'static str {
+        let book = case.book.as_array().and_then(|rows| rows.first()).and_then(|r| r["date"].as_str()).unwrap_or("");
+        match book {
+            "2026-03-05" => "2026-03-05",
+            "2026-04-10" => "2026-04-10",
+            "2026-05-08" => "2026-05-08",
+            "2026-06-03" => "2026-06-03",
+            "2026-02-26" => "2026-02-26",
+            "2026-07-16" => "2026-07-16",
+            "2026-08-01" => "2026-08-01",
+            other => panic!("未知场景日期 {other}"),
+        }
+    }
+
+    /// 每个场景的正确回答（真值即预期组）。
+    fn answer_of(case: &Case) -> String {
+        let groups: Vec<Value> = case
+            .truth
+            .iter()
+            .map(|(b, k)| json!({"book_ids": b, "bank_ids": k, "reason": "金额与主体一致"}))
+            .collect();
+        json!({"groups": groups}).to_string()
+    }
+
+    /// 全部场景都正常返回正确答案。
+    fn perfect_script() -> Arc<Script> {
+        let script = Script::new();
+        for case in blind_cases() {
+            script.route(marker_of(&case), Reply::Answer(answer_of(&case)));
+        }
+        script
+    }
+
+    /// 真值组总数：C1/C2/C3/C5 各 1 组，C4 为 2 组，C6/C7 无真值 → 共 6 组。
+    const TRUTH_GROUPS: usize = 6;
+
+    #[tokio::test]
+    async fn blind_test_scores_correctly_when_all_cases_answer() {
+        let script = perfect_script();
+        let (base, handle) = script.start();
+        let score = blind_test(&config_for(&base), "vendor/x:free", &|_| {}, &[]).await;
+        script.stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(score.evaluated, "全部场景完成后应标记为已评测");
+        assert_eq!(score.precision, Some(1.0));
+        assert_eq!(score.recall, Some(1.0));
+        assert_eq!(score.tp, TRUTH_GROUPS);
+        assert_eq!(score.fp, 0);
+        assert_eq!(score.fn_count, 0);
+        assert!(score.hard_fail_cases.is_empty(), "正确答案不应有硬违例：{:?}", score.hard_fail_cases);
+        assert_eq!(score.done_cases.len(), blind_cases().len());
+        assert_eq!(score.case_scores.len(), blind_cases().len());
+        assert!(score.interrupted_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn blind_test_stops_at_429_and_keeps_finished_cases_for_resume() {
+        // 第 3 个场景起持续 429：前两个场景的结果必须保留，后续场景不再请求。
+        let script = perfect_script();
+        let cases = blind_cases();
+        let c3 = cases.iter().find(|c| c.name == "C3_two_bank_one_book").unwrap();
+        script.route(
+            marker_of(c3),
+            Reply::Fail { status: 429, message: "rate limit exceeded".into(), retry_after: Some(0) },
+        );
+        let (base, handle) = script.start();
+        let score = blind_test(&config_for(&base), "vendor/x:free", &|_| {}, &[]).await;
+        script.stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(!score.evaluated, "被 429 打断不得标记为已评测");
+        assert_eq!(score.precision, None, "未跑完必须是 n/a，不能是 0 分");
+        assert_eq!(score.recall, None);
+        assert!(score.interrupted_by.is_some(), "必须记录中断原因");
+        assert!(
+            score.interrupted_by.as_deref().unwrap_or("").contains("429"),
+            "中断原因必须保留 HTTP 状态：{:?}",
+            score.interrupted_by
+        );
+        assert_eq!(score.done_cases.len(), 2, "已完成场景必须保留：{:?}", score.done_cases);
+        assert_eq!(score.case_scores.len(), 2, "逐场景得分必须保留：{:?}", score.case_scores);
+        assert_eq!(score.tp, 2, "已完成场景的命中数必须保留");
+    }
+
+    #[tokio::test]
+    async fn blind_test_resumes_from_the_next_unfinished_case() {
+        // 已完成前两个场景，续测时从第三个开始：请求数应等于剩余场景数。
+        let script = perfect_script();
+        let (base, handle) = script.start();
+        let previous = vec![
+            CaseScore { name: "C1_one_to_one".into(), tp: 1, fp: 0, fn_count: 0 },
+            CaseScore { name: "C2_one_bank_two_book".into(), tp: 1, fp: 0, fn_count: 0 },
+        ];
+        let score = blind_test(&config_for(&base), "vendor/x:free", &|_| {}, &previous).await;
+        script.stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(score.evaluated);
+        assert_eq!(score.done_cases.len(), blind_cases().len());
+        // 续测后总分必须覆盖全部 7 个场景，而不是只有重跑的那 5 个。
+        assert_eq!(score.tp, TRUTH_GROUPS, "续测后 TP 应为全部场景命中数之和：{}", score.tp);
+        assert_eq!(score.precision, Some(1.0));
+        assert_eq!(score.recall, Some(1.0));
+        assert_eq!(script.hits.load(Ordering::SeqCst), 5, "续测只应请求剩余 5 个场景");
+    }
+
+    #[tokio::test]
+    async fn blind_test_does_not_retry_a_daily_quota_exhaustion() {
+        // 日额度用尽：一次 429 之后立刻停止，不做退避重试。
+        let script = Script::new();
+        for case in blind_cases() {
+            script.route(
+                marker_of(&case),
+                Reply::Fail { status: 429, message: "daily free quota exhausted".into(), retry_after: None },
+            );
+        }
+        let (base, handle) = script.start();
+        let started = std::time::Instant::now();
+        let score = blind_test(&config_for(&base), "vendor/x:free", &|_| {}, &[]).await;
+        let elapsed = started.elapsed();
+        script.stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(!score.evaluated);
+        assert_eq!(score.precision, None);
+        assert_eq!(script.hits.load(Ordering::SeqCst), 1, "日额度用尽不应反复重试");
+        assert!(elapsed.as_secs() < 30, "不应长时间退避：{elapsed:?}");
+        // 日额度用尽必须能被识别出来，不能与分钟限流混淆。
+        let reason = score.interrupted_by.unwrap_or_default();
+        assert_eq!(classify_throttle(&reason), Throttle::DailyQuota, "中断原因分类错误：{reason}");
+    }
+
+    #[tokio::test]
+    async fn blind_test_does_not_bypass_account_guardrail() {
+        // 403 账户策略：不得绕开、不得重试，直接中断并退役。
+        let script = Script::new();
+        for case in blind_cases() {
+            script.route(
+                marker_of(&case),
+                Reply::Fail { status: 403, message: "not available on agentic harnesses".into(), retry_after: None },
+            );
+        }
+        let (base, handle) = script.start();
+        let score = blind_test(&config_for(&base), "vendor/x:free", &|_| {}, &[]).await;
+        script.stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(!score.evaluated);
+        assert_eq!(score.precision, None);
+        assert_eq!(script.hits.load(Ordering::SeqCst), 1, "账户策略拦截不得反复重试");
+        let reason = score.interrupted_by.unwrap_or_default();
+        assert_eq!(classify_throttle(&reason), Throttle::Guardrail, "中断原因分类错误：{reason}");
+        let (state, _) = after_blind_interrupt(&reason);
+        assert_eq!(state, RETIRED, "账户策略应退役而不是继续消耗额度");
+    }
+
+    #[tokio::test]
+    async fn minute_throttle_is_retried_with_bounded_backoff_then_interrupted() {
+        // 分钟限流：允许有上限的退避重试；用尽后中断，仍保留已完成场景。
+        let script = perfect_script();
+        let cases = blind_cases();
+        let c3 = cases.iter().find(|c| c.name == "C3_two_bank_one_book").unwrap();
+        script.route(
+            marker_of(c3),
+            Reply::Fail { status: 429, message: "rate limit exceeded".into(), retry_after: Some(0) },
+        );
+        let (base, handle) = script.start();
+        let score = blind_test(&config_for(&base), "vendor/x:free", &|_| {}, &[]).await;
+        script.stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(!score.evaluated);
+        assert_eq!(score.precision, None);
+        assert_eq!(score.done_cases.len(), 2);
+        // C1/C2 各 1 次，C3 为 1 次首发 + MAX_L2_RETRIES 次退避重试。
+        assert_eq!(
+            script.hits.load(Ordering::SeqCst),
+            2 + 1 + MAX_L2_RETRIES as usize,
+            "分钟限流应只做有上限的重试"
+        );
+        let reason = score.interrupted_by.unwrap_or_default();
+        assert_eq!(classify_throttle(&reason), Throttle::MinuteThrottle, "中断原因分类错误：{reason}");
+    }
+
+    #[tokio::test]
+    async fn repeated_runs_of_the_same_standard_answers_produce_identical_scores() {
+        // V5.1 §6.6：同一标准答案重复 3 次，TP/FP/FN 与请求数必须完全一致；
+        // 耗时属于环境噪声，只统计波动范围，不参与一致性断言。
+        let mut scores = vec![];
+        let mut latencies = vec![];
+        for _ in 0..3 {
+            let script = perfect_script();
+            let (base, handle) = script.start();
+            let started = std::time::Instant::now();
+            let score = blind_test(&config_for(&base), "vendor/x:free", &|_| {}, &[]).await;
+            latencies.push(started.elapsed().as_millis() as u64);
+            script.stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            scores.push((
+                score.tp,
+                score.fp,
+                score.fn_count,
+                score.precision,
+                score.recall,
+                script.hits.load(Ordering::SeqCst),
+            ));
+        }
+        assert_eq!(scores[0], scores[1]);
+        assert_eq!(scores[1], scores[2]);
+        assert_eq!(scores[0].0, TRUTH_GROUPS, "真值组应全部命中");
+        assert_eq!(scores[0].1, 0);
+        assert_eq!(scores[0].2, 0);
+        assert_eq!(scores[0].5, 7, "每个场景各请求一次");
+        let min = *latencies.iter().min().unwrap();
+        let max = *latencies.iter().max().unwrap();
+        println!(
+            "3 次运行结果 (tp, fp, fn, precision, recall, 请求数): {:?}；耗时 {min}~{max} ms（波动 {} ms）",
+            scores[0],
+            max - min
+        );
     }
 }

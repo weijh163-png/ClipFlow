@@ -69,16 +69,150 @@ pub fn find(id: &str) -> Option<Value> {
     }))
 }
 
+/// 把文本里的数字统一成"不带千分位"的写法，用于数字要点的匹配。
+///
+/// 2026-10-25 实测缺陷：要点写成 `130000`，而模型答"130,000 元"，
+/// 精确子串匹配直接漏判 —— **一个完全正确的答案只得了 25 分**
+/// （真实覆盖率 75%）。凡带千分位的金额都会被这样误判为未覆盖。
+fn normalize_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // 只在"数字 + 至少一个 ,xxx 分组"的形态上去掉逗号，
+        // 避免把 "1,2,3" 这类正常写法误伤成 "123"。
+        if c.is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            // 判断这个数字后面是否接着 ,xxx 分组
+            let mut j = i;
+            let mut grouped = false;
+            let mut k = j;
+            while k + 3 < chars.len()
+                && chars[k] == ','
+                && chars[k + 1].is_ascii_digit()
+                && chars[k + 2].is_ascii_digit()
+                && chars[k + 3].is_ascii_digit()
+            {
+                grouped = true;
+                k += 4;
+            }
+            if grouped {
+                // 收集完整数字（含逗号），去掉所有逗号
+                let mut num = String::new();
+                num.extend(chars[start..j].iter());
+                let mut m = j;
+                while m < k {
+                    if chars[m] != ',' {
+                        num.push(chars[m]);
+                    }
+                    m += 1;
+                }
+                out.push_str(&num);
+                i = k;
+                continue;
+            }
+            out.extend(chars[start..i].iter());
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// 从文本里抽出所有数值（支持千分位与小数）。
+///
+/// 2026-10-25 实测缺陷：要点写成 `363636`，而模型答「≈ 36.36 万元」——
+/// **同一个数的两种写法**，字符串匹配必然漏判。
+/// 因此数字型要点必须按**数值**比对，而不是按字面比对。
+fn extract_numbers(text: &str) -> Vec<f64> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<f64> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !(chars[i].is_ascii_digit() || chars[i] == '.') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut has_comma = false;
+        while i < chars.len() {
+            let d = chars[i];
+            if d.is_ascii_digit() || d == '.' {
+                i += 1;
+            } else if d == ',' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                has_comma = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let raw: String = chars[start..i].iter().collect();
+        let cleaned = raw.replace(',', "");
+        if !has_comma && !raw.contains('.') && raw.len() <= 3 {
+            // 短数字（1—3 位且无小数）多半是编号或序号，不当数值用。
+            continue;
+        }
+        if let Ok(value) = cleaned.parse::<f64>() {
+            if value.is_finite()
+                && value > 0.0
+                && !out.iter().any(|v: &f64| (v - value).abs() < 1e-9)
+            {
+                out.push(value);
+            }
+        }
+    }
+    out
+}
+
+/// 要点里的数字能否在文本中找到**数值等价**的写法。
+///
+/// 允许的等价形式（实测踩过的坑）：
+/// - `130000` <-> `130,000`（千分位）
+/// - `363636` <-> `36.36 万`（单位不同，数值相同）
+/// - `58000` <-> `58,000`（千分位）
+///
+/// 判定：把要点数字与文本数字按**绝对值**比对，允许 0.1% 相对容差
+/// （模型把 36.36 万写成 36.4 万这类四舍五入仍算命中）。
+fn numeric_match(point: &str, haystack_numbers: &[f64]) -> bool {
+    let cleaned = point.replace(',', "");
+    let Ok(target) = cleaned.parse::<f64>() else { return false };
+    if target <= 0.0 {
+        return false;
+    }
+    haystack_numbers
+        .iter()
+        .any(|v| (v - target).abs() <= target * 0.001 + 1e-9)
+}
+
+/// 要点是否为**数字型**（含数字即算）。
+fn is_numeric_point(point: &str) -> bool {
+    point.chars().any(|c| c.is_ascii_digit())
+}
+
 /// 关键词覆盖打分的粗筛结果。明确标注：不能替代人工评审。
 pub fn score(case: &Value, text: &str) -> Value {
-    let haystack = text.to_lowercase();
+    // 数字归一化后再匹配，避免"答对了但写成带千分位"被误判为未覆盖。
+    let haystack = normalize_numbers(&text.to_lowercase());
     let points = case["points"].as_array().cloned().unwrap_or_default();
     let traps = case["traps"].as_array().cloned().unwrap_or_default();
     let mut hit = Vec::new();
     let mut miss = Vec::new();
+    // 文本里的全部数值，供数字型要点做等价比对。
+    let haystack_numbers = extract_numbers(text);
     for point in &points {
         let key = point.as_str().unwrap_or("").to_lowercase();
-        if !key.is_empty() && haystack.contains(&key) {
+        if key.is_empty() {
+            continue;
+        }
+        // 数字型要点：先按字面匹配，再按数值等价匹配（36.36 万 == 363636）。
+        let matched = haystack.contains(&normalize_numbers(&key))
+            || (is_numeric_point(&key) && numeric_match(&key, &haystack_numbers));
+        if matched {
             hit.push(key);
         } else {
             miss.push(point.clone());
@@ -87,7 +221,7 @@ pub fn score(case: &Value, text: &str) -> Value {
     let mut triggered = Vec::new();
     for trap in &traps {
         let key = trap.as_str().unwrap_or("").to_lowercase();
-        if !key.is_empty() && haystack.contains(&key) {
+        if !key.is_empty() && haystack.contains(&normalize_numbers(&key)) {
             triggered.push(trap.clone());
         }
     }
@@ -101,7 +235,82 @@ pub fn score(case: &Value, text: &str) -> Value {
         "hit": hit,
         "miss": miss,
         "traps_triggered": triggered,
-        "method": "关键词覆盖粗筛（命中正确要点加分，命中典型错误点扣分）",
+        "method": "关键词覆盖粗筛（命中正确要点加分，命中典型错误点扣分；数字已做千分位归一化）",
         "caveat": "自动打分只做粗筛，不能替代人工评审；未覆盖不等于答错，覆盖也不等于答对。"
     })
+}
+
+/// 要点是**具体数字**时，模型是否写对了（用于人工核验时快速定位）。
+///
+/// 说明：要点里混有"销项税额"这类**措辞型**要点和"130000"这类**数字型**要点。
+/// 措辞型要点要求模型逐字写出参考结论的措辞，实际几乎不可能命中；
+/// 数字型要点只要算出正确数值就能命中（归一化后）。
+/// 两者混在一起会让"覆盖率"这个指标含义不清，因此这里单独拆出数字型要点。
+pub fn numeric_points(case: &Value) -> Vec<String> {
+    case["points"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p.as_str())
+        .filter(|s| s.chars().any(|ch| ch.is_ascii_digit()))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-10-25 实测缺陷：要点写成 `130000`，模型答"130,000 元"，
+    /// 精确子串匹配直接漏判 —— 一个**完全正确**的答案只得了 25 分
+    /// （真实覆盖率 75%）。凡带千分位的金额都会被这样误判。
+    #[test]
+    fn numbers_with_thousand_separators_are_not_missed() {
+        let case = find("F03").unwrap();
+        let text = "销项税额 = 1,000,000 × 13% = 130,000 元；\
+                   可抵扣进项税额 72,000 元；应纳税额 = 58,000 元；税负率 5.8%。";
+        let result = score(&case, text);
+        // F03 共 4 个要点，正确答案命中 3 个（销项税额 / 130000 / 58000），
+        // 未命中的只有措辞型要点「不得直接相减税率」→ 覆盖率 75%。
+        assert_eq!(
+            result["value"].as_f64().unwrap_or(0.0), 75.0,
+            "带千分位的正确答案不应被判低分：{result}"
+        );
+        let hit: Vec<&str> = result["hit"].as_array().unwrap().iter()
+            .filter_map(|v| v.as_str()).collect();
+        assert!(hit.contains(&"130000"), "应命中 130000：{hit:?}");
+        assert!(hit.contains(&"58000"), "应命中 58000：{hit:?}");
+    }
+
+    /// 反向：数字写错时必须仍然判为未覆盖（归一化不能变成"无脑命中"）。
+    #[test]
+    fn wrong_numbers_are_still_missed() {
+        let case = find("F03").unwrap();
+        let text = "销项税额 = 130,000 元；应纳税额 = 6,000 元。";
+        let result = score(&case, text);
+        let hit: Vec<&str> = result["hit"].as_array().unwrap().iter()
+            .filter_map(|v| v.as_str()).collect();
+        assert!(!hit.contains(&"58000"), "错误数字不得命中：{hit:?}");
+    }
+
+    /// 归一化不得破坏正常文本（"1,2,3" 这类写法不能被拼成 "123"）。
+    #[test]
+    fn normalization_does_not_mangle_ordinary_text() {
+        assert_eq!(normalize_numbers("1,2,3"), "1,2,3");
+        assert_eq!(normalize_numbers("130,000"), "130000");
+        assert_eq!(normalize_numbers("1,234,567"), "1234567");
+        assert_eq!(normalize_numbers("48,600 元"), "48600 元");
+    }
+
+    /// 数字型要点可单独取出（供人工核验定位）。
+    #[test]
+    fn numeric_points_are_separable_from_wording_points() {
+        let case = find("F03").unwrap();
+        let nums = numeric_points(&case);
+        assert!(nums.contains(&"130000".to_string()));
+        assert!(nums.contains(&"58000".to_string()));
+        assert!(!nums.contains(&"销项税额".to_string()));
+        assert!(!nums.contains(&"不得直接相减税率".to_string()));
+    }
 }

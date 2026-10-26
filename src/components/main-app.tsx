@@ -323,7 +323,7 @@ export default function MainApp() {
                   <p className="text-xs text-muted-foreground px-4 pt-3 pb-1.5">AI 效率工具</p>
                   <div className="divide-y divide-border/20">
                     <div className="px-4 py-2.5 flex items-center justify-between gap-2">
-                      <div><p className="text-xs">AI 魔术剪贴板</p><p className="text-[10px] text-muted-foreground">手动整理、提取、回复与去敏</p></div>
+                      <div><p className="text-xs">AI 魔术剪贴板</p><p className="text-[10px] text-muted-foreground">手动整理、提取与去敏</p></div>
                       <Switch checked={aiClipboardEnabled} onCheckedChange={value => { setAiClipboardEnabled(value); if (!value && !aiFormEnabled) setAiClipboardVisible(false) }} className="scale-75" />
                     </div>
                     <div className="px-4 py-2.5 flex items-center justify-between gap-2">
@@ -331,7 +331,7 @@ export default function MainApp() {
                       <Switch checked={aiFormEnabled} onCheckedChange={value => { setAiFormEnabled(value); if (!value && !aiClipboardEnabled) setAiClipboardVisible(false) }} className="scale-75" />
                     </div>
                     <div className="px-4 py-2.5 flex items-center justify-between gap-2">
-                      <span className="text-xs">剪切板显示 AI 按钮</span>
+                      <span className="text-xs">在 AI 处理中显示额外文字操作</span>
                       <Switch checked={aiClipboardVisible && (aiClipboardEnabled || aiFormEnabled)} disabled={!aiClipboardEnabled && !aiFormEnabled} onCheckedChange={setAiClipboardVisible} className="scale-75" />
                     </div>
                     <div onClick={() => { setSettingsOpen(false); invoke("dc_open").catch(console.error) }} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
@@ -538,17 +538,18 @@ export default function MainApp() {
                   </p>
                 )}
                 <div className="flex items-center justify-between">
-                  <div><span className="text-xs">AI 回复</span><p className="text-[9px] text-muted-foreground/40 leading-tight">复制文字后按此键生成三个回复版本</p></div>
+                  <div><span className="text-xs">AI 处理</span><p className="text-[9px] text-muted-foreground/40 leading-tight">复制文字后按此键打开三种回复</p></div>
                   <ShortcutInput value={shortcutAiReply} onChange={v => { void updateShortcut("ai_reply", v) }} />
                 </div>
                 <p className="text-[9px] text-muted-foreground/50 leading-tight">
-                  {shortcutAiReply ? `当前生效：${shortcutAiReply}（留空即关闭该快捷键）` : "AI 回复快捷键已关闭"}
+                  {shortcutAiReply ? `当前生效：${shortcutAiReply}（留空即关闭该快捷键）` : "AI 处理快捷键已关闭"}
                 </p>
                 <label className="flex items-center justify-between gap-2">
-                  <div><span className="text-xs">显示剪贴板“AI 回复”入口</span><p className="text-[9px] text-muted-foreground/40 leading-tight">只影响历史列表的按钮，不影响上面的快捷键</p></div>
+                  <div><span className="text-xs">显示剪贴板“AI 处理”回复选项</span><p className="text-[9px] text-muted-foreground/40 leading-tight">只影响历史列表中的回复选项，不影响快捷键和其他文字处理</p></div>
                   <input type="checkbox" checked={aiEntryOn} onChange={event => {
                     setAiEntryOn(event.target.checked)
                     localStorage.setItem("clipboard-ai-entry", event.target.checked ? "1" : "0")
+                    window.dispatchEvent(new Event("clipboard-ai-entry-changed"))
                   }} />
                 </label>
                 {shortcutError && <p className="text-xs text-destructive" role="alert">{shortcutError}</p>}

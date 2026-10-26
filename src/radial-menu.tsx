@@ -450,7 +450,7 @@ function RadialMenu() {
             {navSwitch.progressKey === "clipboard" && <HoverProgress progress={navSwitch.progress} />}
           </button>
           <button className={`radial-menu-nav-tab ${activeTab === "snippets" ? "active" : ""}`} data-radial-nav="snippets">
-            短语
+            便签
             {navSwitch.progressKey === "snippets" && <HoverProgress progress={navSwitch.progress} />}
           </button>
         </div>

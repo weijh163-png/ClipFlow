@@ -131,6 +131,8 @@ export default function App() {
   const [aiProvider, setAiProvider] = useState('openrouter')
   const [chargeConfirm, setChargeConfirm] = useState(false)
   const [pendingResume, setPendingResume] = useState('')
+  // V5.1 §5.5：重启后发现的未完成任务，只提示、不自动续跑
+  const [unfinished, setUnfinished] = useState<any[]>([])
   const [learningScope, setLearningScope] = useState(LS.get('learningScope', ''))
   const cloudRequest = useRef('')
   const busyRef = useRef(false)
@@ -150,6 +152,10 @@ export default function App() {
       .then(fn => { if (disposed) fn(); else unlisten = fn }).catch(() => {})
     invoke<any[]>('cloud_recon_rules').then(setCloudRules).catch(() => {})
     invoke<any>('ai_load_config').then(c => setAiProvider(c.provider || 'openrouter')).catch(() => {})
+    // V5.1 §5.5：重启后只询问"是否继续"，绝不自动发起网络调用。
+    invoke<any>('cloud_recon_unfinished').then(r => {
+      if (!disposed && Array.isArray(r?.unfinished) && r.unfinished.length > 0) setUnfinished(r.unfinished)
+    }).catch(() => {})
     return () => { disposed = true; unlisten?.() }
   }, [])
   const acceptCloudEnvelope = (envelope: any) => {
@@ -157,6 +163,14 @@ export default function App() {
     setSelectedGroup(null); setSelectedAlert(null); setFixedItems(new Set()); setBookChecked(new Set()); setBankChecked(new Set()); setSmartPairs(new Set()); setActiveSplit(null)
   }
   const currentLearningScope = () => learningScope.trim() || fileB.split(/[\\/]/).pop() || null
+  // V5.1 §5.4：取消只在批次边界生效——不中断正在执行的请求，
+  // 因此不会把中途输出当成有效完成，也不会产生部分应用。
+  const cancelCloud = async () => {
+    try {
+      const r = await invoke<any>('cloud_recon_cancel', { requestId: cloudRequest.current })
+      setCloudProgress(r?.note || '已请求停止')
+    } catch (e) { setCloudError(String(e)) }
+  }
   const runCloud = async (confirmed = false, resume = pendingResume) => {
     if (busyRef.current || !fileA || !fileB) return
     // V5.0 §08：收费模式必须在发起前明确告知，且只有用户确认后才真正提交。
@@ -383,13 +397,26 @@ export default function App() {
           <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>规则适用企业/账户 <input aria-label="规则适用企业或账户" value={learningScope} disabled={loading || cloudBusy} placeholder="如：科桥-中行3965" onChange={e => { setLearningScope(e.target.value); LS.set('learningScope', e.target.value) }} style={{ width: 160, border: `1px solid ${T.border}`, borderRadius: 6, background: T.card, padding: '4px 8px', color: T.t1 }} /></label>
           <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={() => runCloud()} style={{ background: T.blueBg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 10px', color: T.brand, fontSize: 12, cursor: 'pointer' }}>AI辅助增强</button>
           {aiProvider === 'deepseek' && <span style={{ color: '#B45309', fontWeight: 600 }}>当前为 DeepSeek Flash（收费）</span>}
+          {cloudBusy && <button disabled={loading} onClick={cancelCloud} style={{ border: '1px solid #FDBA74', background: '#FFF7ED', borderRadius: 6, padding: '4px 10px', color: '#9A3412', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>停止</button>}
           <span>交易明细及复核所需原表内容发送至所配置的 AI 服务商；金额和方向保持不变</span>
           {!result && cloudBusy && <span role="status">{cloudProgress || '正在复核原始文件…'}</span>}
           {LS.get('lastCloudSession', '') && <button disabled={loading || cloudBusy} onClick={restoreCloud}>恢复上次云端任务</button>}
           {cloud?.status === 'partial' && <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={() => runCloud(false, cloud.session_id)}>继续未完成批次</button>}
           {!result && cloudError && <span role="alert" style={{ color: T.red }}>{cloudError}</span>}
+          {/* V5.1 §5.5：重启后只询问，不自动续跑、不自动消耗额度 */}
+          {unfinished.length > 0 && !cloudBusy && <div role="alert" style={{ flexBasis: '100%', padding: '8px 10px', border: `1px solid ${T.border}`, background: '#F8FAFC', borderRadius: 8, lineHeight: 1.6 }}>
+            <b>存在未完成的 AI 对账任务（{unfinished.length} 个）。</b>
+            最近一个：{unfinished[0].session_id} · 已复核 {unfinished[0].reviewed_records}/{unfinished[0].total_records} 条 · 待确认 {unfinished[0].pending_decisions} 组。
+            是否继续？继续只会补未完成的批次，已完成部分不会重复提交。
+            <div style={{ marginTop: 6, display: 'flex', gap: 8 }}>
+              <button disabled={!fileA || !fileB} onClick={() => { const target = unfinished[0].session_id; setUnfinished([]); runCloud(false, target) }}
+                style={{ border: '1px solid #CBD5E1', background: '#fff', borderRadius: 6, padding: '3px 10px', fontSize: 12, cursor: (!fileA || !fileB) ? 'not-allowed' : 'pointer', color: T.brand }}>继续未完成任务</button>
+              <button onClick={() => setUnfinished([])} style={{ border: 'none', background: 'none', fontSize: 12, cursor: 'pointer', color: '#6B7280', textDecoration: 'underline' }}>暂不处理</button>
+            </div>
+            {!fileA || !fileB ? <div style={{ fontSize: 11, color: '#9CA3AF', marginTop: 4 }}>继续前请先重新选择账套与银行文件（数据指纹一致才会复用上次结论）。</div> : null}
+          </div>}
           {chargeConfirm && <div role="alert" style={{ flexBasis: '100%', padding: '8px 10px', border: '1px solid #FDBA74', background: '#FFF7ED', borderRadius: 8, color: '#9A3412', lineHeight: 1.6 }}>
-            <b>正在使用 DeepSeek Flash（收费）。</b>这是你手动选择的付费服务，本次核对会按数据量自动分片提交（单片按模型工作容量切分，可多于 3 片），费用由 DeepSeek 账户按官方单价实时计扣。免费模型不会因此被改动，DeepSeek 也不会在自动路径中被选中。
+            <b>正在使用 DeepSeek Flash（收费）。</b>这是你手动选择的付费服务，本次核对容量不足时最多拆成 3 片；仍超出容量的记录会明确留待核实。费用由 DeepSeek 账户按官方单价实时计扣。免费模型不会因此被改动，DeepSeek 也不会在自动路径中被选中。
             <div style={{ marginTop: 6, display: 'flex', gap: 8 }}>
           <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={() => runCloud(true)} style={{ border: '1px solid #FDBA74', background: '#fff', borderRadius: 6, padding: '3px 10px', fontSize: 12, cursor: 'pointer', color: '#9A3412', fontWeight: 600 }}>确认并发起（产生费用）</button>
               <button disabled={cloudBusy} onClick={() => setChargeConfirm(false)} style={{ border: `1px solid ${T.border}`, background: '#fff', borderRadius: 6, padding: '3px 10px', fontSize: 12, cursor: 'pointer' }}>取消</button>
@@ -658,7 +685,7 @@ export default function App() {
               <button onClick={() => setSidebarVisible(false)} title="折叠面板 (Ctrl+B)" style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 14, color: T.t3, padding: '2px 4px', flexShrink: 0 }}>⟩</button>
             </div>
 
-            <button onClick={runCloud} disabled={loading || cloudBusy || bankPreviewBusy || !!bankPreviewError || !fileA || !fileB} style={{ ...S.btn, background: '#6D28D9', color: '#fff' }}>{cloudBusy ? '云端分析处理中…' : '从原文件全量重新分析'}</button>
+            <button onClick={() => runCloud()} disabled={loading || cloudBusy || bankPreviewBusy || !!bankPreviewError || !fileA || !fileB} style={{ ...S.btn, background: '#6D28D9', color: '#fff' }}>{cloudBusy ? '云端分析处理中…' : '从原文件全量重新分析'}</button>
             {cloud && <div style={{ fontSize: 11, color: T.t2 }}>云端任务请在左侧分析面板确认或撤销；重新分析会重新读取原文件并生成新任务。</div>}
 
             {/* Diagnosis — dual tables with manual matching */}

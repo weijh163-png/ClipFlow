@@ -21,6 +21,8 @@ struct RadialMenuDownPayload {
 }
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+
+pub(crate) fn app_handle() -> Option<AppHandle> { APP_HANDLE.get().cloned() }
 static HOOK_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
 static KEYBOARD_HOOK_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
 static RADIAL_RIGHT_DOWN: AtomicBool = AtomicBool::new(false);

@@ -142,8 +142,192 @@ export type ModelStatus = {
   paid_guard?: string
 }
 
+/** 免费端点实测结果：哪些端点真的能调通。 */
+export type ModelProbe = {
+  verified: string[]
+  assigned: string[]
+  from_cache: boolean
+  probes: { model: string; ok: boolean; detail: string }[]
+  note: string
+}
+
+/** 外发预览：将要交给免费模型的内容。 */
+export type OutboundPreview = {
+  session_id: string
+  provider: string
+  evidence_count: number
+  total_chars: number
+  redacted_chars: number
+  redaction_notes: string[]
+  items: {
+    id: string
+    title: string
+    kind: string
+    status: string
+    status_label: string
+    source: string
+    source_date: string
+    locality: string | null
+    effective_date: string | null
+    applies_to: string | null
+    hash: string | null
+    limitations: string
+    chars: number
+    preview: string
+    redactions: string[]
+  }[]
+  history: {
+    stage: string
+    provider: string
+    model: string
+    excerpt_count: number
+    redacted_chars: number
+    total_chars: number
+    redaction_note: string
+    created_at: number
+  }[]
+  consent_hint: string
+}
+
+/** 搜索能力：明确告知能否联网，以及不能联网时的替代路径。 */
+export type SearchCapability = {
+  available: boolean
+  provider: string
+  note: string
+  fallback: string | null
+}
+
+/** 真实进度详情（V6.1 P0-3）：全部来自 `dc_api_calls` 实际调用记录。 */
+export type ProgressDetail = {
+  current_role: string
+  current_model: string
+  current_phase: string
+  done_stages: number
+  total_stages: number
+  total_calls: number
+  failed_calls: number
+  retry_calls: number
+  last_status: string
+  stages: { phase: string; calls: number; failed: number; done: boolean }[]
+}
+
+
+// ── 「历史抉择镜鉴」V6.2 ──────────────────────────────────────
+
+export type HistoryMode = "auto" | "on" | "off"
+
+/** 历史案例卡：对应口径 §4 的 30 个字段。 */
+export type HistoryCase = {
+  case_id: string
+  title: string
+  work_title: string
+  /** V6.8 正典范围：shiji_tongjian（两书史料候选）/ extended（扩展候选）/ 空（旧库未标注） */
+  canon_scope?: string
+  volume_or_chapter: string
+  characters: string
+  event_period: string
+  source_url: string
+  edition_note: string
+  exact_quote: string
+  quote_location: string
+  retrieval_time: string
+  quote_verification_state: string
+  historical_context: string
+  information_available_at_decision_time: string
+  objectives: string
+  options_documented: string
+  options_inferred: string
+  actual_choice: string
+  stated_reasons: string
+  observed_outcome: string
+  explicit_costs: string
+  inferred_hidden_costs: string
+  alternative_counterfactuals: string
+  mechanism_similarity: string
+  material_differences: string
+  transferable_lessons: string
+  warnings: string
+  confidence_notes: string
+  references: unknown[]
+  _field_kinds?: Record<string, string>
+  _conflict_note?: string
+  conflict_note?: string
+  sources_count?: number
+  review_note?: string
+}
+
+export type HistoryState = {
+  session_id: string
+  mode: HistoryMode
+  last_decision: {
+    enabled: boolean
+    reason: string
+    category: string
+    origin: string
+    issue_digest: string
+    decided_at: number
+  } | null
+}
+
+export type HistoryResult = {
+  enabled: boolean
+  mode?: HistoryMode
+  reason: string
+  category?: string
+  origin?: string
+  kernel?: Record<string, unknown>
+  cases: HistoryCase[]
+  verifications: {
+    state: string
+    source_url: string
+    quote_location: string
+    retrieval_time: string
+    edition_note: string
+    snippet_hash: string
+    detail: string
+    conflict_note: string
+  }[]
+  degraded: boolean
+  degraded_reason?: string
+}
+
 export const api = {
+  // 「历史抉择镜鉴」V6.2
+  historyState: (sessionId: string) => invoke<HistoryState>("dc_history_state", { sessionId }),
+  historySetMode: (sessionId: string, mode: HistoryMode) =>
+    invoke<HistoryState>("dc_history_set_mode", { sessionId, mode }),
+  historyRun: (sessionId: string, issue: string) =>
+    invoke<HistoryResult>("dc_history_run", { sessionId, issue }),
+  historyCases: (sessionId: string) =>
+    invoke<{ cases: HistoryCase[] }>("dc_history_cases", { sessionId }),
+  historyReverify: (sessionId: string, caseId: string) =>
+    invoke<{
+      case_id: string
+      state: string
+      source_url: string
+      quote_location: string
+      retrieval_time: string
+      edition_note: string
+      snippet_hash: string
+      detail: string
+      conflict_note: string
+    }>("dc_history_reverify", { sessionId, caseId }),
+  historyCache: (action: "stats" | "clear", sessionId?: string) =>
+    invoke<{ total?: number; expired?: number; ttl_days?: number; removed?: number }>(
+      "dc_history_cache",
+      { action, sessionId },
+    ),
+  /** 委员会审查历史案例（证据核验官 → 监察官/质疑官 → 议长结论）。 */
+  historyReview: (sessionId: string, issue: string) =>
+    invoke<{
+      reviewed: number
+      cases: { case_id: string; title: string; quote_verification_state: string; review_note: string }[]
+      verdicts: { case_id: string; verdict: string; severity: string; issue: string; detail: string }[]
+      notes: string
+    }>("dc_history_review", { sessionId, issue }),
   modelStatus: () => invoke<ModelStatus>("dc_model_status"),
+  getPreferences: () => invoke<Record<string, string>>("dc_get_preferences"),
+  setPreference: (key: string, value: string) => invoke<void>("dc_set_preference", { key, value }),
   listRoles: () => invoke<Role[]>("dc_list_roles"),
   saveRole: (payload: Record<string, any>) => invoke<void>("dc_save_role", { payload }),
   deleteRole: (id: string) => invoke<void>("dc_delete_role", { id }),
@@ -163,6 +347,17 @@ export const api = {
     invoke<{ evidence_id: string; result: any }>("dc_calc", { sessionId, expression, label }),
   recheck: (sessionId: string, focus: string, roleId: string) =>
     invoke<void>("dc_request_recheck", { sessionId, focus, roleId }),
+
+  // ── V6.8 双镜鉴 ──
+  setDecisionMode: (sessionId: string, mode: string) =>
+    invoke<string>("dc_set_decision_mode", { sessionId, mode }),
+  decisionModes: (sessionId: string) =>
+    invoke<{ current: string; options: { id: string; name: string; desc: string }[] }>(
+      "dc_decision_modes", { sessionId }),
+  skillSources: () =>
+    invoke<{ total: number; items: any[] }>("dc_skill_sources"),
+  lensRuns: (sessionId: string) =>
+    invoke<{ total: number; runs: any[] }>("dc_list_lens_runs", { sessionId }),
   approve: (payload: Record<string, any>) => invoke<void>("dc_submit_approval", { payload }),
   updateContract: (sessionId: string, payload: Record<string, any>) =>
     invoke<void>("dc_update_contract", { sessionId, payload }),
@@ -170,6 +365,14 @@ export const api = {
   evalCases: () => invoke<any[]>("dc_eval_cases"),
   evalRun: (caseId: string, mode: string) => invoke<void>("dc_eval_run", { caseId, mode }),
   evalResults: () => invoke<any[]>("dc_eval_results"),
+  probeModels: (refresh: boolean) => invoke<ModelProbe>("dc_probe_models", { refresh }),
+  previewOutbound: (sessionId: string) => invoke<OutboundPreview>("dc_preview_outbound", { sessionId }),
+  qualityGates: (sessionId: string) => invoke<any[]>("dc_quality_gates", { sessionId }),
+  progressDetail: (sessionId: string) => invoke<ProgressDetail>("dc_progress_detail", { sessionId }),
+  searchCapability: () => invoke<SearchCapability>("dc_search_capability"),
+  addPastedSource: (payload: Record<string, any>) => invoke<string>("dc_add_pasted_source", { payload }),
+  readSheet: (path: string, maxRows: number) => invoke<any>("dc_read_sheet", { path, maxRows }),
+  locateInSheet: (evidenceId: string, needle: string) => invoke<any>("dc_locate_in_sheet", { evidenceId, needle }),
 }
 
 export function timeAgo(seconds: number): string {
