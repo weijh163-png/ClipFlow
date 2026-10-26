@@ -18,11 +18,3 @@ target/
 *.db-wal
 ai_config.json
 ai_profile_*.json
-
-# Agent session data & build artifacts (V6.8 checkpoint)
-/.workbuddy/
-*.obj
-/tmp-ai-check.mjs
-
-# 独立管理的知识库（自带 .git，单独版本控制）
-/CICPA-Learning/
