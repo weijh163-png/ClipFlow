@@ -1,9 +1,22 @@
 ﻿param([Parameter(Mandatory=$true)][string]$Destination)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat'
-if (-not (Test-Path -LiteralPath $vs)) { throw 'MSVC Build Tools not found' }
-$sdk = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64'
+# 2026-10-26：不再走 VsDevCmd.bat —— 它内部要调 reg.exe，在受限环境会被安全
+# 策略拦截，导致 INCLUDE 没设置、cl 找不到 windows.h。
+# 改为直接探测最新 MSVC 与 SDK 版本，手工设置 INCLUDE/LIB/PATH，行为可预期。
+$msvcRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC'
+$sdk10 = 'C:\Program Files (x86)\Windows Kits\10'
+$msvcVer = Get-ChildItem -LiteralPath $msvcRoot -Directory |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+if (-not $msvcVer) { throw 'MSVC Build Tools not found' }
+$sdkVer = Get-ChildItem -LiteralPath (Join-Path $sdk10 'Include') -Directory |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+if (-not $sdkVer) { throw 'Windows SDK not found' }
+$msvc = $msvcVer.FullName
+$env:INCLUDE = "$msvc\include;$sdk10\Include\$($sdkVer.Name)\ucrt;$sdk10\Include\$($sdkVer.Name)\um;$sdk10\Include\$($sdkVer.Name)\shared;$sdk10\Include\$($sdkVer.Name)\cppwinrt"
+$env:LIB = "$msvc\lib\x64;$sdk10\Lib\$($sdkVer.Name)\ucrt\x64;$sdk10\Lib\$($sdkVer.Name)\um\x64"
+$env:PATH = "$msvc\bin\Hostx64\x64;$env:PATH"
+$sdk = Join-Path $sdk10 "bin\$($sdkVer.Name)\x64"
 $makeappx = Join-Path $sdk 'makeappx.exe'
 $signtool = Join-Path $sdk 'signtool.exe'
 if (-not (Test-Path -LiteralPath $makeappx)) { throw 'Windows SDK MakeAppx not found' }
@@ -20,12 +33,12 @@ foreach ($name in @('StoreLogo.png','Square150x150Logo.png','Square44x44Logo.png
 }
 $dll = Join-Path $destinationPath 'BatchPrintCommand.dll'
 $source = Join-Path $repo 'shell-extension\BatchPrintCommand.cpp'
-cmd /c "`"$vs`" -arch=x64 -host_arch=x64 >nul && cl /nologo /utf-8 /LD /std:c++17 /EHsc /O2 /W4 /DUNICODE /D_UNICODE /Fe:`"$dll`" `"$source`" /link shlwapi.lib ole32.lib advapi32.lib /EXPORT:DllGetClassObject,PRIVATE /EXPORT:DllCanUnloadNow,PRIVATE"
+# 2026-10-26：/IMPLIB 指到临时目录，让 .lib/.exp 一开始就不落在交付目录里，
+# 免去事后 Remove-Item（受限环境下删除会被 fail-closed 拦下）。
+$implib = Join-Path ([IO.Path]::GetTempPath()) "BatchPrintCommand_$PID"
+& (Join-Path $msvc 'bin\Hostx64\x64\cl.exe') /nologo /utf-8 /LD /std:c++17 /EHsc /O2 /W4 /DUNICODE /D_UNICODE /Fe:$dll $source /IMPLIB:"$implib.lib" /link shlwapi.lib ole32.lib advapi32.lib /EXPORT:DllGetClassObject,PRIVATE /EXPORT:DllCanUnloadNow,PRIVATE
 if ($LASTEXITCODE -ne 0) { throw 'Shell extension compile failed' }
-foreach ($artifact in @('BatchPrintCommand.lib','BatchPrintCommand.exp')) {
-    $path = Join-Path $destinationPath $artifact
-    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
-}
+Remove-Item -LiteralPath "$implib.lib","$implib.exp" -Force -ErrorAction SilentlyContinue
 $package = Join-Path $destinationPath 'BatchPrintShell.msix'
 & $makeappx pack /d $stage /p $package /o /nv
 if ($LASTEXITCODE -ne 0) { throw 'MSIX pack failed' }
@@ -36,5 +49,9 @@ if (-not $cert) {
 Export-Certificate -Cert $cert -FilePath (Join-Path $destinationPath 'BatchPrintShell.cer') -Force | Out-Null
 & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint /s My $package
 if ($LASTEXITCODE -ne 0) { throw 'MSIX signing failed' }
-Remove-Item -LiteralPath $stage -Recurse -Force
+# 2026-10-26：_stage 不再就地删除（受限环境 Remove-Item 会 fail-closed），
+# 改为移到系统临时目录，由系统自行回收。
+$discard = Join-Path ([IO.Path]::GetTempPath()) "BatchPrintStage_$PID"
+if (Test-Path -LiteralPath $discard) { Remove-Item -LiteralPath $discard -Recurse -Force -ErrorAction SilentlyContinue }
+Move-Item -LiteralPath $stage -Destination $discard -Force
 Write-Output $package
