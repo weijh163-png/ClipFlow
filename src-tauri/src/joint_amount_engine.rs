@@ -75,7 +75,8 @@ fn free(s:&Review,u:&Unit,d:&str)->bool {u.rows.iter().all(|i|!s.groups.iter().a
 fn join(units:&[Unit],ids:&[usize])->Unit {Unit{rows:ids.iter().flat_map(|i|units[*i].rows.clone()).collect(),cents:ids.iter().map(|i|units[*i].cents).sum()}}
 fn admit(s:&mut Review,d:&str,i:&Unit,b:&Unit,stage:&str)->bool {
     if !free(s,i,d)||!free(s,b,d){return false;}
-    let g=Group{id:uuid::Uuid::new_v4().to_string(),dimension:d.into(),invoice_ids:i.rows.iter().map(|r|s.entries[*r].id.clone()).collect(),ledger_ids:b.rows.iter().map(|r|s.entries[*r].id.clone()).collect(),status:"confirmed".into(),origin:"local_auto".into(),reason:format!("{stage}：发票{}分 = 账套{}分；同额时客商全名、简称对应优先，其余按来源顺序分配。金额核对通过，可撤销。",i.cents,b.cents)};
+    let reason=if stage.starts_with("局部冲突重排") {format!("{stage}：发票{}分 = 账套{}分；优先依据客商、项目、摘要和金额关系，来源顺序仅作稳定排序。金额核对通过，可撤销。",i.cents,b.cents)} else {format!("{stage}：发票{}分 = 账套{}分；同额时客商全名、简称对应优先，其余按来源顺序分配。金额核对通过，可撤销。",i.cents,b.cents)};
+    let g=Group{id:uuid::Uuid::new_v4().to_string(),dimension:d.into(),invoice_ids:i.rows.iter().map(|r|s.entries[*r].id.clone()).collect(),ledger_ids:b.rows.iter().map(|r|s.entries[*r].id.clone()).collect(),status:"confirmed".into(),origin:"local_auto".into(),reason};
     if check(s,&g).is_ok(){s.groups.push(g);true}else{false}
 }
 fn singles(s:&mut Review,d:&str,iv:&[Unit],bk:&[Unit],stage:&str) {
@@ -197,6 +198,91 @@ fn ledger_units(s:&Review,dim:&str)->Vec<Unit>{
         }
         let mut bk:Vec<_>=map.into_values().map(|rows|Unit{cents:rows.iter().map(|i|s.entries[*i].cents).sum(),rows}).collect();bk.sort_by_key(|u|u.rows[0]);bk
 }
+fn component_ledger_units(s:&Review,dim:&str,ids:&HashSet<String>)->Vec<Unit>{
+    let mut map:BTreeMap<String,Vec<usize>>=BTreeMap::new();
+    for (i,e) in s.entries.iter().enumerate().filter(|(_,e)|e.side==dim&&e.excluded.is_empty()&&ids.contains(&e.id)){
+        if free(s,&Unit{rows:vec![i],cents:value(e,dim)},dim){map.entry(voucher(e)).or_default().push(i);}
+    }
+    let mut units:Vec<_>=map.into_values().map(|rows|Unit{cents:rows.iter().map(|i|value(&s.entries[*i],dim)).sum(),rows}).collect();
+    units.sort_by_key(|u|u.rows[0]);units
+}
+fn component_ledger_lines(s:&Review,dim:&str,ids:&HashSet<String>)->Vec<Unit>{
+    s.entries.iter().enumerate().filter(|(_,e)|e.side==dim&&e.excluded.is_empty()&&ids.contains(&e.id)).map(|(i,e)|Unit{rows:vec![i],cents:value(e,dim)}).filter(|u|free(s,u,dim)).collect()
+}
+fn local_auto(g:&Group,d:&str)->bool {
+    g.dimension==d&&g.status=="confirmed"&&g.origin=="local_auto"&&!g.invoice_ids.is_empty()&&!g.ledger_ids.is_empty()
+}
+fn business_link(a:&Entry,b:&Entry,d:&str)->bool {
+    if a.side==b.side||a.excluded!=""||b.excluded!=""||value(a,d)!=value(b,d){return false;}
+    let same_party=!a.party.is_empty()&&!b.party.is_empty()&&affinity(&a.party,&b.party)>0;
+    let ap=project(a);let bp=project(b);
+    let same_project=!ap.is_empty()&&!bp.is_empty()&&(ap==bp||ap.contains(&bp)||bp.contains(&ap));
+    same_party||same_project
+}
+fn component_unmatched(s:&Review,d:&str,ids:&HashSet<String>)->usize {
+    s.entries.iter().filter(|e|ids.contains(&e.id)&&e.excluded.is_empty()&&(e.side==d||e.side=="invoice")&&!s.groups.iter().any(|g|g.dimension==d&&g.status=="confirmed"&&(g.invoice_ids.contains(&e.id)||g.ledger_ids.contains(&e.id)))).count()
+}
+fn collect_conflict_component(s:&Review,d:&str)->(HashSet<String>,HashSet<String>) {
+    const MAX_GROUPS:usize=96;const MAX_ROWS:usize=256;
+    let free_entries:Vec<_>=s.entries.iter().enumerate().filter(|(idx,e)|e.excluded.is_empty()&&(e.side==d||e.side=="invoice")&&free(s,&Unit{rows:vec![*idx],cents:value(e,d)},d)).map(|(_,e)|e).collect();
+    let mut ids=HashSet::new();
+    for e in free_entries {
+        let linked=s.groups.iter().filter(|g|local_auto(g,d)).any(|g|g.invoice_ids.iter().chain(g.ledger_ids.iter()).filter_map(|id|s.entries.iter().find(|x|x.id==*id)).any(|other|business_link(e,other,d)));
+        if linked{ids.insert(e.id.clone());}
+    }
+    let mut groups=HashSet::new();
+    loop {
+        let snapshot=ids.clone();let mut changed=false;
+        for g in s.groups.iter().filter(|g|local_auto(g,d)) {
+            if groups.contains(&g.id){continue;}
+            let gentries:Vec<_>=g.invoice_ids.iter().chain(g.ledger_ids.iter()).filter_map(|id|s.entries.iter().find(|e|e.id==*id)).collect();
+            let related=gentries.iter().any(|ge|snapshot.iter().any(|id|s.entries.iter().find(|e|e.id==*id).is_some_and(|ce|business_link(ge,ce,d))));
+            if !related{continue;}
+            if groups.len()>=MAX_GROUPS||ids.len()+g.invoice_ids.len()+g.ledger_ids.len()>MAX_ROWS{return (HashSet::new(),HashSet::new());}
+            groups.insert(g.id.clone());
+            for id in g.invoice_ids.iter().chain(g.ledger_ids.iter()){if ids.insert(id.clone()){changed=true;}}
+        }
+        if !changed{break;}
+    }
+    (groups,ids)
+}
+fn residual_party_balance(s:&mut Review,d:&str,ids:&HashSet<String>)->usize {
+    let mut invoices:BTreeMap<String,Vec<usize>>=BTreeMap::new();let mut books:BTreeMap<String,Vec<usize>>=BTreeMap::new();
+    for (i,e) in s.entries.iter().enumerate().filter(|(_,e)|ids.contains(&e.id)&&e.excluded.is_empty()&&(e.side=="invoice"||e.side==d)) {
+        if !free(s,&Unit{rows:vec![i],cents:value(e,d)},d){continue;}
+        let key=name(&e.party);if key.is_empty(){continue;}
+        if e.side=="invoice"{invoices.entry(key).or_default().push(i)}else{books.entry(key).or_default().push(i)}
+    }
+    let mut added=0;
+    for (key,ir) in invoices {
+        let Some(br)=books.get(&key) else{continue};
+        let iu=Unit{rows:ir.clone(),cents:ir.iter().map(|i|value(&s.entries[*i],d)).sum()};
+        let bu=Unit{rows:br.clone(),cents:br.iter().map(|i|value(&s.entries[*i],d)).sum()};
+        if iu.cents==0||iu.cents!=bu.cents{continue;}
+        if admit(s,d,&iu,&bu,"局部冲突重排：同客商剩余记录整体精确回配"){added+=1;}
+    }
+    added
+}
+fn rebalance_component(s:&mut Review,d:&str,ids:&HashSet<String>)->(usize,bool) {
+    let iv:Vec<_>=s.entries.iter().enumerate().filter(|(_,e)|ids.contains(&e.id)&&e.side=="invoice"&&e.excluded.is_empty()).map(|(i,e)|Unit{rows:vec![i],cents:value(e,d)}).collect();
+    let lines=component_ledger_lines(s,d,ids);let bk=component_ledger_units(s,d,ids);if iv.is_empty()||lines.is_empty(){return (0,false);}
+    let mut budget=Search{left:500_000,limited:false};let mut limited=false;
+    singles(s,d,&iv,&lines,"局部冲突重排：精确金额与业务证据匹配");
+    limited|=project_batches(s,d,&iv,&bk);limited|=coherent_combinations(s,d,&iv,&bk,&mut budget);
+    limited|=coherent_combinations(s,d,&iv,&lines,&mut budget);
+    let remaining_lines=component_ledger_lines(s,d,ids);
+    one_many(s,d,&iv,&remaining_lines,false,&mut budget,"局部冲突重排：金额兜底回配");
+    pairs(s,d,&iv,&remaining_lines,&mut budget,"局部冲突重排：金额兜底组合");
+    let added=residual_party_balance(s,d,ids);
+    limited|=budget.limited;(added,limited)
+}
+fn rebalance_local_conflicts(s:&mut Review,d:&str)->(usize,bool) {
+    let (selected,ids)=collect_conflict_component(s,d);if selected.is_empty(){return (0,false);}
+    let old_groups=s.groups.clone();let old_unmatched=component_unmatched(s,d,&ids);
+    s.groups.retain(|g|!selected.contains(&g.id));
+    let (_added,limited)=rebalance_component(s,d,&ids);let new_unmatched=component_unmatched(s,d,&ids);
+    if new_unmatched>=old_unmatched {s.groups=old_groups;(0,false)}else{(selected.len(),limited)}
+}
 pub(super) fn apply(s:&mut Review) {
     let before=s.groups.len();let mut limited=false;
     // A recorded negative voucher must get a chance to match its red invoice
@@ -231,6 +317,10 @@ pub(super) fn apply(s:&mut Review) {
         // Cross-voucher reversals are a fallback: signed red/blue invoices may
         // already explain both ledger entries and must get the first chance.
         offset_ledger_pairs(s,dim,false);limited|=budget.limited;
+        if dim=="income" {
+            let (released,hit)=rebalance_local_conflicts(s,dim);limited|=hit;
+            if released>0{s.notices.push(format!("本地金额规则：局部冲突重排释放并重新核对{}个自动组；仅重排未人工确认记录，仍无法建立合理对应的记录继续保留未匹配。",released));}
+        }
     }
     net_remaining_invoices(s);
     s.notices.push(format!("本地金额规则：新增自动通过{}组；整凭证优先，同客商或项目的完整组合优先于跨项目凑数；先对应负数凭证与红字票，再处理剩余正负抵销。名称和日期不阻断后续金额匹配，可撤销。",s.groups.len()-before));
