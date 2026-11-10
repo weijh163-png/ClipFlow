@@ -4,6 +4,7 @@ import { SettingsProvider } from './lib/settings-context'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
 const MainApp = lazy(() => import('./components/main-app'))
+const QuickAccessDesktop = lazy(() => import('./components/quick-access-desktop'))
 
 function LoadingFallback() {
   return (
@@ -21,9 +22,13 @@ function LoadingFallback() {
 }
 
 export default function App() {
+  const desktopAccess = new URLSearchParams(window.location.search).has('quick-access')
   useEffect(() => {
+    if (desktopAccess) return
     getCurrentWindow().show().catch(() => {})
-  }, [])
+  }, [desktopAccess])
+
+  if (desktopAccess) return <Suspense fallback={null}><QuickAccessDesktop /></Suspense>
 
   return (
     <ThemeProvider>

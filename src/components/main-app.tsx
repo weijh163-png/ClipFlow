@@ -27,21 +27,9 @@ import { APP_INFO } from "@/lib/app-info"
 import { useSmartHide } from "@/hooks/use-smart-hide"
 import { TaskReminder } from "@/components/task-reminder"
 import { ShortcutInput } from "@/components/shortcut-input"
+import { useQuickAccessItems, useDesktopSettings, type QuickAccessItem, type QuickAccessKind } from '@/lib/quick-access'
 
 type ActiveModule = "clipboard" | "todo" | "snippets"
-type QuickAccessKind = "file" | "folder"
-type QuickAccessItem = { id: string; path: string; name: string; kind: QuickAccessKind; addedAt: number; lastOpenedAt: number }
-
-const QUICK_ACCESS_STORAGE_KEY = "app-quick-access-items"
-
-function loadQuickAccessItems(): QuickAccessItem[] {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(QUICK_ACCESS_STORAGE_KEY) || "[]")
-    if (!Array.isArray(value)) return []
-    return value.filter((item): item is QuickAccessItem => item && typeof item.id === "string" && typeof item.path === "string" && typeof item.name === "string" && (item.kind === "file" || item.kind === "folder"))
-      .map(item => ({ ...item, addedAt: Number(item.addedAt) || 0, lastOpenedAt: Number(item.lastOpenedAt) || 0 }))
-  } catch (_) { return [] }
-}
 
 function pathName(path: string): string {
   return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
@@ -66,7 +54,9 @@ export default function MainApp() {
   const [shortcutError, setShortcutError] = useState("")
   const [screenshotError, setScreenshotError] = useState("")
   const [quickAccessOpen, setQuickAccessOpen] = useState(false)
-  const [quickAccessItems, setQuickAccessItems] = useState<QuickAccessItem[]>(loadQuickAccessItems)
+  const [quickAccessItems, setQuickAccessItems] = useQuickAccessItems()
+  const [desktopAccess, updateDesktopAccess] = useDesktopSettings()
+  const [desktopAccessError, setDesktopAccessError] = useState('')
   const [quickAccessError, setQuickAccessError] = useState("")
   const quickAccessRef = useRef<HTMLDivElement>(null)
 
@@ -133,7 +123,9 @@ export default function MainApp() {
   const { theme, setTheme } = useTheme()
   const { clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, aiClipboardEnabled, setAiClipboardEnabled, aiClipboardVisible, setAiClipboardVisible, taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, quickAccessEnabled, setQuickAccessEnabled, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
 
-  useEffect(() => { try { localStorage.setItem(QUICK_ACCESS_STORAGE_KEY, JSON.stringify(quickAccessItems)) } catch (_) {} }, [quickAccessItems])
+  useEffect(() => {
+    invoke('set_quick_access_desktop', { enabled: desktopAccess.enabled }).then(() => setDesktopAccessError('')).catch(error => setDesktopAccessError(String(error)))
+  }, [desktopAccess.enabled])
   useEffect(() => {
     if (!quickAccessOpen) return
     const closeOutside = (event: PointerEvent) => { if (!quickAccessRef.current?.contains(event.target as Node)) setQuickAccessOpen(false) }
@@ -602,8 +594,23 @@ export default function MainApp() {
       </Dialog>
       {/* 窗口设置二级弹窗 */}
       <Dialog open={windowSettingsOpen} onOpenChange={setWindowSettingsOpen}>
-        <DialogContent className="max-w-xs"><DialogHeader><DialogTitle className="text-base">窗口设置</DialogTitle></DialogHeader>
+        <DialogContent className="max-w-xs max-h-[85vh] overflow-y-auto"><DialogHeader><DialogTitle className="text-base">窗口设置</DialogTitle></DialogHeader>
           <div className="space-y-3 py-3">
+            <div className="rounded-lg border border-border p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div><p className="text-xs font-medium">桌面快捷文件夹</p><p className="text-xs text-muted-foreground">轻量悬浮图标，点击展开快捷窗口</p></div>
+                <Switch checked={desktopAccess.enabled} onCheckedChange={enabled => updateDesktopAccess({ enabled })} className="scale-75" />
+              </div>
+              {desktopAccess.enabled && <>
+                <label className="block text-xs">闲置时不透明度 {desktopAccess.opacity}%
+                  <input aria-label="桌面快捷文件夹不透明度" type="range" min="20" max="100" value={desktopAccess.opacity} onChange={event => updateDesktopAccess({ opacity: Number(event.target.value) })} className="mt-2 w-full" />
+                </label>
+                <label className="flex justify-between items-center text-xs">使用后自动收起<Switch checked={desktopAccess.autoHide} onCheckedChange={autoHide => updateDesktopAccess({ autoHide })} className="scale-75" /></label>
+                <Button variant="outline" size="sm" className="w-full" onClick={() => void invoke('set_quick_access_desktop', { enabled: true }).catch(error => setDesktopAccessError(String(error)))}>显示 / 找回桌面面板</Button>
+                <p className="text-xs text-muted-foreground">拖动图标摆放，靠边半隐藏；点击展开。与常用文件入口共用列表。</p>
+              </>}
+              {desktopAccessError && <p role="alert" className="text-xs text-destructive">{desktopAccessError}</p>}
+            </div>
             {[{ k:"窗口置顶", d:"始终显示在最上层", v:alwaysOnTop, fn:(v:boolean)=>{if(v&&desktopSticker)setDesktopSticker(false);setAlwaysOnTop(v)} },
               { k:"常用文件入口", d:"在置顶旁显示本地文件快捷按钮", v:quickAccessEnabled, fn:(v:boolean)=>{setQuickAccessEnabled(v);if(!v)setQuickAccessOpen(false)} },
               { k:"桌面贴纸", d:"贴在桌面上，避免误触", v:desktopSticker, fn:(v:boolean)=>{if(v&&alwaysOnTop)setAlwaysOnTop(false);setDesktopSticker(v)} },

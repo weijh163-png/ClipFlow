@@ -53,6 +53,30 @@ const CLIPBOARD_POPUP_HEIGHT: i32 = 420;
 const POPUP_CURSOR_MARGIN: i32 = 8;
 
 #[tauri::command]
+async fn set_quick_access_desktop(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    // Window creation must run outside the Windows UI thread; serialize duplicate startup requests.
+    static WINDOW_CHANGE: Mutex<()> = Mutex::new(());
+    let _guard = WINDOW_CHANGE.lock().map_err(|e| e.to_string())?;
+    if let Some(window) = app.get_webview_window("quick-access-desktop") {
+        if enabled {
+            window.show().map_err(|e| e.to_string())?;
+            window.emit("quick-access-reveal", ()).map_err(|e| e.to_string())?;
+        } else {
+            window.close().map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    if enabled {
+        tauri::WebviewWindowBuilder::new(&app, "quick-access-desktop", tauri::WebviewUrl::App("index.html?quick-access".into()))
+            .title("快捷文件夹").inner_size(300.0, 400.0)
+            .decorations(false).transparent(true).shadow(false).resizable(false)
+            .always_on_top(true).skip_taskbar(true).visible(false).focused(false)
+            .build().map_err(|e| format!("无法打开桌面快捷文件夹：{e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn open_quick_access_path(path: String, kind: String) -> Result<(), String> {
     use std::path::Path;
     let target = Path::new(&path);
@@ -1074,6 +1098,7 @@ pub fn run() {
         .manage(Mutex::new(initial_print_files.clone()))
         .invoke_handler(tauri::generate_handler![
             open_quick_access_path,
+            set_quick_access_desktop,
             joint_reconciliation::joint_review_create,
             joint_reconciliation::joint_rerun_local,
             joint_reconciliation::joint_review_load,

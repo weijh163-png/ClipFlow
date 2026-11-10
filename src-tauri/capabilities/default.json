@@ -13,7 +13,8 @@
     "screenshot",
     "council",
     "note-*",
-    "ai-reply"
+    "ai-reply",
+    "quick-access-desktop"
   ],
   "permissions": [
     "core:default",
@@ -26,6 +27,7 @@
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-always-on-bottom",
     "core:window:allow-set-position",
+    "core:window:allow-set-size",
     "core:window:allow-outer-position",
     "core:window:allow-outer-size",
     "core:window:allow-cursor-position",
