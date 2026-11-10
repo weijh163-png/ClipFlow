@@ -4,8 +4,10 @@
 
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter};
+use crate::deepseek_client::AIConfig;
 
 use super::{dual_lens, engine, evidence, lenient, prompt, quality_gate, render, roles, skill_adapter, store};
 
@@ -77,6 +79,22 @@ fn expert_roles(conn: &Connection, session_id: &str) -> Vec<String> {
         &[&session_id]).unwrap_or_default().iter()
         .filter_map(|r| r["role_id"].as_str().map(str::to_string))
         .filter(|s| !s.is_empty()).collect();
+    for row in store::query_json(conn,
+        "SELECT DISTINCT m.role_id FROM dc_messages m JOIN dc_roles r ON r.id=m.role_id
+         WHERE m.session_id=?1 AND r.enabled=1 AND m.role_id NOT IN ('leader','orchestrator','reporter','evidence_reviewer')
+         ORDER BY m.seq DESC LIMIT 6", &[&session_id]).unwrap_or_default() {
+        if let Some(id) = row["role_id"].as_str() {
+            if !ids.iter().any(|known| known == id) { ids.push(id.to_string()); }
+        }
+    }
+    for row in store::query_json(conn,
+        "SELECT id FROM dc_roles WHERE enabled=1 AND kind IN ('domain','thinking_expert') ORDER BY kind,id",
+        &[]).unwrap_or_default() {
+        if ids.len() >= 10 { break; }
+        if let Some(id) = row["id"].as_str() {
+            if !ids.iter().any(|known| known == id) { ids.push(id.to_string()); }
+        }
+    }
     if ids.is_empty() { ids.push("planner_a".into()); ids.push("planner_b".into()); }
     ids
 }
@@ -96,17 +114,134 @@ fn roster(conn: &Connection, session_id: &str, kind: &str) -> Vec<String> {
     out
 }
 
-fn turn_order(kind: &str, round: i64, roster: &[String], experts: &[String]) -> Vec<String> {
-    if kind == "JOINT_GROUP" && round == 1 && !experts.is_empty() {
-        let mut first = vec![experts[0].clone(), PRACTICE.into(), experts[0].clone(), HISTORY.into()];
-        first.extend(experts.iter().skip(1).cloned());
-        first
-    } else {
-        roster.to_vec()
+#[derive(Clone)]
+struct SpeakerChoice {
+    role: String,
+    reply_to: Option<String>,
+    reason: String,
+}
+
+fn role_aliases(role_id: &str) -> &'static [&'static str] {
+    match role_id {
+        "finance_tax" => &["财务", "税务", "会计"],
+        "business" => &["销售", "商业", "经营", "客户"],
+        "legal" => &["法务", "法律", "合规"],
+        "tech_arch" => &["技术", "架构"],
+        "cost_benefit" => &["成本", "收益"],
+        "supply_market" => &["供应链", "市场"],
+        "auditor" => &["监察官", "监察"],
+        "devil" => &["质疑官", "质疑"],
+        "first_principles_analyst" => &["第一性原理分析师", "第一性原理"],
+        "steelman_debate_expert" => &["双向钢人辩论专家", "钢人辩论"],
+        "minimum_experiment_designer" => &["最小实验设计师", "实验设计"],
+        "cross_domain_innovation_advisor" => &["跨领域创新顾问", "跨领域"],
+        "practice_strategy_advisor" => &["实践与战略决策顾问", "战略顾问", "实践顾问"],
+        "historical_decision_researcher" => &["历史决策研究员", "历史研究员"],
+        _ => &[],
     }
 }
 
-pub fn start(app: AppHandle, session_id: String, kind: String, focus: String, rounds: i64) -> Result<String, String> {
+fn local_direct_target(conn: &Connection, text: &str, roster: &[String]) -> Option<String> {
+    let question_cues = ["请", "你", "能否", "是否", "有没有", "怎么看", "回答", "解释", "评估", "说说", "告诉", "？", "?"];
+    let mut matches = Vec::new();
+    for role in roster {
+        let name: String = conn.query_row("SELECT name FROM dc_roles WHERE id=?1", [role], |row| row.get(0))
+            .unwrap_or_else(|_| role.clone());
+        let aliases = std::iter::once(name.as_str()).chain(role_aliases(role).iter().copied());
+        for alias in aliases {
+            let Some(start) = text.find(alias) else { continue };
+            let tail = &text[start + alias.len()..];
+            let clause = tail.split(|c| matches!(c, '。' | '；' | '\n')).next().unwrap_or(tail);
+            if question_cues.iter().any(|cue| clause.contains(cue)) {
+                matches.push((start, role.clone()));
+                break;
+            }
+        }
+    }
+    matches.sort_by_key(|(position, _)| *position);
+    matches.last().map(|(_, role)| role.clone())
+}
+
+fn run_messages(conn: &Connection, session_id: &str, run_id: &str) -> Vec<Value> {
+    store::query_json(conn,
+        "SELECT id,seq,role_id,role_name,kind,content,meta FROM dc_messages WHERE session_id=?1 ORDER BY seq",
+        &[&session_id]).unwrap_or_default().into_iter().filter(|row|
+            row["meta"]["run_id"].as_str() == Some(run_id)).collect()
+}
+
+fn discussion_context(conn: &Connection, session_id: &str, role: &str,
+                      reply_to: Option<&str>, inherited: &Value) -> Value {
+    let recent = store::query_json(conn,
+        "SELECT id,role_id,role_name,kind,substr(content,1,1800) AS content,meta FROM dc_messages
+         WHERE session_id=?1 AND role_id!='system' ORDER BY seq DESC LIMIT 24", &[&session_id]).unwrap_or_default();
+    let own = store::query_json(conn,
+        "SELECT id,kind,substr(content,1,1800) AS content,meta FROM dc_messages
+         WHERE session_id=?1 AND role_id=?2 ORDER BY seq DESC LIMIT 5", &[&session_id,&role]).unwrap_or_default();
+    let source = reply_to.and_then(|id| store::one(conn,
+        "SELECT id,role_id,role_name,kind,content,meta FROM dc_messages WHERE session_id=?1 AND id=?2",
+        &[&session_id,&id])).unwrap_or(Value::Null);
+    json!({
+        "original_issue":inherited["original_issue"],
+        "goal_and_constraints":inherited["goal_and_constraints"],
+        "evidence_with_source_status":inherited["evidence_with_source_status"],
+        "current_report":inherited["current_report"],
+        "user_request_this_run":inherited["user_request_this_run"],
+        "message_being_answered_full_text":source,
+        "recent_shared_messages_newest_first":recent,
+        "this_expert_prior_judgments_newest_first":own,
+        "fact_rule":"用户或证据没有确认的客户意愿、报价、账期、金额和外部事实都保持待确认。其他专家的赞同不能把假设升级为事实。"
+    })
+}
+
+async fn choose_speaker(sink: &engine::Sink, config: &AIConfig, conn: &Connection,
+                        session_id: &str, run_id: &str, roster: &[String], inherited: &Value,
+                        turn: usize, previous_id: Option<&str>, spoken: &[String]) -> Result<Option<SpeakerChoice>, String> {
+    if turn == 0 {
+        if let Some(role) = inherited["target_role"]["id"].as_str().filter(|id| roster.iter().any(|item| item == id)) {
+            let reply_to = inherited["reply_to_message"]["id"].as_str().map(str::to_string).or_else(||
+                run_messages(conn, session_id, run_id).into_iter().rev()
+                    .find(|row| row["role_id"].as_str() == Some("user"))
+                    .and_then(|row| row["id"].as_str().map(str::to_string)));
+            return Ok(Some(SpeakerChoice { role: role.to_string(),
+                reply_to,
+                reason: "用户明确指定了回答者".into() }));
+        }
+        if let Some(role) = local_direct_target(conn, inherited["user_request_this_run"].as_str().unwrap_or(""), roster) {
+            let latest_user = run_messages(conn, session_id, run_id).into_iter().rev()
+                .find(|row| row["role_id"].as_str() == Some("user"))
+                .and_then(|row| row["id"].as_str().map(str::to_string));
+            return Ok(Some(SpeakerChoice { role, reply_to: latest_user, reason: "本地识别到明确追问对象".into() }));
+        }
+    }
+    let roles_text = roster.iter().filter_map(|id| store::one(conn,
+        "SELECT id,name,duty,capability FROM dc_roles WHERE id=?1", &[id]))
+        .map(|row| format!("{}｜{}｜职责={}｜擅长={}", row["id"].as_str().unwrap_or(""),
+            row["name"].as_str().unwrap_or(""), row["duty"].as_str().unwrap_or(""),
+            row["capability"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n");
+    let saved_messages = run_messages(conn, session_id, run_id);
+    let transcript = saved_messages.iter().rev().take(14).rev()
+        .map(|row| format!("[{}] {}：{}", row["id"].as_str().unwrap_or(""),
+            row["role_name"].as_str().unwrap_or(""), row["content"].as_str().unwrap_or("")))
+        .collect::<Vec<_>>().join("\n\n");
+    let user = format!("【原议题】\n{}\n\n【本轮用户要求】\n{}\n\n【可选发言人】\n{}\n\n【本轮已保存发言】\n{}\n\n【已经发言的角色】{}\n\n选择下一位真正能减少决策不确定性的专家。明确追问优先；可以让已发言者再次回答。若剩余内容只能由用户/客户确认，或继续发言不会改变建议，decision 写 FINISH。不要为了轮流表态而选人。只输出 JSON：{{\"decision\":\"SPEAK|FINISH\",\"role_id\":\"\",\"reply_to_message_id\":\"\",\"reason\":\"\"}}。reply_to_message_id 必须来自上述记录。",
+        inherited["original_issue"].as_str().unwrap_or(""), inherited["user_request_this_run"].as_str().unwrap_or(""),
+        roles_text, transcript, spoken.join("、"));
+    let selector_system = "你是会议主持人，只负责判断下一位应该回答谁的问题，不替专家作答。提到某人不等于向他发问；以疑问和职责是否匹配为准。";
+    let (parsed, _, _) = engine::ask_for_lens(sink, config, session_id, "DISCUSSION_SELECT", "orchestrator",
+        selector_system, &user, 420).await?;
+    if parsed["decision"].as_str() == Some("FINISH") && turn > 0 { return Ok(None); }
+    let role = parsed["role_id"].as_str().filter(|id| roster.iter().any(|item| item == id))
+        .map(str::to_string).or_else(|| roster.iter().find(|id| !spoken.contains(id)).cloned())
+        .or_else(|| roster.first().cloned()).ok_or_else(|| "本轮没有可用专家".to_string())?;
+    let reply_to = parsed["reply_to_message_id"].as_str().filter(|id| store::one(conn,
+        "SELECT id FROM dc_messages WHERE session_id=?1 AND id=?2", &[&session_id,id]).is_some())
+        .map(str::to_string).or_else(|| previous_id.map(str::to_string));
+    Ok(Some(SpeakerChoice { role, reply_to,
+        reason: parsed["reason"].as_str().unwrap_or("主持人根据当前未决问题选择").to_string() }))
+}
+
+pub fn start(app: AppHandle, session_id: String, kind: String, focus: String, rounds: i64,
+             reply_to_message_id: Option<String>, target_role_id: Option<String>) -> Result<String, String> {
     if !["EXPERT_CONTINUE", "LENS_HANDOFF", "JOINT_GROUP"].contains(&kind.as_str()) {
         return Err("不支持的讨论方式".into());
     }
@@ -123,7 +258,14 @@ pub fn start(app: AppHandle, session_id: String, kind: String, focus: String, ro
             return Err("首轮会议仍在进行，请等它完成后再续议".into());
         }
         let report = latest_report(&conn, &session_id)?;
-        let context = inherited_context(&conn, &session_id, &report, &focus)?;
+        let reply_to = reply_to_message_id.as_deref().and_then(|id| store::one(&conn,
+            "SELECT id,role_id,role_name,content FROM dc_messages WHERE session_id=?1 AND id=?2",
+            &[&session_id,&id]));
+        let target_role = target_role_id.as_deref().and_then(|id| store::one(&conn,
+            "SELECT id,name,duty,capability FROM dc_roles WHERE id=?1 AND enabled=1", &[&id]));
+        let mut context = inherited_context(&conn, &session_id, &report, &focus)?;
+        context["reply_to_message"] = reply_to.clone().unwrap_or(Value::Null);
+        context["target_role"] = target_role.clone().unwrap_or(Value::Null);
         let run_id = store::uid("run");
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute("UPDATE dc_discussion_runs SET status='INTERRUPTED',error='应用上次关闭时讨论未完成',finished_at=?2 WHERE session_id=?1 AND status='RUNNING'",
@@ -141,13 +283,23 @@ pub fn start(app: AppHandle, session_id: String, kind: String, focus: String, ro
             engine::add_message(&tx, &session_id, "system", "系统", "DISCUSSION", "participant_event",
                 "历史决策研究员、实践与战略决策顾问已加入本轮讨论。", "", json!({"run_id":run_id}))?;
         }
-        for role in roster(&tx, &session_id, &kind) {
+        let mut participants = roster(&tx, &session_id, &kind);
+        if let Some(id) = target_role.as_ref().and_then(|role| role["id"].as_str()) {
+            if !participants.iter().any(|known| known == id) { participants.insert(0, id.to_string()); }
+        }
+        for role in participants {
             tx.execute("INSERT INTO dc_discussion_run_participants(run_id,role_id,status,updated_at) VALUES(?1,?2,'WAITING',?3)",
                 params![run_id,role,store::now()]).map_err(|e| e.to_string())?;
         }
+        tx.execute("INSERT INTO dc_discussion_run_participants(run_id,role_id,status,updated_at)
+                    VALUES(?1,'leader','WAITING',?2) ON CONFLICT(run_id,role_id) DO NOTHING",
+            params![run_id,store::now()]).map_err(|e| e.to_string())?;
         if !focus.trim().is_empty() {
             engine::add_message(&tx, &session_id, "user", "你", "DISCUSSION", "user_message",
-                focus.trim(), "", json!({"run_id":run_id}))?;
+                focus.trim(), "", json!({"run_id":run_id,
+                    "reply_to_message_id":reply_to.as_ref().and_then(|row| row["id"].as_str()),
+                    "target_role_id":target_role.as_ref().and_then(|row| row["id"].as_str()),
+                    "handling_status":"PROCESSING"}))?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok((run_id, context))
@@ -233,13 +385,18 @@ pub fn cancel(session_id: String) -> Result<(), String> {
     Ok(())
 }
 
-fn save_turn(conn: &Connection, session_id: &str, run_id: &str, round: i64, role: &str,
+fn save_turn(conn: &Connection, session_id: &str, run_id: &str, turn: i64, role: &str,
              name: &str, text: &str, model: &str, reply_to: Option<&str>, state: &str,
-             evidence_refs: &[String]) -> Result<String, String> {
+             evidence_refs: &[String], selection_reason: &str) -> Result<String, String> {
     let id = store::uid("msg");
     let seq: i64 = conn.query_row("SELECT COALESCE(MAX(seq),0)+1 FROM dc_messages WHERE session_id=?1", [session_id], |r| r.get(0)).unwrap_or(1);
-    let meta = json!({"run_id":run_id,"discussion_round":round,"reply_to_message_id":reply_to,
-        "revision_status":state,"evidence_references":evidence_refs});
+    let reply_to_role = reply_to.and_then(|message_id| conn.query_row(
+        "SELECT role_id FROM dc_messages WHERE session_id=?1 AND id=?2",
+        params![session_id,message_id], |row| row.get::<_,String>(0)).ok());
+    let meta = json!({"run_id":run_id,"discussion_turn":turn,"discussion_round":turn,
+        "reply_to_message_id":reply_to,"reply_to_role_id":reply_to_role,
+        "revision_status":state,"evidence_references":evidence_refs,
+        "selection_reason":selection_reason});
     conn.execute("INSERT INTO dc_messages(id,session_id,seq,role_id,role_name,phase,kind,content,model,meta,created_at)
                   VALUES(?1,?2,?3,?4,?5,'DISCUSSION','discussion_turn',?6,?7,?8,?9)",
         params![id,session_id,seq,role,name,text,model,meta.to_string(),store::now()])
@@ -264,6 +421,26 @@ fn apply_followup_answer(content: &mut Value, answer: &Value, summary: &str, kee
     content["action_flow"] = answer["action_flow"].clone();
     if !answer["unverified"].is_null() { content["unverified"] = answer["unverified"].clone(); }
     if !answer["dissent"].is_null() { content["dissent"] = answer["dissent"].clone(); }
+    for key in ["risks","failure_conditions","open_questions","alternatives","decision_sources"] {
+        if !answer[key].is_null() { content[key] = answer[key].clone(); }
+    }
+}
+
+fn sanitize_message_references(conn: &Connection, session_id: &str, answer: &mut Value) {
+    let valid: HashSet<String> = store::query_json(conn,
+        "SELECT id FROM dc_messages WHERE session_id=?1", &[&session_id]).unwrap_or_default()
+        .into_iter().filter_map(|row| row["id"].as_str().map(str::to_string)).collect();
+    let retain = |value: &mut Value| {
+        if let Some(items) = value.as_array_mut() {
+            items.retain(|item| item.as_str().is_some_and(|id| valid.contains(id)));
+        } else if !value.is_null() {
+            *value = json!([]);
+        }
+    };
+    retain(&mut answer["decision_sources"]);
+    if let Some(nodes) = answer["action_flow"]["nodes"].as_array_mut() {
+        for node in nodes { retain(&mut node["source_message_ids"]); }
+    }
 }
 
 async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, rounds: i64,
@@ -272,9 +449,12 @@ async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, ro
     let config = engine::load_free_config_for_lens()?;
     let conn = store::open()?;
     let mut errors = Vec::<String>::new();
-    let mut response = Value::Null;
-    let mut synthesis = String::new();
-    let roster = roster(&conn, session_id, kind);
+    let mut response: Value;
+    let synthesis: String;
+    let mut roster = roster(&conn, session_id, kind);
+    if let Some(target) = context["target_role"]["id"].as_str() {
+        if !roster.iter().any(|role| role == target) { roster.insert(0, target.to_string()); }
+    }
     let issue = context["original_issue"].as_str().unwrap_or("");
     event(app, session_id, "新一轮讨论已开始，上一版报告仍可查看", "RUNNING");
 
@@ -295,62 +475,96 @@ async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, ro
         synthesis = output.synthesis;
         response = output.rounds.last().map(|r| r.parsed.clone()).unwrap_or(Value::Null);
     } else {
-        let experts = expert_roles(&conn, session_id);
-        let mut previous: Option<(String, String, String)> = None;
-        let mut all_turns: Vec<Value> = Vec::new();
-        for round in 1..=rounds {
-            let order = turn_order(kind, round, &roster, &experts);
-            for role in order {
-                engine::gate(rt, &sink, session_id, "DISCUSSION").await?;
-                participant_status(&conn, run_id, &role, "ANALYZING", None);
-                let row = store::one(&conn, "SELECT name,system_prompt FROM dc_roles WHERE id=?1", &[&role]);
-                let name = row.as_ref().and_then(|v| v["name"].as_str()).unwrap_or(&role).to_string();
-                let system = if role == HISTORY || role == PRACTICE {
-                    skill_adapter::prepare(&role, issue, "参与专家群聊，针对实际发言回应；现实证据优先。", None).system
-                } else {
-                    prompt::with_plain_language_rule(row.as_ref().and_then(|v| v["system_prompt"].as_str()).unwrap_or("你是严谨的决策专家。"))
-                };
-                let prior = previous.as_ref().map(|(_, who, text)| format!("【紧接上一位 {who} 的真实发言】\n{text}")).unwrap_or_default();
-                let user = format!("【完整继承上下文】\n{}\n\n{prior}\n\n这是第 {round}/{rounds} 轮。请针对上一位的具体观点回应，可质疑或坚持分歧；说明引用了哪些已核实证据 ID，哪些仍是假设，以及你的意见是否修订。可用 JSON 字段 text、evidence_refs、revision_status；自然语言也可，不能编造证据 ID。只写真实判断，不为凑群聊制造一致。", context);
-                match engine::ask_for_lens(&sink, &config, session_id, "DISCUSSION", &role, &system, &user, 1800).await {
-                    Ok((parsed, model, raw)) if !raw.trim().is_empty() => {
-                        let display = lenient::parse_lenient(&raw).display_text();
-                        let reply_id = previous.as_ref().map(|(id, _, _)| id.as_str());
-                        let state = if round > 1 || previous.is_some() { "RESPONDED" } else { "INITIAL" };
-                        let allowed: Vec<String> = context["evidence_with_source_status"].as_array().into_iter().flatten()
-                            .filter_map(|row| row["id"].as_str().map(str::to_string)).collect();
-                        let refs: Vec<String> = parsed["evidence_refs"].as_array().into_iter().flatten()
-                            .filter_map(Value::as_str).filter(|id| allowed.iter().any(|known| known == id))
-                            .map(str::to_string).collect();
-                        let revision = parsed["revision_status"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(state);
-                        let id = save_turn(&conn, session_id, run_id, round, &role, &name, &display, &model, reply_id, revision, &refs)?;
-                        all_turns.push(json!({"id":id,"role":role,"round":round,"text":display,"parsed":parsed}));
-                        previous = Some((id, name, display));
-                        participant_status(&conn, run_id, &role, "SPOKE", None);
-                        event(app, session_id, "有新的专家发言", "RUNNING");
-                    }
-                    Ok(_) => { errors.push(format!("{name} 第 {round} 轮返回空内容")); participant_status(&conn, run_id, &role, "FAILED", Some("返回空内容")); },
-                    Err(error) => { errors.push(format!("{name} 第 {round} 轮失败：{error}")); participant_status(&conn, run_id, &role, "FAILED", Some(&error)); },
+        let max_turns = (rounds as usize * 3).clamp(2, 8);
+        let mut previous_id = context["reply_to_message"]["id"].as_str().map(str::to_string);
+        let mut spoken = Vec::<String>::new();
+        let mut turn_ids = Vec::<String>::new();
+        for turn_index in 0..max_turns {
+            engine::gate(rt, &sink, session_id, "DISCUSSION").await?;
+            let choice = match choose_speaker(&sink, &config, &conn, session_id, run_id,
+                &roster, context, turn_index, previous_id.as_deref(), &spoken).await {
+                Ok(choice) => choice,
+                Err(error) => {
+                    errors.push(format!("选择下一位发言人失败：{error}"));
+                    roster.iter().find(|role| !spoken.contains(role)).cloned()
+                        .or_else(|| roster.first().cloned())
+                        .map(|role| SpeakerChoice { role, reply_to: previous_id.clone(),
+                            reason: "主持能力不可用，按本轮尚未发言的专家继续".into() })
+                }
+            };
+            let Some(choice) = choice else { break };
+            let role = choice.role;
+            participant_status(&conn, run_id, &role, "ANALYZING", None);
+            let row = store::one(&conn, "SELECT name,system_prompt,duty,capability FROM dc_roles WHERE id=?1", &[&role]);
+            let name = row.as_ref().and_then(|v| v["name"].as_str()).unwrap_or(&role).to_string();
+            let system = if role == HISTORY || role == PRACTICE {
+                skill_adapter::prepare(&role, issue,
+                    "参与专家群聊。先回答被问的具体问题；引用现实材料，未知事实保持待确认。", None).system
+            } else {
+                let base = row.as_ref().and_then(|v| v["system_prompt"].as_str()).unwrap_or("你是严谨的决策专家。");
+                let duty = row.as_ref().and_then(|v| v["duty"].as_str()).unwrap_or("");
+                let capability = row.as_ref().and_then(|v| v["capability"].as_str()).unwrap_or("");
+                prompt::with_plain_language_rule(&format!("{base}\n你的职责：{duty}\n你擅长判断：{capability}\n超出边界的问题明确留待其他人或用户确认。"))
+            };
+            let speaker_context = discussion_context(&conn, session_id, &role, choice.reply_to.as_deref(), context);
+            let user = format!("【本次只给你的一份上下文】\n{}\n\n请只生成你这一位专家的一条发言。有人问你，先直接回答那件事；可以赞成、追问、坚持或修改判断，把理由说清楚即可。不要复述所有背景，不要寒暄，不必每次总结或以问题结尾。未知的客户意愿、报价、账期、金额等事实明确写为待确认，不能由别的专家替用户补齐。\n\n可返回 JSON：{{\"text\":\"自然中文发言\",\"evidence_refs\":[],\"revision_status\":\"INITIAL|RESPONDED|REVISED|MAINTAINED\",\"unresolved\":[]}}；解析失败时保留可读正文。证据 ID 只能使用上下文已有 ID。", speaker_context);
+            match engine::ask_for_lens(&sink, &config, session_id, "DISCUSSION", &role, &system, &user, 1800).await {
+                Ok((parsed, model, raw)) if !raw.trim().is_empty() => {
+                    let display = lenient::parse_lenient(&raw).display_text();
+                    let state = if turn_index == 0 { "INITIAL" } else { "RESPONDED" };
+                    let allowed: Vec<String> = context["evidence_with_source_status"].as_array().into_iter().flatten()
+                        .filter_map(|row| row["id"].as_str().map(str::to_string)).collect();
+                    let refs: Vec<String> = parsed["evidence_refs"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_str).filter(|id| allowed.iter().any(|known| known == id))
+                        .map(str::to_string).collect();
+                    let revision = parsed["revision_status"].as_str().filter(|value| !value.trim().is_empty()).unwrap_or(state);
+                    let id = save_turn(&conn, session_id, run_id, (turn_index + 1) as i64, &role, &name,
+                        &display, &model, choice.reply_to.as_deref(), revision, &refs, &choice.reason)?;
+                    previous_id = Some(id.clone());
+                    turn_ids.push(id);
+                    spoken.push(role.clone());
+                    participant_status(&conn, run_id, &role, "SPOKE", None);
+                    event(app, session_id, &format!("{name} 已回应当前问题"), "RUNNING");
+                }
+                Ok(_) => {
+                    errors.push(format!("{name} 返回空内容"));
+                    participant_status(&conn, run_id, &role, "FAILED", Some("返回空内容"));
+                }
+                Err(error) => {
+                    errors.push(format!("{name} 发言失败：{error}"));
+                    participant_status(&conn, run_id, &role, "FAILED", Some(&error));
                 }
             }
         }
-        if all_turns.is_empty() { return Err(format!("没有专家形成可用意见：{}", errors.join("；"))); }
+        if turn_ids.is_empty() { return Err(format!("没有专家形成可用意见：{}", errors.join("；"))); }
+
         engine::gate(rt, &sink, session_id, "DISCUSSION").await?;
+        participant_status(&conn, run_id, "leader", "ANALYZING", None);
         let chair_system = store::one(&conn, "SELECT system_prompt FROM dc_roles WHERE id='leader'", &[])
             .and_then(|v| v["system_prompt"].as_str().map(str::to_string)).unwrap_or_else(|| "你是决策委员会的综合角色。".into());
-        let chair_prompt = format!("【原议题与完整上下文】\n{context}\n\n【本次真实发言，按顺序】\n{}\n\n请综合形成新版报告。允许维持原推荐，但须说明原因。保留真实分歧和风险。只基于这些发言与已登记证据，输出 JSON：{{\"title\":\"\",\"summary\":\"\",\"why_this\":\"\",\"steps\":[],\"action_flow\":{{\"nodes\":[],\"edges\":[]}},\"warning_thresholds\":[],\"unverified\":[],\"dissent\":{{\"text\":\"\"}},\"keep_original\":false,\"change_reason\":\"\"}}。不确定的行动路线留空。", all_turns.iter().map(|t| format!("{}：{}",t["role"],t["text"])).collect::<Vec<_>>().join("\n\n"));
+        let saved_turns = run_messages(&conn, session_id, run_id).into_iter()
+            .filter(|row| row["kind"].as_str() == Some("discussion_turn") && row["role_id"].as_str() != Some("leader"))
+            .collect::<Vec<_>>();
+        let transcript = saved_turns.iter().map(|row| format!("[消息 {}] {}：{}",
+            row["id"].as_str().unwrap_or(""), row["role_name"].as_str().unwrap_or("专家"),
+            row["content"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n\n");
+        let chair_prompt = format!("【原议题与继承上下文】\n{context}\n\n【从数据库重新读取的本轮真实发言】\n{transcript}\n\n请基于本场实际保存的发言形成新版报告，不得补造未出现的共识。重要异议改变建议时，写明改变原因；仍有分歧时，写明哪个待确认条件会改变选择。若剩余问题只能由用户或客户回答，按已知材料给出下一步并结束。\n\n只输出 JSON：{{\"title\":\"\",\"summary\":\"\",\"why_this\":\"\",\"steps\":[],\"risks\":[],\"failure_conditions\":[],\"open_questions\":[],\"action_flow\":{{\"nodes\":[{{\"id\":\"\",\"title\":\"\",\"type\":\"action|decision|continue|pause|adjust|stop\",\"action\":\"\",\"source_message_ids\":[]}}],\"edges\":[{{\"from\":\"\",\"to\":\"\",\"condition\":\"\"}}]}},\"decision_sources\":[],\"warning_thresholds\":[],\"unverified\":[],\"dissent\":{{\"text\":\"\"}},\"keep_original\":false,\"change_reason\":\"\"}}。source_message_ids 与 decision_sources 只能填写上面方括号中的真实消息 ID；不确定的行动路线留空。" );
         let (_, model, raw) = engine::ask_for_lens(&sink, &config, session_id, "DISCUSSION", "leader",
             &prompt::with_plain_language_rule(&chair_system), &chair_prompt, 2600).await?;
         if raw.trim().is_empty() { return Err("综合角色未返回结论，已保存专家发言".into()); }
         let parsed = lenient::parse_lenient(&raw);
-        synthesis = parsed.as_value().and_then(|v| v["summary"].as_str())
-            .filter(|s| !s.trim().is_empty()).map(str::to_string).unwrap_or_else(|| parsed.display_text());
+        synthesis = parsed.as_value().and_then(|value| value["summary"].as_str())
+            .filter(|value| !value.trim().is_empty()).map(str::to_string).unwrap_or_else(|| parsed.display_text());
         response = parsed.as_value().cloned().unwrap_or(Value::Null);
-        let reply_id = previous.as_ref().map(|(id,_,_)| id.as_str());
-        save_turn(&conn, session_id, run_id, rounds, "leader", "议长", &synthesis, &model, reply_id, "SYNTHESIZED", &[])?;
+        let leader_id = save_turn(&conn, session_id, run_id, (turn_ids.len() + 1) as i64, "leader", "议长",
+            &synthesis, &model, previous_id.as_deref(), "SYNTHESIZED", &[], "综合本轮已保存的真实发言")?;
+        turn_ids.push(leader_id);
+        participant_status(&conn, run_id, "leader", "SPOKE", None);
+        response["turn_message_ids"] = json!(turn_ids);
     }
 
     if synthesis.trim().is_empty() { return Err("本轮没有可用的综合结论".into()); }
+    sanitize_message_references(&conn, session_id, &mut response);
     let source_id: String = conn.query_row("SELECT source_report_id FROM dc_discussion_runs WHERE id=?1", [run_id], |row| row.get(0))
         .map_err(|e| format!("读取续议来源失败：{e}"))?;
     let source = store::one(&conn, "SELECT * FROM dc_reports WHERE id=?1", &[&source_id])
@@ -379,6 +593,7 @@ async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, ro
     content["previous_recommendation"] = old;
     content["discussion_run"] = json!({"id":run_id,"kind":kind,"source_version":source["version"],
         "participants":roster,"rounds":rounds,"kept_original":keep,"change_reason":response["change_reason"],
+        "turn_message_ids":response["turn_message_ids"],
         "partial":!errors.is_empty(),"errors":errors,"review_state":"NOT_INDEPENDENTLY_REVIEWED"});
     if kind == "LENS_HANDOFF" {
         content["lens"] = json!({"mode":"EXPERT_PLUS_DUAL_REVIEW","changed":!keep,
@@ -401,8 +616,16 @@ async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, ro
     tx.execute("UPDATE dc_discussion_runs SET status=?2,output_report_id=?3,output_version=?4,finished_at=?5 WHERE id=?1",
         params![run_id,if errors.is_empty(){"COMPLETED"}else{"PARTIAL"},report_id,version,store::now()])
         .map_err(|e| e.to_string())?;
-    tx.execute("UPDATE dc_discussion_run_participants SET status='DONE',updated_at=?2 WHERE run_id=?1 AND status='SPOKE'",
+    tx.execute("UPDATE dc_discussion_run_participants SET status='DONE',updated_at=?2 WHERE run_id=?1 AND status IN ('SPOKE','WAITING')",
         params![run_id,store::now()]).map_err(|e| e.to_string())?;
+    let user_messages = store::query_json(&tx,
+        "SELECT id,meta FROM dc_messages WHERE session_id=?1 AND role_id='user' ORDER BY seq", &[&session_id])?;
+    for row in user_messages.into_iter().filter(|row| row["meta"]["run_id"].as_str() == Some(run_id)) {
+        let mut meta = row["meta"].clone();
+        meta["handling_status"] = json!("APPLIED");
+        tx.execute("UPDATE dc_messages SET meta=?2 WHERE id=?1",
+            params![row["id"].as_str().unwrap_or(""),meta.to_string()]).map_err(|e| e.to_string())?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
     event(app, session_id, &format!("第 {version} 版报告已生成"), "COMPLETED");
     Ok(())
@@ -444,13 +667,13 @@ mod tests {
         assert_eq!(inherited["evidence_with_source_status"][0]["status"], "UNVERIFIED");
         assert_eq!(inherited["current_report"]["recommendation"]["summary"], "暂缓扩张");
         assert_eq!(inherited["user_request_this_run"], "若融资到账呢");
-        let first = save_turn(&conn,"s","run1",1,"planner_a","专家A","暂缓","local",None,"INITIAL",&[]).unwrap();
-        let second = save_turn(&conn,"s","run1",1,PRACTICE,"实践顾问","若到账可试点","local",Some(&first),"RESPONDED",&["e".into()]).unwrap();
+        let first = save_turn(&conn,"s","run1",1,"planner_a","专家A","暂缓","local",None,"INITIAL",&[],"开场选择").unwrap();
+        let second = save_turn(&conn,"s","run1",2,PRACTICE,"实践顾问","若到账可试点","local",Some(&first),"RESPONDED",&["e".into()],"回应专家A").unwrap();
         let rows = store::query_json(&conn,"SELECT id,meta FROM dc_messages WHERE session_id='s' ORDER BY seq",&[]).unwrap();
         assert_eq!(rows[0]["id"], first);
         assert_eq!(rows[1]["id"], second);
         assert_eq!(rows[1]["meta"]["reply_to_message_id"], first);
-        assert_eq!(rows[1]["meta"]["discussion_round"], 1);
+        assert_eq!(rows[1]["meta"]["discussion_turn"], 2);
         assert_eq!(rows[1]["meta"]["evidence_references"][0], "e");
         assert_eq!(latest_report(&conn,"s").unwrap()["version"],1);
         conn.execute("INSERT INTO dc_discussion_runs(id,session_id,kind,status,rounds,input_context,source_report_id,source_version,started_at) VALUES('a','s','EXPERT_CONTINUE','RUNNING',1,'{}','r',1,1)",[]).unwrap();
@@ -477,13 +700,12 @@ mod tests {
     }
 
     #[test]
-    fn joint_round_is_an_exchange_and_stops_at_requested_bound() {
-        let experts = vec!["planner_a".to_string(), "planner_b".to_string()];
-        let roster = vec![experts[0].clone(), experts[1].clone(), PRACTICE.into(), HISTORY.into()];
-        assert_eq!(turn_order("JOINT_GROUP",1,&roster,&experts),
-            vec!["planner_a",PRACTICE,"planner_a",HISTORY,"planner_b"].into_iter().map(str::to_string).collect::<Vec<_>>());
-        assert_eq!(turn_order("JOINT_GROUP",2,&roster,&experts),roster);
-        assert_eq!(turn_order("JOINT_GROUP",3,&roster,&experts),roster);
-        assert_eq!(turn_order("EXPERT_CONTINUE",1,&experts,&experts),experts);
+    fn direct_question_wins_over_a_plain_mention() {
+        let conn = Connection::open_in_memory().unwrap();
+        store::migrate(&conn).unwrap();
+        roles::seed(&conn).unwrap();
+        let available = vec!["finance_tax".to_string(), "business".to_string()];
+        assert_eq!(local_direct_target(&conn, "财务已经提到风险。销售，请回答客户为什么会接受？", &available),
+            Some("business".to_string()));
     }
 }

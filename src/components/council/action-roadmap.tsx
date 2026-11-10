@@ -5,6 +5,7 @@ type NodeType = "action" | "decision" | "continue" | "pause" | "adjust" | "stop"
 type RoadNode = {
   id: string; title: string; type: NodeType; action: string; prerequisite: string
   outcome: string; checkpoint: string; risk: string; stopCondition: string; evidence: string
+  sourceMessageIds: string[]
 }
 type RoadEdge = { from: string; to: string; condition: string }
 
@@ -30,13 +31,14 @@ export function roadmapFromReport(payload: any): { nodes: RoadNode[]; edges: Roa
         prerequisite: clean(raw.prerequisite), outcome: clean(raw.outcome),
         checkpoint: clean(raw.checkpoint), risk: clean(raw.risk),
         stopCondition: clean(raw.stop_condition), evidence: clean(raw.evidence),
+        sourceMessageIds: Array.isArray(raw.source_message_ids) ? raw.source_message_ids.filter((id: unknown) => typeof id === "string" && id.trim()) : [],
       })
     }
     if (nodes.length > 0) {
       const order = new Map(nodes.map((node, index) => [node.id, index]))
       const edges: RoadEdge[] = Array.isArray(source.edges) ? source.edges.slice(0, 30)
-        .filter((edge: any) => typeof edge?.from === "string" && typeof edge?.to === "string"
-          && (order.get(edge.from) ?? -1) >= 0 && (order.get(edge.to) ?? -1) > (order.get(edge.from) ?? -1))
+        .filter((edge: any) => typeof edge?.from === "string" && typeof edge?.to === "string" && edge.from !== edge.to
+          && (order.get(edge.from) ?? -1) >= 0 && (order.get(edge.to) ?? -1) >= 0)
         .map((edge: any) => ({ from: edge.from, to: edge.to, condition: clean(edge.condition) })) : []
       return { nodes, edges, source: "structured" }
     }
@@ -46,12 +48,12 @@ export function roadmapFromReport(payload: any): { nodes: RoadNode[]; edges: Roa
     id: `step-${index + 1}`, title: clean(step.title) || clean(step.action), type: "action",
     action: clean(step.action), prerequisite: clean(step.prerequisite), outcome: clean(step.outcome),
     checkpoint: clean(step.checkpoint), risk: clean(step.risk), stopCondition: clean(step.stop_condition),
-    evidence: clean(step.evidence),
+    evidence: clean(step.evidence), sourceMessageIds: [],
   }))
   return { nodes, edges: nodes.slice(1).map((node, index) => ({ from: nodes[index].id, to: node.id, condition: "" })), source: "steps" }
 }
 
-export function ActionRoadmap({ payload }: { payload: any }) {
+export function ActionRoadmap({ payload, onTraceMessage }: { payload: any; onTraceMessage?: (messageId: string) => void }) {
   const graph = useMemo(() => roadmapFromReport(payload), [payload])
   const [selectedId, setSelectedId] = useState("")
   const selected = graph.nodes.find(node => node.id === selectedId) || graph.nodes[0]
@@ -59,7 +61,10 @@ export function ActionRoadmap({ payload }: { payload: any }) {
 
   const depths = new Map(graph.nodes.map((node, index) => [node.id, graph.source === "steps" ? index : 0]))
   if (graph.source === "structured") {
-    for (const edge of graph.edges) depths.set(edge.to, Math.max(depths.get(edge.to) || 0, (depths.get(edge.from) || 0) + 1))
+    const order = new Map(graph.nodes.map((node, index) => [node.id, index]))
+    for (const edge of graph.edges) if ((order.get(edge.to) || 0) > (order.get(edge.from) || 0)) {
+      depths.set(edge.to, Math.max(depths.get(edge.to) || 0, (depths.get(edge.from) || 0) + 1))
+    }
   }
   const rows = new Map<number, number>()
   const positions = new Map(graph.nodes.map(node => {
@@ -80,7 +85,12 @@ export function ActionRoadmap({ payload }: { payload: any }) {
           const from = positions.get(edge.from), to = positions.get(edge.to)
           if (!from || !to) return null
           const x1 = from.x + 196, y1 = from.y + 38, x2 = to.x - 7, y2 = to.y + 38
-          return <g key={`${edge.from}-${edge.to}-${index}`}><path d={`M${x1} ${y1} C${x1 + 18} ${y1}, ${x2 - 18} ${y2}, ${x2} ${y2}`} markerEnd="url(#cv-road-arrow)" />
+          const backward = x2 <= x1
+          const bend = backward ? Math.max(y1, y2) + 42 : y1
+          const path = backward
+            ? `M${x1} ${y1} C${x1 + 30} ${bend}, ${x2 - 30} ${bend}, ${x2} ${y2}`
+            : `M${x1} ${y1} C${x1 + 18} ${y1}, ${x2 - 18} ${y2}, ${x2} ${y2}`
+          return <g className={backward ? "is-return" : ""} key={`${edge.from}-${edge.to}-${index}`}><path d={path} markerEnd="url(#cv-road-arrow)" />
             {edge.condition && <text x={(x1 + x2) / 2} y={(y1 + y2) / 2 - 7} textAnchor="middle">{edge.condition.slice(0, 10)}</text>}</g>
         })}
       </svg>
@@ -97,6 +107,8 @@ export function ActionRoadmap({ payload }: { payload: any }) {
       <div className="cv-roadmap-detail-grid"><Detail label="前置条件" value={selected.prerequisite} /><Detail label="预期成果" value={selected.outcome} />
         <Detail label="完成标准" value={selected.checkpoint} /><Detail label="主要风险" value={selected.risk} />
         <Detail label="暂停或停止条件" value={selected.stopCondition} /><Detail label="关联证据" value={selected.evidence} /></div>
+      {selected.sourceMessageIds.length > 0 && <div className="cv-roadmap-sources"><span>结论来自</span>{selected.sourceMessageIds.map((messageId, index) =>
+        <button key={messageId} onClick={() => onTraceMessage?.(messageId)}>发言 {index + 1}</button>)}</div>}
       {graph.edges.filter(edge => edge.from === selected.id).map((edge, index) => <p className="cv-roadmap-next" key={index}>
         <ArrowRight size={13} /> {edge.condition ? `${edge.condition}：` : "完成后："}{graph.nodes.find(node => node.id === edge.to)?.title}
       </p>)}

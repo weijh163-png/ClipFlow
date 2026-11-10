@@ -41,6 +41,7 @@ export default function CouncilApp() {
   const [live, setLive] = useState<string>("")
   const [toast, setToast] = useState<{ tone: "info" | "error" | "ok"; text: string } | null>(null)
   const [loading, setLoading] = useState(false)
+  const [traceMessageId, setTraceMessageId] = useState("")
   const currentIdRef = useRef<string | null>(null)
   currentIdRef.current = currentId
 
@@ -119,6 +120,7 @@ export default function CouncilApp() {
   useEffect(() => {
     if (!currentId) { setBundle(null); return }
     setLive("")
+    setTraceMessageId("")
     void loadBundle(currentId)
   }, [currentId, loadBundle])
 
@@ -162,9 +164,10 @@ export default function CouncilApp() {
     }
   }
 
-  const startDiscussion = (kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number) => {
+  const startDiscussion = (kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number,
+    options: { replyToMessageId?: string; targetRoleId?: string } = {}) => {
     if (!currentId) return
-    void run("新一轮讨论", () => api.startDiscussion(currentId, kind, focus, rounds).then(() => {}))
+    void run("新一轮讨论", () => api.startDiscussion(currentId, kind, focus, rounds, options).then(() => {}))
   }
 
   return (
@@ -339,14 +342,16 @@ export default function CouncilApp() {
               {tab === "cockpit" && bundle.report && (
                 <ReportView bundle={bundle}
                   onApprove={payload => run("记录裁决", () => api.approve({ ...payload, session_id: bundle.session.id }))}
-                  onExport={handleExport} onStartDiscussion={startDiscussion} notify={notify} />
+                  onExport={handleExport} onStartDiscussion={startDiscussion} notify={notify}
+                  onTraceMessage={messageId => { setTraceMessageId(messageId); setTab("chat") }} />
               )}
               {tab === "chat" && (
                 <ChatView
                   bundle={bundle}
+                  focusMessageId={traceMessageId}
                   onStartDiscussion={startDiscussion}
                   onInviteRole={roleId => run("邀请专家", () => api.inviteDiscussionRole(bundle.session.id, roleId))}
-                  onSay={text => run("留言", () => api.say(bundle.session.id, text))}
+                  onSay={(text, options) => run("留言", () => api.say(bundle.session.id, text, options))}
                   onRecheck={(focus, roleId) => run("定向复议", () => api.recheck(bundle.session.id, focus, roleId))}
                   notify={notify}
                 />

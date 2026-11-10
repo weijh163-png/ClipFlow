@@ -570,8 +570,9 @@ pub fn dc_start(app: tauri::AppHandle, session_id: String) -> Result<(), String>
 
 #[tauri::command]
 pub fn dc_start_discussion(app: tauri::AppHandle, session_id: String, kind: String,
-                           focus: String, rounds: i64) -> Result<String, String> {
-    discussion::start(app, session_id, kind, focus, rounds)
+                           focus: String, rounds: i64, reply_to_message_id: Option<String>,
+                           target_role_id: Option<String>) -> Result<String, String> {
+    discussion::start(app, session_id, kind, focus, rounds, reply_to_message_id, target_role_id)
 }
 
 #[tauri::command]
@@ -770,8 +771,17 @@ pub fn dc_delete_session(session_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn dc_user_message(session_id: String, text: String) -> Result<(), String> {
+pub fn dc_user_message(session_id: String, text: String,
+                       reply_to_message_id: Option<String>, target_role_id: Option<String>) -> Result<(), String> {
     let conn = store::open()?;
+    if text.trim().is_empty() { return Err("留言不能为空".into()); }
+    let reply_to = reply_to_message_id.filter(|id| conn.query_row(
+        "SELECT COUNT(*) FROM dc_messages WHERE session_id=?1 AND id=?2",
+        rusqlite::params![session_id, id], |row| row.get::<_, i64>(0),
+    ).unwrap_or(0) == 1);
+    let target_role = target_role_id.filter(|id| conn.query_row(
+        "SELECT COUNT(*) FROM dc_roles WHERE id=?1 AND enabled=1", [id], |row| row.get::<_, i64>(0),
+    ).unwrap_or(0) == 1);
     let pending: i64 = conn.query_row(
         "SELECT COUNT(*) FROM dc_discussion_runs WHERE session_id=?1 AND status='RUNNING'",
         [&session_id], |row| row.get(0)).unwrap_or(0);
@@ -785,8 +795,10 @@ pub fn dc_user_message(session_id: String, text: String) -> Result<(), String> {
     conn.execute(
         "INSERT INTO dc_messages(id,session_id,seq,role_id,role_name,phase,kind,content,model,meta,created_at)
          VALUES(?1,?2,?3,'user','你','','user_message',?4,NULL,?5,?6)",
-        rusqlite::params![store::uid("msg"), session_id, seq, text,
-            json!({"next_run_only":pending > 0}).to_string(), store::now()],
+        rusqlite::params![store::uid("msg"), session_id, seq, text.trim(),
+            json!({"next_run_only":pending > 0,"reply_to_message_id":reply_to,
+                "target_role_id":target_role,
+                "handling_status":if pending > 0 { "NEXT_RUN" } else { "RECORDED" }}).to_string(), store::now()],
     )
     .map_err(|e| format!("写入消息失败：{e}"))?;
     Ok(())

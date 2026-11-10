@@ -9,6 +9,7 @@ type Props = {
   onApprove: (payload: Record<string, any>) => void
   onExport: () => void
   onStartDiscussion: (kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number) => void
+  onTraceMessage?: (messageId: string) => void
   notify: (text: string, tone?: "info" | "error" | "ok") => void
 }
 
@@ -23,7 +24,7 @@ const ACTIONS: Action[] = [
   { key: "REJECTED", label: "驳回", icon: ThumbsDown, hint: "必须写原因" },
 ]
 
-export function ReportView({ bundle, onApprove, onExport, onStartDiscussion, notify }: Props) {
+export function ReportView({ bundle, onApprove, onExport, onStartDiscussion, onTraceMessage, notify }: Props) {
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null)
   const [followup, setFollowup] = useState("")
   const [rounds, setRounds] = useState(2)
@@ -157,7 +158,7 @@ export function ReportView({ bundle, onApprove, onExport, onStartDiscussion, not
         <div><span>尚未核实的事实</span><p>{Array.isArray(payload.unverified) && payload.unverified.length ? payload.unverified.join("；") : "本版报告未单列待核实事实，请结合证据页查看。"}</p></div>
       </div>
 
-      <ActionRoadmap payload={payload} />
+      <ActionRoadmap payload={payload} onTraceMessage={onTraceMessage} />
 
       <section className="cv-report-followup" aria-label="继续开会">
         <div><p className="cv-eyebrow">同一议题 · 下一轮</p><h3>继续把问题讨论清楚</h3>

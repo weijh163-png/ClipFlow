@@ -341,8 +341,10 @@ export const api = {
   getSession: (sessionId: string) => invoke<Bundle>("dc_get_session", { sessionId }),
   setConsent: (sessionId: string, consent: boolean) => invoke<void>("dc_set_consent", { sessionId, consent }),
   start: (sessionId: string) => invoke<void>("dc_start", { sessionId }),
-  startDiscussion: (sessionId: string, kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number) =>
-    invoke<string>("dc_start_discussion", { sessionId, kind, focus, rounds }),
+  startDiscussion: (sessionId: string, kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number,
+    options: { replyToMessageId?: string; targetRoleId?: string } = {}) =>
+    invoke<string>("dc_start_discussion", { sessionId, kind, focus, rounds,
+      replyToMessageId: options.replyToMessageId || null, targetRoleId: options.targetRoleId || null }),
   inviteDiscussionRole: (sessionId: string, roleId: string) => invoke<void>("dc_invite_discussion_role", { sessionId, roleId }),
   removeDiscussionLens: (sessionId: string, roleId: string) => invoke<void>("dc_remove_discussion_lens", { sessionId, roleId }),
   cancelDiscussion: (sessionId: string) => invoke<void>("dc_cancel_discussion", { sessionId }),
@@ -350,7 +352,9 @@ export const api = {
   resume: (sessionId: string) => invoke<void>("dc_resume", { sessionId }),
   cancel: (sessionId: string) => invoke<void>("dc_cancel", { sessionId }),
   remove: (sessionId: string) => invoke<void>("dc_delete_session", { sessionId }),
-  say: (sessionId: string, text: string) => invoke<void>("dc_user_message", { sessionId, text }),
+  say: (sessionId: string, text: string, options: { replyToMessageId?: string; targetRoleId?: string } = {}) =>
+    invoke<void>("dc_user_message", { sessionId, text,
+      replyToMessageId: options.replyToMessageId || null, targetRoleId: options.targetRoleId || null }),
   addEvidence: (payload: Record<string, any>) => invoke<string>("dc_add_evidence", { payload }),
   markEvidence: (evidenceId: string, note: string) => invoke<void>("dc_mark_evidence", { evidenceId, note }),
   calc: (sessionId: string, expression: string, label: string) =>
