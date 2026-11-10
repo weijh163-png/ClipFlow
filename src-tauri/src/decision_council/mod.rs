@@ -23,6 +23,7 @@ pub mod skill_adapter;
 pub mod store;
 
 use serde_json::{json, Value};
+pub mod model_selection;
 use tauri::Manager;
 
 // ── 窗口 ─────────────────────────────────────────────────────────
@@ -1155,6 +1156,15 @@ pub async fn dc_probe_models(refresh: bool) -> Result<Value, String> {
         "note": "只有实测返回 200 且正文非空的端点才会进入委员会队列；成功端点按本次延迟优先，两个独立角色会优先使用不同模型。",
     }))
 }
+
+#[tauri::command]
+pub fn dc_model_scan_status() -> Value { model_selection::status() }
+#[tauri::command]
+pub fn dc_cancel_model_scan() { model_selection::cancel(); }
+#[tauri::command]
+pub async fn dc_scan_free_models(app: tauri::AppHandle) -> Result<Value,String> { model_selection::scan(app).await }
+#[tauri::command]
+pub fn dc_apply_model_plan(scan_id:String,strategy:String)->Result<Value,String>{model_selection::apply(scan_id,strategy)}
 
 /// 确定性计算：唯一能把证据标为 CALC_VERIFIED 的路径。
 #[tauri::command]

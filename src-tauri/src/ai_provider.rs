@@ -106,6 +106,9 @@ fn pool_cache()-> &'static Mutex<Option<(Instant,Vec<String>)>> {
     static C:OnceLock<Mutex<Option<(Instant,Vec<String>)>>>=OnceLock::new();
     C.get_or_init(||Mutex::new(None))
 }
+pub fn invalidate_dynamic_pool() {
+    if let Ok(mut cache)=pool_cache().lock(){*cache=None;}
+}
 
 /// 候补清单的最后一道过滤：只允许 `:free` 且不含 deepseek，最多 3 个。
 pub fn pool_filter(list:Vec<String>)->Vec<String>{
@@ -203,6 +206,9 @@ async fn catalog(client: &reqwest::Client,config:&AIConfig) -> Result<Value,Stri
 pub async fn catalog_snapshot(config:&AIConfig)->Result<Value,String>{
     let client=client(config)?;
     catalog(&client,config).await
+}
+pub fn invalidate_catalog(config: &AIConfig) {
+    if let Ok(mut cache) = catalog_cache().lock() { cache.remove(&account(config)); }
 }
 
 /// 单模型直连：只用于候选资格测试（L1 探针 / L2 合成盲测）。
@@ -510,6 +516,83 @@ fn decode_chat(raw:&str)->Result<Value,String>{
     Ok(json!({"model":model,"usage":usage,"choices":[{"message":message,"finish_reason":finish}]}))
 }
 
+#[derive(Default)]
+struct SseLines(Vec<u8>);
+impl SseLines {
+    fn push(&mut self, chunk: &[u8], eof: bool) -> Result<Vec<String>, CallFailure> {
+        self.0.extend_from_slice(chunk);
+        if eof && !self.0.is_empty() { self.0.push(b'\n'); }
+        let mut lines = Vec::new();
+        while let Some(end) = self.0.iter().position(|b| *b == b'\n') {
+            let bytes = self.0.drain(..=end).collect::<Vec<_>>();
+            lines.push(String::from_utf8(bytes).map_err(|_| CallFailure::new("流式响应包含无效 UTF-8"))?);
+        }
+        if self.0.len() > 1024 * 1024 { return Err(CallFailure::new("流式响应单行超出接收限制")); }
+        Ok(lines)
+    }
+}
+
+pub const COUNCIL_FIRST_PACKET_SECS:u64=35;
+pub const COUNCIL_IDLE_SECS:u64=45;
+pub const COUNCIL_TOTAL_SECS:u64=240;
+fn council_remaining(first:bool,since:Duration)->Duration {
+    Duration::from_secs(if first {COUNCIL_IDLE_SECS}else{COUNCIL_FIRST_PACKET_SECS}).saturating_sub(since)
+}
+pub async fn council_chat_auto(config:&AIConfig,body:Value,progress:&(dyn Fn(&str)+Sync))->Result<Value,String>{
+    let mut errors=Vec::new();
+    for model in plan_models(config){
+        match council_chat_single(config,&model,body.clone(),progress).await {
+            Ok(value)=>return Ok(value),Err(e)=>{errors.push(format!("{model}: {e}"));progress("本端点暂不可用，正在尝试下一免费端点");}
+        }
+    }
+    Err(errors.join("；"))
+}
+/// Committee text generation: first useful packet 35s, useful-packet idle 45s, total 240s.
+pub async fn council_chat_single(config: &AIConfig, model: &str, mut body: Value, progress: &(dyn Fn(&str)+Sync)) -> Result<Value,String> {
+    validate(config)?;
+    if config.provider!="openrouter" || config.api_key.is_empty() {return Err("委员会需要 OpenRouter 密钥".into());}
+    body["model"]=json!(model); body["stream"]=json!(true);body["provider"]=zero_price_provider();
+    let started=Instant::now();
+    let url=format!("{}/chat/completions",config.base_url.trim_end_matches('/'));
+    let mut response=tokio::time::timeout(Duration::from_secs(COUNCIL_FIRST_PACKET_SECS),client(config)?.post(url).bearer_auth(&config.api_key).json(&body).timeout(Duration::from_secs(COUNCIL_TOTAL_SECS)).send()).await
+        .map_err(|_|"模型35秒内未返回响应头".to_string())?.map_err(|e|format!("模型连接失败：{e}"))?;
+    if !response.status().is_success() {return Err(format!("HTTP {}",response.status().as_u16()));}
+    let mut pending=SseLines::default(); let mut text=String::new(); let mut finish=Value::Null;let mut usage=Value::Null;
+    let mut useful=started;let mut first=false;let mut done=false;let mut last_notice=started;
+    loop {
+        let remaining=council_remaining(first,useful.elapsed());
+        if remaining.is_zero() {return Err(if first {"模型输出停滞超过45秒"}else{"模型35秒内无有效首包"}.into());}
+        let chunk=tokio::time::timeout(remaining,response.chunk()).await.map_err(|_|"模型输出超时或停滞".to_string())?.map_err(|_|"模型流式连接中断".to_string())?;
+        let eof=chunk.is_none();
+        for line in pending.push(chunk.as_deref().unwrap_or_default(),eof).map_err(|e|e.message)? {
+            let Some(data)=line.trim().strip_prefix("data:").map(str::trim) else {continue};
+            if data=="[DONE]" {done=true;break;}
+            if data.is_empty(){continue;}
+            let event:Value=serde_json::from_str(data).map_err(|_|"模型流式JSON损坏")?;
+            if event.get("error").is_some(){return Err("模型流式服务返回错误".into());}
+            let choice=&event["choices"][0];let delta=&choice["delta"];
+            if delta["content"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning_details"].as_array().is_some_and(|a|!a.is_empty()) {
+                useful=Instant::now();first=true;
+                if last_notice.elapsed()>=Duration::from_secs(10){progress("模型持续输出中，正在生成本角色意见");last_notice=Instant::now();}
+            }
+            if let Some(part)=delta["content"].as_str(){text.push_str(part);}
+            if !choice["finish_reason"].is_null(){finish=choice["finish_reason"].clone();}
+            if !event["usage"].is_null(){usage=event["usage"].clone();}
+        }
+        if done || eof {break;}
+    }
+    if !done || finish.is_null(){return Err("模型流式响应未完整结束".into());}
+    Ok(json!({"routed_model":model,"model":model,"usage":usage,"choices":[{"message":{"content":text,"role":"assistant"},"finish_reason":finish}]}))
+}
+
+fn validate_fast_completion(content: &str, finish: &Value) -> Result<(), CallFailure> {
+    if content.trim().is_empty() { return Err(CallFailure::new("免费模型没有返回正文")); }
+    if finish.as_str() != Some("stop") {
+        return Err(CallFailure::new(format!("回复未正常完成（{}，内容已开始，停止重发）；请缩短输入或提高输出上限", finish.as_str().unwrap_or("缺少结束标记"))));
+    }
+    Ok(())
+}
+
 /// Isolated request path for ordinary, latency-sensitive AI features.
 /// Existing reconciliation and council callers continue using `chat` unchanged.
 pub async fn fast_chat_single(
@@ -534,6 +617,7 @@ pub async fn fast_chat_single(
     if fast_mode { body["provider"]["sort"] = json!("latency"); }
     else if let Some(provider) = body["provider"].as_object_mut() { provider.remove("sort"); }
     body["provider"]["require_parameters"] = json!(true);
+    body.as_object_mut().unwrap().remove("reasoning");
     if reasoning_supported { body["reasoning"] = json!({"enabled":false}); }
     let base = config.base_url.trim_end_matches('/');
     let url = if base.ends_with("/v1") { format!("{base}/chat/completions") } else { format!("{base}/v1/chat/completions") };
@@ -554,10 +638,11 @@ pub async fn fast_chat_single(
     if !streaming {
         let value = response.json::<Value>().await.map_err(|_| CallFailure::new("响应不是有效JSON"))?;
         if value.get("error").is_some() { return Err(CallFailure::new(format!("AI服务错误：{}", value["error"].to_string().chars().take(300).collect::<String>()))); }
+        validate_fast_completion(value["choices"][0]["message"]["content"].as_str().unwrap_or(""), &value["choices"][0]["finish_reason"])?;
         return Ok((value, started.elapsed().as_millis() as u64));
     }
 
-    let mut pending = String::new();
+    let mut pending = SseLines::default();
     let mut content = String::new();
     let mut model_name = Value::Null;
     let mut usage = Value::Null;
@@ -568,10 +653,9 @@ pub async fn fast_chat_single(
         let chunk = response.chunk().await.map_err(|_| CallFailure::new(
             if content.is_empty() { "响应接收中断（首字前），可切换候补" } else { "响应接收中断（内容已开始，停止重发以避免重复请求）" }
         ))?;
-        let Some(chunk) = chunk else { break };
-        pending.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(newline) = pending.find('\n') {
-            let line = pending.drain(..=newline).collect::<String>();
+        let eof = chunk.is_none();
+        let lines = pending.push(chunk.as_deref().unwrap_or_default(), eof).map_err(|failure| CallFailure::new(format!("{}{}", failure.message, if content.is_empty() { "" } else { "（内容已开始，停止重发）" })))?;
+        for line in lines {
             let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
             if data == "[DONE]" { done = true; break; }
             if data.is_empty() { continue; }
@@ -583,18 +667,96 @@ pub async fn fast_chat_single(
             if !choice["finish_reason"].is_null() { finish = choice["finish_reason"].clone(); }
             if let Some(part) = choice["delta"]["content"].as_str() { content.push_str(part); }
         }
-        if done { break; }
+        if done || eof { break; }
     }
     if content.trim().is_empty() { return Err(CallFailure::new("免费模型没有返回正文")); }
     if !done || finish.is_null() {
         return Err(CallFailure::new("流式响应未完整结束（内容已开始，停止重发以避免重复请求）"));
     }
+    validate_fast_completion(&content, &finish)?;
     Ok((json!({"model":model_name,"usage":usage,"routed_model":model,"choices":[{"message":{"role":"assistant","content":content},"finish_reason":finish}]}), started.elapsed().as_millis() as u64))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn fast_sse_keeps_split_chinese_and_flushes_final_line() {
+        let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"你好，财务小秘书\"}}]}\r\n\r\ndata: [DONE]";
+        for size in 1..=stream.len() {
+            let mut parser = SseLines::default();
+            let mut lines = Vec::new();
+            for chunk in stream.as_bytes().chunks(size) { lines.extend(parser.push(chunk, false).unwrap()); }
+            lines.extend(parser.push(&[], true).unwrap());
+            assert_eq!(lines.concat().trim(), stream);
+            let value: Value = serde_json::from_str(lines[0].trim().strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(value["choices"][0]["delta"]["content"], "你好，财务小秘书");
+            assert_eq!(lines.last().unwrap().trim(), "data: [DONE]");
+        }
+        assert!(SseLines::default().push(&[0xff, b'\n'], false).is_err());
+    }
+    #[test] fn fast_truncated_empty_and_filtered_results_are_not_success() {
+        assert!(validate_fast_completion("收到", &json!("stop")).is_ok());
+        for finish in [json!("length"), json!("content_filter"), Value::Null] {
+            assert!(validate_fast_completion("部分正文", &finish).unwrap_err().message.contains("停止重发"));
+        }
+        assert!(validate_fast_completion(" ", &json!("stop")).is_err());
+    }
+    fn synthetic_stream_server() -> (AIConfig,std::thread::JoinHandle<Value>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() { break stream; }
+                assert!(Instant::now() < deadline, "本机模拟请求未到达");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut received = Vec::new();
+            let request = loop {
+                let mut bytes = [0u8; 4096];
+                let n = stream.read(&mut bytes).unwrap(); assert!(n > 0);
+                received.extend_from_slice(&bytes[..n]);
+                if let Some(end) = received.windows(4).position(|v| v == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&received[..end]).to_lowercase();
+                    let length: usize = headers.lines().find_map(|line| line.strip_prefix("content-length:")).unwrap().trim().parse().unwrap();
+                    if received.len() >= end + 4 + length { break serde_json::from_slice::<Value>(&received[end + 4..end + 4 + length]).unwrap(); }
+                }
+            };
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"财务助手已收到\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            request
+        });
+        let config = AIConfig { provider: "openrouter".into(), api_key: "local-synthetic-only".into(), base_url: format!("http://{address}"), model: DEFAULT_FREE_MODEL.into() };
+        (config,server)
+    }
+    #[tokio::test] async fn fast_synthetic_http_stream_preserves_text_and_zero_cost_policy() {
+        let (config,server)=synthetic_stream_server();
+        let (result, _) = fast_chat_single(&config, "test/text:free", json!({"messages":[{"role":"user","content":"本地固定响应"}],"max_tokens":100,"reasoning":{"enabled":true}}), 3, true, false, true).await.unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"], "财务助手已收到");
+        let request = server.join().unwrap();
+        assert!(request.get("reasoning").is_none());
+        assert_eq!(request["provider"]["max_price"], zero_price_provider()["max_price"]);
+        assert_eq!(request["provider"]["sort"], "latency");
+    }
+    #[tokio::test] async fn council_synthetic_stream_accepts_temporary_free_id_and_preserves_policy(){
+        let (config,server)=synthetic_stream_server();
+        let result=council_chat_single(&config,"vendor/temporary-trial",json!({"messages":[{"role":"user","content":"固定响应"}],"max_tokens":100}),&|_|{}).await.unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"],"财务助手已收到");
+        let request=server.join().unwrap();
+        assert_eq!(request["provider"]["max_price"],zero_price_provider()["max_price"]);
+        assert_eq!(request["stream"],true);
+        assert_eq!(request["model"],"vendor/temporary-trial");
+    }
+    #[test] fn council_useful_packet_timers_distinguish_initial_and_active_output(){
+        assert_eq!(council_remaining(false,Duration::from_secs(34)),Duration::from_secs(1));
+        assert_eq!(council_remaining(false,Duration::from_secs(35)),Duration::ZERO);
+        assert_eq!(council_remaining(true,Duration::from_secs(34)),Duration::from_secs(11));
+        assert_eq!(council_remaining(true,Duration::from_secs(45)),Duration::ZERO);
+        assert!(COUNCIL_TOTAL_SECS>COUNCIL_IDLE_SECS);
+    }
     #[test] fn retry_only_temporary_transport_failures() {
         assert!(transient_error("HTTP 429: rate limited"));
         assert!(transient_error("网络连接失败"));

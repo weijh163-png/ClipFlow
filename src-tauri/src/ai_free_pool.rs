@@ -965,6 +965,8 @@ pub async fn refresh(
     snap["auto_discover"] = json!(settings.auto_discover);
     snap["auto_follow"] = json!(settings.auto_follow);
     snap["last_refresh"] = json!(settings.last_refresh);
+    crate::ai_provider::invalidate_dynamic_pool();
+    snap["fallback_pool"] = json!(crate::ai_provider::dynamic_pool());
     Ok(snap)
 }
 

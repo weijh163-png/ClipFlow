@@ -23,7 +23,7 @@ pub struct QuickReplyConfig {
     /// 备用模型 ID（空=不启用备用）
     pub backup_model: String,
     pub backup_model_2: String,
-    /// 自动故障切换：主模型失败时是否改试备用模型。默认关闭（保持现有调用行为）。
+    /// 自动故障切换默认开启；保留用户明确保存的关闭设置。
     pub auto_failover: bool,
     /// 单次请求超时（秒），仅指定模型模式生效。默认 8 秒。
     pub timeout_secs: u64,
@@ -158,9 +158,15 @@ pub async fn quick_reply_save_config(config: QuickReplyConfig) -> Result<QuickRe
 pub async fn quick_reply_list_candidates() -> Result<Vec<QuickReplyCandidate>, String> {
     Ok(crate::fast_ai::fast_ai_list_models().await?.into_iter().map(|model| QuickReplyCandidate {
         id: model.id, label: model.name, available: true,
-        note: if model.reasoning_mandatory { "该免费模型不能关闭推理；手动选择后仍会使用它的默认推理设置".into() } else { "免费端点；支持关闭推理，按延迟路由".into() },
+        note: if model.reasoning_mandatory { "该免费模型不能关闭推理；保留默认推理设置".into() } else if model.reasoning_supported { "免费端点；可关闭推理，按延迟路由".into() } else { "免费文本端点；不发送推理参数，按延迟路由".into() },
         reasoning_mandatory: model.reasoning_mandatory,
     }).collect())
+}
+
+#[tauri::command]
+pub async fn quick_reply_refresh_candidates() -> Result<Vec<QuickReplyCandidate>, String> {
+    crate::fast_ai::refresh_model_catalog()?;
+    quick_reply_list_candidates().await
 }
 
 #[derive(Serialize)]

@@ -114,6 +114,7 @@ fn persist_roster(session_id: &str, assignment: &Assignment) {
     let Ok(conn) = super::store::open() else { return };
     let value = json!({
         "verified": assignment.verified,
+        "role_models": super::model_selection::selected(&crate::deepseek_client::load_ai_config()).map(|v|v["roles"].clone()),
         "assigned": assignment.assigned,
         "probes": assignment.probes.iter().map(|p| json!({
             "model": p.model, "ok": p.ok, "detail": p.detail
@@ -137,7 +138,7 @@ pub async fn prepare_for_session(
     need: usize,
 ) -> Result<Assignment, String> {
     if let Some(existing) = roster_of(session_id) {
-        if existing.verified.len() >= need {
+        if !existing.verified.is_empty() {
             return Ok(existing);
         }
     }
@@ -411,6 +412,7 @@ pub async fn probe_candidates(config: &AIConfig, candidates: &[String]) -> Vec<P
 ///
 /// `need` 是需要**互不相同**的模型数量（两个独立策论人 = 2）。
 pub async fn prepare(config: &AIConfig, need: usize) -> Result<Assignment, String> {
+    if let Some(selected) = super::model_selection::assignment(config, need) { return Ok(selected); }
     let conn = super::store::open()?;
     if let Some(cached) = read_cache(&conn) {
         if cached.verified.len() >= need && !cached.verified.is_empty() {

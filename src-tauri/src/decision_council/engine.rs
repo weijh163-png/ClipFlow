@@ -456,11 +456,10 @@ async fn ask_with(
     //
     // V6.1 P0-3：角色没指定模型时，只用**本场实测通过的端点**，
     // 不走公共目录（那里的 :free 端点大半对本账户 403/404/429）。
-    let pinned = role_model_override(session_id, role_id);
-    if pinned.is_some() {
-        return ask_inner(sink, config, session_id, phase, role_id, system, user, max_tokens, pinned.as_deref(), PinnedKind::UserOverride, require_json).await;
+    let mut candidates = models::candidates_for(session_id, role_id);
+    if let Some(model) = role_model_override(session_id, role_id) {
+        candidates.retain(|m|m!=&model); candidates.insert(0,model);
     }
-    let candidates = models::candidates_for(session_id, role_id);
     if !candidates.is_empty() {
         return ask_pinned(sink, config, session_id, phase, role_id, system, user, max_tokens, &candidates, require_json).await;
     }
@@ -484,18 +483,20 @@ async fn ask_pinned(
     candidates: &[String],
     require_json: bool,
 ) -> Result<(Value, String, String), String> {
-    if let Some(override_model) = role_model_override(session_id, role_id) {
-        return ask_inner(sink, config, session_id, phase, role_id, system, user, max_tokens, Some(&override_model), PinnedKind::UserOverride, require_json).await;
-    }
+    let fixed=frozen_role_models(session_id).is_some();
+    let available=if fixed {models::candidates_for(session_id,role_id)} else {candidates.to_vec()};
+    let ordered=ordered_candidates(available,role_model_override(session_id,role_id),fixed);
+    let candidates=&ordered;
     if candidates.is_empty() {
         return ask_inner(sink, config, session_id, phase, role_id, system, user, max_tokens, None, PinnedKind::Assigned, require_json).await;
     }
     let mut last_error = String::new();
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(360);
     for (index, model) in candidates.iter().enumerate() {
-        match ask_inner(
+        if runtime(session_id).cancelled.load(Ordering::SeqCst) {return Err("CANCELLED".into());}
+        match tokio::time::timeout_at(deadline,ask_inner(
             sink, config, session_id, phase, role_id, system, user, max_tokens, Some(model), PinnedKind::Assigned, require_json,
-        )
-        .await
+        )).await.unwrap_or_else(|_|Err("本角色候补总等待达到6分钟，已停止本角色调用".into()))
         {
             Ok(value) => return Ok(value),
             Err(error) => {
@@ -515,7 +516,18 @@ async fn ask_pinned(
 }
 
 /// 读取本场角色快照里的模型覆盖（冻结配置，避免会话中途改角色影响可复现性）。
+fn ordered_candidates(mut available:Vec<String>,preferred:Option<String>,fixed:bool)->Vec<String>{
+    if let Some(model)=preferred {if available.contains(&model)||fixed {available.retain(|m|m!=&model);available.insert(0,model);}}
+    available
+}
+fn frozen_role_models(session_id:&str)->Option<Value>{
+    let conn=store::open().ok()?;
+    let text:String=conn.query_row("SELECT model_roster FROM dc_sessions WHERE id=?1",[session_id],|r|r.get(0)).ok()?;
+    let roster:Value=serde_json::from_str(&text).ok()?;
+    roster["role_models"].as_object().map(|_|roster["role_models"].clone())
+}
 fn role_model_override(session_id: &str, role_id: &str) -> Option<String> {
+    if let Some(model)=frozen_role_models(session_id).and_then(|v|v[role_id].as_str().map(str::to_string)){return Some(model);}
     let conn = store::open().ok()?;
     let snap: Option<String> = conn
         .query_row(
@@ -636,6 +648,7 @@ async fn ask_inner(
     // 幂等的，已经带过的不会重复追加。
     let system = prompt::with_plain_language_rule(system);
     for attempt in 0..3 {
+        if runtime(session_id).cancelled.load(Ordering::SeqCst) {return Err("CANCELLED".into());}
         let body = json!({
             "messages": [
                 {"role": "system", "content": system},
@@ -677,7 +690,7 @@ async fn ask_inner(
             user.chars().count(),
             &outbound.1.join("；"),
         );
-        let response = match pinned.as_deref() {
+        let request = async { match pinned.as_deref() {
             Some(model) => {
                 // 定点路径：单模型直连，强制零价 provider，不走回退队列。
                 // chat_single 返回结构化 CallFailure（含状态码/Retry-After）。
@@ -699,10 +712,10 @@ async fn ask_inner(
                     // 服务端挂起不返回、代理层吞掉连接重置时都可能失效。
                     // 这里在**最外层**用 `tokio::time::timeout` 兜一个硬上限，
                     // 超时即视为该端点本轮失败，走换端点路径，不让会议卡死。
-                    let watch = Duration::from_secs(MODEL_CALL_WATCHDOG_SECS);
-                    match with_watchdog(crate::ai_provider::chat_single(
-                        config, model, body.clone(), 30,
-                    ))
+                    match with_watchdog_secs(245, async {
+                        crate::ai_provider::council_chat_single(config, model, body.clone(), &progress).await
+                            .map(|value|(value,0u64)).map_err(crate::ai_provider::CallFailure::new)
+                    })
                     .await
                     {
                         Watchdog::Finished(Ok((value, _ms))) => break Ok(value),
@@ -711,13 +724,12 @@ async fn ask_inner(
                             // 看门狗超时：如实判该端点本轮不可用，交由调用方换端点。
                             let message = format!(
                                 "{model} 在 {} 秒内未返回（请求挂起），本轮判定该端点不可用",
-                                MODEL_CALL_WATCHDOG_SECS
+                                245
                             );
                             publish(sink, session_id, json!({
                                 "session_id": session_id, "phase": phase, "status": "RUNNING",
-                                "message": format!("{model} 请求挂起超过 {} 秒，正在换端点重试", MODEL_CALL_WATCHDOG_SECS)
+                                "message": format!("{model} 请求总时长超过245秒，正在换端点重试")
                             }));
-                            let _ = watch;
                             break Err(message);
                         }
                     }
@@ -725,18 +737,20 @@ async fn ask_inner(
             }
             // 非定点路径同样需要看门狗（缺陷 Q）：流式进度接口更容易半开挂起。
             None => match tokio::time::timeout(
-                Duration::from_secs(MODEL_CALL_WATCHDOG_SECS),
-                crate::ai_provider::chat_progress(config, body, 240, &progress),
+                Duration::from_secs(245),
+                crate::ai_provider::council_chat_auto(config, body, &progress),
             )
             .await
             {
                 Ok(result) => result,
                 Err(_elapsed) => Err(format!(
                     "请求挂起超过 {} 秒，本轮判定该端点不可用",
-                    MODEL_CALL_WATCHDOG_SECS
+                    245
                 )),
             },
-        };
+        }};
+        let cancelled=async {loop {if runtime(session_id).cancelled.load(Ordering::SeqCst){break;}tokio::time::sleep(Duration::from_millis(100)).await;}};
+        let response=tokio::select! {result=request=>result,_=cancelled=>return Err("CANCELLED".into())};
         let latency = started.elapsed().as_millis() as i64;
         let requested = pinned.clone().unwrap_or_else(|| config.model.clone());
 
@@ -1135,6 +1149,9 @@ pub fn spawn(app: AppHandle, session_id: String, recheck: Option<(String, String
 
 async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), String> {
     let config = load_free_config()?;
+    if super::model_selection::selected(&config).is_some() {
+        models::prepare_for_session(&config,session_id,0).await?;
+    }
     let conn = store::open()?;
     set_status(&conn, session_id, STATUS_RUNNING, None)?;
     let _ = conn.execute("UPDATE dc_sessions SET cancelled=0 WHERE id=?1", [&session_id]);
@@ -1450,7 +1467,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         // 角色直接失败，整场会议卡在提案阶段。
         // 这里允许在**不与别人重复**的前提下，把本场实测名单里剩下的端点也试一遍；
         // 若确实一个都不剩，就如实失败（不假装成功）。
-        if outcome.is_err() {
+        if outcome.is_err() && frozen_role_models(session_id).is_none() {
             let leftovers: Vec<String> = models::exclude_used(
                 &assignment.verified,
                 &planner_used_models,
@@ -1475,6 +1492,9 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         }
         match outcome {
             Ok((mut data, model, _raw)) => {
+                if planner_used_models.contains(&model) {
+                    add_message(&conn,session_id,"system","系统",STAGE_PROPOSALS,"notice",&format!("本次固定方案或故障候补使多个策论人使用了 {model}，不能视为不同模型的独立验证。"),"",json!({"model_independence":false,"model":model}))?;
+                }
                 planner_used_models.push(model.clone());
                 // 一次定向补齐：提案缺 claims/steps 时只让模型补这两项。
                 let _ = repair_contract(
@@ -1602,7 +1622,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             &audit_candidates, true,
         ).await;
         // 换端点再试一次（与提案阶段同因）：端点少时首选一失败就只剩空候选。
-        if audit_outcome.is_err() {
+        if audit_outcome.is_err() && frozen_role_models(session_id).is_none() {
             let leftovers: Vec<String> = models::exclude_used(
                 &reviewer_assignment.verified,
                 &reviewer_used_models,
@@ -1635,6 +1655,9 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         };
         // 记录该审查者实际占用的端点：后面的审查者不得再用同一个模型，
         // 否则"监察官与质疑官互相独立"就成了空话。
+        if reviewer_used_models.contains(&model) {
+            add_message(&conn,session_id,"system","系统",STAGE_AUDIT,"notice",&format!("审查角色因固定方案或候补共用了 {model}，本轮不能视为不同模型的独立审查。"),"",json!({"model_independence":false,"model":model}))?;
+        }
         if !model.is_empty() && !reviewer_used_models.contains(&model) {
             reviewer_used_models.push(model.clone());
         }
@@ -2712,6 +2735,12 @@ async fn eval_run_with_session(sink: &Sink, case_id: &str, mode: &str, session_i
 
 #[cfg(test)]
 mod tests {
+    #[test] fn fixed_role_primary_is_preserved_and_tested_fallbacks_remain_available(){
+        let models=vec!["fast:free".into(),"backup:free".into()];
+        assert_eq!(super::ordered_candidates(models.clone(),Some("backup:free".into()),true),vec!["backup:free","fast:free"]);
+        assert_eq!(super::ordered_candidates(models.clone(),Some("trial".into()),true),vec!["trial","fast:free","backup:free"]);
+        assert_eq!(super::ordered_candidates(models,Some("other:free".into()),false),vec!["fast:free","backup:free"]);
+    }
     use super::*;
 
     #[test]

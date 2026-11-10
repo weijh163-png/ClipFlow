@@ -4,6 +4,7 @@ import {
   AlertTriangle, FlaskConical, Paperclip, Plus, RefreshCw, ShieldCheck, X,
 } from "lucide-react"
 import { api, type ModelStatus, type Role } from "./api"
+import ModelScanPanel from './model-scan-panel'
 
 type Notify = (text: string, tone?: "info" | "error" | "ok") => void
 
@@ -495,12 +496,13 @@ export function ModelDialog({
           <span className="text-[11.5px] font-medium">{status?.usable ? "可用" : "不可用 / 未确认"}</span>
           <button className="cv-btn cv-btn-ghost ml-auto" onClick={onRefresh}><RefreshCw className="h-3 w-3" /> 重新检查</button>
         </div>
+        <ModelScanPanel />
         <Row label="服务商" value={status?.provider || "—"} />
-        <Row label="当前模型" value={status?.active_model || "—"} />
+        <Row label="服务默认模型" value={status?.active_model || "—"} />
         <Row label="密钥状态" value={status?.key_ok ? "已配置" : "未配置或无效"} />
         <Row label="额度耗尽" value={status?.quota_exhausted ? "是" : "否"} />
         <Row label="已用 / 上限" value={`${status?.usage ?? "—"} / ${status?.limit ?? "未知"}`} />
-        <Row label="免费队列" value={(status?.routes || []).join(" → ") || "—"} />
+        <Row label="服务默认队列" value={(status?.routes || []).join(" → ") || "—"} />
         {status?.error && <Row label="接口反馈" value={status.error} />}
         {status?.message && <p className="cv-quote">{status.message}</p>}
         {status?.data_policy && <p className="text-[10px] leading-relaxed text-muted-foreground">{status.data_policy}</p>}

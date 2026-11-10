@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { invoke } from '@tauri-apps/api/core'
 import { Save, TestTube, CheckCircle, XCircle, Loader2, Settings, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react'
+import { normalizePoolStatus, poolScoreLabel, type PoolStatus } from '@/lib/ai-pool-status'
 
 interface AIConfig {
   provider: string
@@ -22,14 +23,6 @@ interface AISettingsPanelProps {
   onClose: () => void
 }
 
-interface PoolEntry {
-  model_id: string
-  state: string
-  precision: number
-  recall: number
-  note: string
-  last_error?: string | null
-}
 
 interface QuickReplyConfig {
   mode: string
@@ -69,19 +62,6 @@ interface QuickReplyTestResult {
   latency_ms: number
   error?: string | null
 }
-interface PoolStatus {
-  qualification_version: string
-  min_precision: number
-  min_recall: number
-  required: string[]
-  qualified: string[]
-  fallback_pool: string[]
-  entries: PoolEntry[]
-  auto_discover: boolean
-  auto_follow: boolean
-  last_refresh?: string | null
-  last_detail?: string
-}
 
 const STATE_LABEL: Record<string, string> = {
   DISCOVERED: '已发现',
@@ -115,6 +95,16 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   const [fast, setFast] = useState<FastAiConfig>({ enabled: true, model: 'nvidia/nemotron-3.5-lightning:free', backup_a: 'nvidia/nemotron-3-ultra-550b-a55b:free', backup_b: 'nvidia/nemotron-3.5-super-vl:free', streaming: true, auto_failover: true, timeout_quick_reply_secs: 8, timeout_note_secs: 12, timeout_summary_secs: 15, timeout_title_secs: 8 })
   const [fastModels, setFastModels] = useState<QuickReplyCandidate[]>([])
   const [fastMsg, setFastMsg] = useState('')
+  const [modelsRefreshing, setModelsRefreshing] = useState(false)
+  const refreshModels = async () => {
+    setModelsRefreshing(true)
+    try {
+      const models = await invoke<QuickReplyCandidate[]>('quick_reply_refresh_candidates')
+      setFastModels(models); setQrCandidates(models)
+      setFastMsg(`已刷新 ${models.length} 个免费候选（目录可见不代表已实测）`)
+    } catch (error) { setFastMsg(`免费模型目录读取失败：${String(error)}`) }
+    finally { setModelsRefreshing(false) }
+  }
 
   const saveFast = async (next: FastAiConfig) => {
     setFast(next); setFastMsg('')
@@ -159,7 +149,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   }
 
   const loadPool = () => {
-    invoke<PoolStatus>('ai_free_pool_status').then(setPool).catch(() => setPool(null))
+    invoke<unknown>('ai_free_pool_status').then(value => setPool(normalizePoolStatus(value))).catch(() => setPool(null))
   }
 
   useEffect(() => {
@@ -178,8 +168,8 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
 
   const togglePool = async (key: 'auto_discover' | 'auto_follow', value: boolean) => {
     try {
-      const next = await invoke<PoolStatus>('ai_free_pool_configure', { [key]: value } as any)
-      setPool(next)
+      const next = await invoke<unknown>('ai_free_pool_configure', { [key]: value } as any)
+      setPool(normalizePoolStatus(next))
       setPoolMsg(key === 'auto_follow'
         ? (value ? '已开启自动接替：合格候补可在主备失效时接管' : '已关闭自动接替：主备失效即停止，不会请求候补模型')
         : (value ? '已开启自动发现：每天最多刷新一次目录' : '已关闭自动发现：不再自动连接目录'))
@@ -189,14 +179,14 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   const detectPool = async () => {
     setPoolBusy(true); setPoolMsg('正在检测：先做连通性探针，再用合成财务样例盲测；全程只用虚构数据，不发送本机流水。')
     try {
-      const next = await invoke<PoolStatus>('ai_free_pool_refresh', { force: true })
-      setPool(next)
-      const tested = (next as any).tested as any[] | undefined
+      const next = await invoke<unknown>('ai_free_pool_refresh', { force: true })
+      setPool(normalizePoolStatus(next))
+      const tested = next && typeof next === 'object' && 'tested' in next && Array.isArray(next.tested) ? next.tested : []
       setPoolMsg(tested && tested.length
         ? `检测完成：${tested.length} 个候选，合格 ${tested.filter(t => t.state === 'QUALIFIED').length} 个。`
         : '检测完成：目录里没有新的可评测免费候选。')
     } catch (e) { setPoolMsg(String(e)) }
-    setPoolBusy(false)
+    finally { setPoolBusy(false) }
   }
 
   const handleSave = async () => {
@@ -283,7 +273,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
                         {STATE_LABEL[e.state] ?? e.state}
                       </span>
                       <span style={{ flex: 1, wordBreak: 'break-all' }}>{e.model_id}</span>
-                      {e.precision > 0 && <span style={{ color: '#6B7280' }}>{e.precision.toFixed(2)}/{e.recall.toFixed(2)}</span>}
+                      <span style={{ color: '#6B7280' }}>{poolScoreLabel(e.precision)}/{poolScoreLabel(e.recall)}</span>
                     </div>
                   ))}
                 </div>
@@ -341,6 +331,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               {fastMsg && <span style={{ marginLeft: 'auto', fontWeight: 400, fontSize: 11, color: fastMsg.startsWith('保存失败') || fastMsg.startsWith('免费模型目录读取失败') ? '#DC2626' : '#059669' }}>{fastMsg}</span>}
             </div>
             <p style={{ fontSize: 11, color: '#6B7280', lineHeight: 1.6, marginBottom: 10 }}>只供便签、剪贴板等普通 AI 功能使用。请求强制零费用上限；银行对账和 AI 决策委员会不读取这套配置。</p>
+            <button type="button" disabled={modelsRefreshing} onClick={() => void refreshModels()} style={{ fontSize: 11, marginBottom: 10 }}>{modelsRefreshing ? '正在读取免费目录…' : '刷新免费模型目录（不调用模型）'}</button>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, marginBottom: 10 }}><input type="checkbox" checked={fast.enabled} onChange={e => void saveFast({ ...fast, enabled: e.target.checked })} /> 极速路由（延迟优先）</label>
             {([['主模型', 'model'], ['候补 A', 'backup_a'], ['候补 B', 'backup_b']] as const).map(([label, key]) => (
               <label key={key} style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 8 }}>{label}
@@ -359,7 +350,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 7, fontSize: 10, color: '#6B7280' }}>
               {([['快捷回复', 'timeout_quick_reply_secs'], ['便签处理', 'timeout_note_secs'], ['文章摘要', 'timeout_summary_secs'], ['自动标题', 'timeout_title_secs']] as const).map(([label, key]) => <label key={key}>{label}超时（秒）<input aria-label={`${label}超时`} type="number" min={3} max={60} value={fast[key]} onChange={e => void saveFast({ ...fast, [key]: Math.max(3, Math.min(60, Number(e.target.value) || 8)) })} style={{ width: '100%', padding: '5px 6px', marginTop: 3, border: '1px solid #E5E7EB', borderRadius: 6, boxSizing: 'border-box' }} /></label>)}
             </div>
-            <div style={{ fontSize: 10, color: '#9CA3AF', marginTop: 7 }}>候补只从当前 OpenRouter 免费目录挑选；无法关闭推理的模型会标注，未自动切换到收费服务。</div>
+            <div style={{ fontSize: 10, color: '#6B7280', marginTop: 7 }}>开启自动切换后，配置的候补不可用时可补充当前目录中能力符合的免费模型，最多尝试 3 个。单次超时按上方设置，总等待上限为其 2 倍（最长 60 秒，含目录读取）。无法关闭推理的模型会保留默认推理。</div>
           </div>
           {/* AI 快捷回复独立配置（与普通 AI 其余模块也各自保存） */}
           <div style={{ border: '1px solid var(--fin-border, #deded8)', borderRadius: 10, padding: '12px 14px', marginBottom: 14, background: '#fafaf7' }}>
@@ -375,6 +366,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
             <select aria-label="快捷回复主模型" value={qr.model}
               onChange={e => { void saveQr({ ...qr, mode: 'model', model: e.target.value }) }}
               style={{ width: '100%', padding: 8, fontSize: 12, marginBottom: 10, border: '1px solid #E5E7EB', borderRadius: 8, boxSizing: 'border-box' }}>
+              {qr.model && !qrCandidates.some(c => c.id === qr.model) && <option value={qr.model}>{qr.model}（目录中未找到，请刷新或更换）</option>}
               {qrCandidates.map(c => (
                 <option key={c.id} value={c.id} disabled={!c.available}>
                   {c.label}{c.reasoning_mandatory ? '（必须推理）' : ''}{c.available ? '' : '（当前不可用）'}
@@ -392,6 +384,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               onChange={e => void saveQr({ ...qr, backup_model: e.target.value })}
               style={{ width: '100%', padding: 8, fontSize: 12, marginBottom: 10, border: '1px solid #E5E7EB', borderRadius: 8, boxSizing: 'border-box' }}>
               <option value="">不使用备用模型</option>
+              {qr.backup_model && !qrCandidates.some(c => c.id === qr.backup_model) && <option value={qr.backup_model}>{qr.backup_model}（目录中未找到）</option>}
               {qrCandidates.filter(c => c.available).map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
             </select>
             <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>备用模型 B（可选）</label>
@@ -399,6 +392,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               onChange={e => void saveQr({ ...qr, backup_model_2: e.target.value })}
               style={{ width: '100%', padding: 8, fontSize: 12, marginBottom: 10, border: '1px solid #E5E7EB', borderRadius: 8, boxSizing: 'border-box' }}>
               <option value="">不使用第二备用</option>
+              {qr.backup_model_2 && !qrCandidates.some(c => c.id === qr.backup_model_2) && <option value={qr.backup_model_2}>{qr.backup_model_2}（目录中未找到）</option>}
               {qrCandidates.filter(c => c.available).map(c => <option key={c.id} value={c.id}>{c.label}{c.reasoning_mandatory ? '（必须推理）' : ''}</option>)}
             </select>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10, flexWrap: 'wrap' }}>
@@ -414,6 +408,8 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
                 秒
               </label>
             </div>
+            {!qr.auto_failover && <p style={{ fontSize: 11, color: '#92400e' }}>自动切换已关闭：主模型不可用时会直接报错。开启后可使用免费候补。</p>}
+            <p style={{ fontSize: 10, color: '#6B7280' }}>超时按每个模型计算；本次总等待最长 {Math.min(qr.timeout_secs * 2, 60)} 秒（含目录读取）。开启故障切换后，候补失效时可尝试目录中的其他免费文本模型，最多 3 个。</p>
             <button onClick={testQr} disabled={qrTesting}
               style={{ width: '100%', padding: '6px 0', border: '1px solid #E5E7EB', borderRadius: 8, background: '#fff', fontSize: 11, fontWeight: 600, color: '#374151', cursor: qrTesting ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
               {qrTesting ? <Loader2 size={12} className="animate-spin" /> : <TestTube size={12} />}
