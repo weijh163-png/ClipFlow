@@ -771,8 +771,13 @@ pub fn dc_delete_session(session_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn dc_user_message(session_id: String, text: String,
-                       reply_to_message_id: Option<String>, target_role_id: Option<String>) -> Result<(), String> {
+pub fn dc_user_message(session_id: String, text: String) -> Result<(), String> {
+    dc_user_message_with_target(session_id, text, None, None)
+}
+
+#[tauri::command]
+pub fn dc_user_message_with_target(session_id: String, text: String,
+                                   reply_to_message_id: Option<String>, target_role_id: Option<String>) -> Result<(), String> {
     let conn = store::open()?;
     if text.trim().is_empty() { return Err("留言不能为空".into()); }
     let reply_to = reply_to_message_id.filter(|id| conn.query_row(

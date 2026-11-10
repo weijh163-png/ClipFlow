@@ -1131,6 +1131,7 @@ pub fn run() {
             decision_council::dc_cancel,
             decision_council::dc_delete_session,
             decision_council::dc_user_message,
+            decision_council::dc_user_message_with_target,
             decision_council::dc_add_evidence,
             decision_council::dc_mark_evidence,
             decision_council::dc_calc,

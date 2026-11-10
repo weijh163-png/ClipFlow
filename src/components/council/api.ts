@@ -353,7 +353,7 @@ export const api = {
   cancel: (sessionId: string) => invoke<void>("dc_cancel", { sessionId }),
   remove: (sessionId: string) => invoke<void>("dc_delete_session", { sessionId }),
   say: (sessionId: string, text: string, options: { replyToMessageId?: string; targetRoleId?: string } = {}) =>
-    invoke<void>("dc_user_message", { sessionId, text,
+    invoke<void>("dc_user_message_with_target", { sessionId, text,
       replyToMessageId: options.replyToMessageId || null, targetRoleId: options.targetRoleId || null }),
   addEvidence: (payload: Record<string, any>) => invoke<string>("dc_add_evidence", { payload }),
   markEvidence: (evidenceId: string, note: string) => invoke<void>("dc_mark_evidence", { evidenceId, note }),
