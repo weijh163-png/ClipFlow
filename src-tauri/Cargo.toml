@@ -8,6 +8,9 @@ repository = ""
 edition = "2021"
 rust-version = "1.77.2"
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
@@ -45,7 +48,7 @@ windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging", "Win32
 uuid = { version = "1", features = ["v4"] }
 tauri-plugin-clipboard-manager = "2"
 rusqlite = { version = "0.31", features = ["bundled"] }
-reqwest = { version = "0.12", features = ["json", "native-tls", "system-proxy"], default-features = false }
+reqwest = { version = "0.12", features = ["json", "native-tls", "system-proxy", "stream"], default-features = false }
 dirs-next = "2.0"
 regex = "1"
 sha2 = "0.10"

@@ -239,7 +239,7 @@ async fn e1_live_dual_lens_runs_four_real_rounds_on_expansion_issue() {
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
     let sink = Sink::Noop;
 
-    let out = orch::run_dual_lens(&sink, &config, &sid, issue, modes::DUAL_LENS_ONLY, None).await;
+    let out = orch::run_dual_lens(&sink, &config, &sid, issue, modes::DUAL_LENS_ONLY, None, None).await.unwrap();
 
     println!("=== 综合结论 ===\n{}\n", out.synthesis);
     println!("=== 失败清单 ===\n{:?}\n", out.failures);
@@ -277,6 +277,20 @@ async fn e1_live_dual_lens_runs_four_real_rounds_on_expansion_issue() {
     for banned in ["同志", "敌人", "毛主席"] {
         assert!(!out.synthesis.contains(banned), "综合结论出现违禁表达：{banned}");
     }
+    let conn = app_lib::decision_council::store::open().unwrap();
+    let saved = app_lib::decision_council::store::query_json(
+        &conn,
+        "SELECT role_id, round, raw_reply, prompt_snapshot FROM dc_lens_run WHERE session_id=?1",
+        &[&sid],
+    ).unwrap();
+    for round in out.rounds.iter().filter(|r| !r.raw_reply.is_empty()) {
+        assert!(saved.iter().any(|row| {
+            row["role_id"].as_str() == Some(round.role.as_str())
+                && row["round"].as_str() == Some(round.round.as_str())
+                && row["raw_reply"].as_str() == Some(round.raw_reply.as_str())
+                && row["prompt_snapshot"].as_str().is_some_and(|s| !s.is_empty())
+        }), "原始回答或提示词未按原样保存：{} {}", round.role, round.round);
+    }
 }
 
 /// 第十四章 D：合伙人与利益冲突类议题。
@@ -293,7 +307,7 @@ async fn e2_live_dual_lens_on_partnership_conflict() {
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
     let sink = Sink::Noop;
 
-    let out = orch::run_dual_lens(&sink, &config, &sid, issue, modes::DUAL_LENS_ONLY, None).await;
+    let out = orch::run_dual_lens(&sink, &config, &sid, issue, modes::DUAL_LENS_ONLY, None, None).await.unwrap();
     println!("=== 综合结论 ===\n{}\n", out.synthesis);
     println!("=== 失败清单 ===\n{:?}\n", out.failures);
 
@@ -323,7 +337,7 @@ async fn e3_live_dual_lens_on_pure_accounting_issue() {
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
     let sink = Sink::Noop;
 
-    let out = orch::run_dual_lens(&sink, &config, &sid, issue, modes::DUAL_LENS_ONLY, None).await;
+    let out = orch::run_dual_lens(&sink, &config, &sid, issue, modes::DUAL_LENS_ONLY, None, None).await.unwrap();
     println!("=== 综合结论 ===\n{}\n", out.synthesis);
     assert!(!out.synthesis.trim().is_empty(), "纯核算议题也必须给出结论");
 }
@@ -441,4 +455,36 @@ async fn e4_live_mode_b_full_meeting_then_lens_review() {
             assert!(r["n"].as_i64().unwrap_or(0) > 0, "原始回答没有保存：{:?}", r);
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "真实网络调用，验证独立模式的完整报告和审计链路"]
+async fn e5_live_lens_only_report_keeps_rounds_and_evidence() {
+    let config = app_lib::deepseek_client::load_ai_config();
+    assert_eq!(config.provider, "openrouter");
+    assert!(!config.api_key.trim().is_empty());
+    let session_id = app_lib::decision_council::dc_create_session(json!({
+        "issue": "两家餐饮店现金储备只有30万元，第三家新店需投入45万元，是否现在扩张？",
+        "goal": "给出是否扩张的可执行判断",
+        "decision_mode": modes::DUAL_LENS_ONLY,
+    })).expect("创建双镜鉴会话失败");
+    let conn = dc_store::open().unwrap();
+    conn.execute("UPDATE dc_sessions SET title='V68-LENS-LIVE', internal=1 WHERE id=?1", [&session_id]).unwrap();
+    drop(conn);
+    app_lib::decision_council::dc_add_evidence(json!({
+        "session_id": session_id,
+        "title": "门店现金流（合成测试资料）",
+        "content": "两家门店近三个月每月净现金流分别为3万元、2万元，现金储备30万元。",
+    })).expect("登记合成证据失败");
+    engine::drive_lens_only(&Sink::Noop, &session_id).await.expect("独立模式必须跑通");
+    let data = app_lib::decision_council::dc_get_session(session_id.clone()).unwrap();
+    assert_eq!(data["session"]["status"], "COMPLETED");
+    let report = &data["report"];
+    assert!(report["status"].as_str().unwrap_or("").starts_with("PUBLISHED_AUTO"));
+    let content: serde_json::Value = report["content"].as_str()
+        .map(|s| serde_json::from_str(s).unwrap()).unwrap_or_else(|| report["content"].clone());
+    assert_eq!(content["lens"]["mode"], modes::DUAL_LENS_ONLY);
+    assert!(!content["lens"]["rounds"].as_array().unwrap().is_empty());
+    assert_eq!(content["evidence"]["summary"]["total"], 1);
+    assert!(report["markdown"].as_str().unwrap_or("").contains("双镜鉴复议记录"));
 }

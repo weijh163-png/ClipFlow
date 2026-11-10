@@ -96,7 +96,16 @@ export default function NoteApp() {
     let disposed = false
     const cleanups: Array<() => void> = []
     if (!id) { setError("便签标识缺失"); return }
-    void getNote(id).then(value => { if (!disposed) setNote(value) }).catch(e => setError(String(e)))
+    void getNote(id).then(value => {
+      if (disposed) return
+      autoHideRef.current = value.auto_hide
+      modeRef.current = value.display_mode
+      setNote(value)
+      // A window opened under a stationary pointer may not receive an initial mouse-leave event.
+      if (canEdgeCollapse(value.auto_hide, value.display_mode)) {
+        hoverTimer.current = window.setTimeout(() => scheduleCollapse(), 650)
+      }
+    }).catch(e => setError(String(e)))
     void listen<string>("notes-changed", event => {
       if (event.payload === id || event.payload === "*") void getNote(id).then(value => { if (!disposed) setNote(value) }).catch(e => setError(String(e)))
     }).then(off => { if (disposed) off(); else cleanups.push(off) })
@@ -319,7 +328,7 @@ export default function NoteApp() {
           onChange={event => void setNoteOptions(note.id, note.pinned, event.target.checked).then(setNote).catch(e => setError(String(e)))} />
         贴边自动收起
       </label>
-      <p className="mt-1 leading-4 opacity-60">开启后鼠标移开会收成小边签，移回展开；关闭则任何模式都不自动收边。</p>
+      <p className="mt-1 leading-4 opacity-60">普通或鼠标感应模式下，移开鼠标会收成小边签；“贴在桌面”模式固定显示。</p>
 
       <div className="mt-3 border-t border-black/10 pt-2 text-[10px] leading-4 opacity-60">
         隐私隐藏：Ctrl+Alt+H 隐藏 / 恢复全部便签

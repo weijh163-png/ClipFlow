@@ -510,6 +510,88 @@ fn decode_chat(raw:&str)->Result<Value,String>{
     Ok(json!({"model":model,"usage":usage,"choices":[{"message":message,"finish_reason":finish}]}))
 }
 
+/// Isolated request path for ordinary, latency-sensitive AI features.
+/// Existing reconciliation and council callers continue using `chat` unchanged.
+pub async fn fast_chat_single(
+    config: &AIConfig,
+    model: &str,
+    mut body: Value,
+    timeout: u64,
+    streaming: bool,
+    reasoning_supported: bool,
+    fast_mode: bool,
+) -> Result<(Value, u64), CallFailure> {
+    validate(config).map_err(CallFailure::new)?;
+    if config.provider != "openrouter" { return Err(CallFailure::new("极速 AI 只允许 OpenRouter 免费模型")); }
+    if config.api_key.trim().is_empty() { return Err(CallFailure::new("请先配置 OpenRouter API Key")); }
+    if !model.ends_with(":free") || model.to_lowercase().contains("deepseek") {
+        return Err(CallFailure::new("极速 AI 只允许 :free 模型"));
+    }
+    body.as_object_mut().ok_or_else(|| CallFailure::new("请求体必须是对象"))?.remove("small_format_request");
+    body["model"] = json!(model);
+    body["stream"] = json!(streaming);
+    body["provider"] = zero_price_provider();
+    if fast_mode { body["provider"]["sort"] = json!("latency"); }
+    else if let Some(provider) = body["provider"].as_object_mut() { provider.remove("sort"); }
+    body["provider"]["require_parameters"] = json!(true);
+    if reasoning_supported { body["reasoning"] = json!({"enabled":false}); }
+    let base = config.base_url.trim_end_matches('/');
+    let url = if base.ends_with("/v1") { format!("{base}/chat/completions") } else { format!("{base}/v1/chat/completions") };
+    let started = Instant::now();
+    let response = client(config).map_err(CallFailure::new)?
+        .post(&url).bearer_auth(&config.api_key).json(&body)
+        .timeout(Duration::from_secs(timeout.clamp(3, 60))).send().await
+        .map_err(|e| CallFailure::new(if e.is_timeout() { "连接超时" } else { "网络连接失败" }))?;
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+        let detail = response.json::<Value>().await.unwrap_or(Value::Null)["error"]["message"]
+            .as_str().unwrap_or("请求未完成").replace(&config.api_key, "[redacted]");
+        return Err(CallFailure::with_status(format!("HTTP {code}：{}", detail.chars().take(200).collect::<String>()), code, retry_after));
+    }
+    if !streaming {
+        let value = response.json::<Value>().await.map_err(|_| CallFailure::new("响应不是有效JSON"))?;
+        if value.get("error").is_some() { return Err(CallFailure::new(format!("AI服务错误：{}", value["error"].to_string().chars().take(300).collect::<String>()))); }
+        return Ok((value, started.elapsed().as_millis() as u64));
+    }
+
+    let mut pending = String::new();
+    let mut content = String::new();
+    let mut model_name = Value::Null;
+    let mut usage = Value::Null;
+    let mut finish = Value::Null;
+    let mut done = false;
+    let mut response = response;
+    loop {
+        let chunk = response.chunk().await.map_err(|_| CallFailure::new(
+            if content.is_empty() { "响应接收中断（首字前），可切换候补" } else { "响应接收中断（内容已开始，停止重发以避免重复请求）" }
+        ))?;
+        let Some(chunk) = chunk else { break };
+        pending.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(newline) = pending.find('\n') {
+            let line = pending.drain(..=newline).collect::<String>();
+            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
+            if data == "[DONE]" { done = true; break; }
+            if data.is_empty() { continue; }
+            let event: Value = serde_json::from_str(data).map_err(|_| CallFailure::new(if content.is_empty() { "流式响应格式损坏（首字前，可切换候补）" } else { "流式响应格式损坏（内容已开始，停止重发以避免重复请求）" }))?;
+            if event.get("error").is_some() { return Err(CallFailure::new(format!("AI流式服务错误{}：{}", if content.is_empty() { "（首字前，可切换候补）" } else { "（内容已开始，停止重发以避免重复请求）" }, event["error"].to_string().chars().take(300).collect::<String>()))); }
+            if !event["model"].is_null() { model_name = event["model"].clone(); }
+            if !event["usage"].is_null() { usage = event["usage"].clone(); }
+            let choice = &event["choices"][0];
+            if !choice["finish_reason"].is_null() { finish = choice["finish_reason"].clone(); }
+            if let Some(part) = choice["delta"]["content"].as_str() { content.push_str(part); }
+        }
+        if done { break; }
+    }
+    if content.trim().is_empty() { return Err(CallFailure::new("免费模型没有返回正文")); }
+    if !done || finish.is_null() {
+        return Err(CallFailure::new("流式响应未完整结束（内容已开始，停止重发以避免重复请求）"));
+    }
+    Ok((json!({"model":model_name,"usage":usage,"routed_model":model,"choices":[{"message":{"role":"assistant","content":content},"finish_reason":finish}]}), started.elapsed().as_millis() as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,21 +23,12 @@ fn cell(r: &[String], i: usize) -> &str {
 fn position(r: &[String], s: &str) -> Option<usize> {
     r.iter().position(|v| v.trim() == s)
 }
-fn balance(r: &[String], dc: usize, bc: usize) -> Result<i64, String> {
-    let amount = money(cell(r, bc))?;
-    match cell(r, dc) {
-        "借" => Ok(-amount),
-        "贷" => Ok(amount),
-        "平" if amount == 0 => Ok(0),
-        _ => Err("余额方向无效或平衡行余额不为零".into()),
-    }
-}
 pub(crate) fn parse(sheet: &SheetSnapshot) -> Result<Option<Ledger>, String> {
     let found = sheet.rows.windows(2).enumerate().find(|(_, p)| {
-        ["借方", "贷方", "余额"]
+        ["借方", "贷方"]
             .iter()
             .all(|v| position(&p[0], v).is_some())
-            && ["月", "日", "凭证号", "摘要", "方向"]
+            && ["月", "日", "凭证号", "摘要"]
                 .iter()
                 .all(|v| position(&p[1], v).is_some())
     });
@@ -48,14 +39,12 @@ pub(crate) fn parse(sheet: &SheetSnapshot) -> Result<Option<Ledger>, String> {
     let bottom = &pair[1];
     let dc = position(top, "借方").unwrap();
     let cc = position(top, "贷方").unwrap();
-    let bc = position(top, "余额").unwrap();
     let mc = position(bottom, "月").unwrap();
     let dayc = position(bottom, "日").unwrap();
     let vc = position(bottom, "凭证号").unwrap();
     let sc = position(bottom, "摘要").unwrap();
-    let dirc = position(bottom, "方向").unwrap();
-    if [dc, cc, bc].iter().any(|&c| cell(bottom, c) != "本币") {
-        return Err("用友复制表需要借方、贷方和余额的本币列，不能猜测其他币种".into());
+    if [dc, cc].iter().any(|&c| cell(bottom, c) != "本币") {
+        return Err("用友复制表需要借方和贷方的本币列，不能猜测其他币种".into());
     }
     let years: Vec<i32> = [mc, dayc]
         .iter()
@@ -81,7 +70,6 @@ pub(crate) fn parse(sheet: &SheetSnapshot) -> Result<Option<Ledger>, String> {
         period: String::new(),
         has_month_total: false,
     };
-    let mut previous = None;
     let mut debits = 0i64;
     let mut credits = 0i64;
     for (index, row) in sheet.rows.iter().enumerate().skip(h + 2) {
@@ -93,17 +81,12 @@ pub(crate) fn parse(sheet: &SheetSnapshot) -> Result<Option<Ledger>, String> {
         let fail =
             |message: String| format!("{}第{}行：{message}", sheet.name, sheet.row_start + index);
         if voucher.is_empty() && matches!(summary, "期初" | "期初余额" | "上月结转") {
-            previous = Some(balance(row, dirc, bc).map_err(&fail)?);
             debits = 0;
             credits = 0;
             continue;
         }
         if voucher.is_empty() && matches!(summary, "本月合计" | "本月累计" | "本年累计")
         {
-            let b = balance(row, dirc, bc).map_err(&fail)?;
-            if previous != Some(b) {
-                return Err(fail("合计行余额与明细不一致".into()));
-            }
             if summary != "本年累计" {
                 if money(cell(row, dc)).map_err(&fail)? != debits
                     || money(cell(row, cc)).map_err(&fail)? != credits
@@ -121,14 +104,6 @@ pub(crate) fn parse(sheet: &SheetSnapshot) -> Result<Option<Ledger>, String> {
         }
         let debit = money(cell(row, dc)).map_err(&fail)?;
         let credit = money(cell(row, cc)).map_err(&fail)?;
-        let b = balance(row, dirc, bc).map_err(&fail)?;
-        let expected = previous.and_then(|v: i64| v.checked_add(credit)?.checked_sub(debit));
-        if expected != Some(b) {
-            return Err(fail(
-                "逐行余额不符或缺少期初，拒绝猜测借贷或遗漏记录".into(),
-            ));
-        }
-        previous = Some(b);
         debits = debits.checked_add(debit).ok_or("借方合计溢出")?;
         credits = credits.checked_add(credit).ok_or("贷方合计溢出")?;
         let month = cell(row, mc)
@@ -217,9 +192,8 @@ mod tests {
         assert!(p.has_month_total);
     }
     #[test]
-    fn wrong_balance_total_and_missing_date_cannot_pass() {
+    fn invalid_amount_total_and_missing_date_cannot_pass() {
         for (row, col, value) in [
-            (3, 8, "81"),
             (4, 6, "20"),
             (3, 0, ""),
             (0, 0, "2027"),
@@ -230,9 +204,31 @@ mod tests {
             sheet.rows[row][col] = value.into();
             assert!(parse(&sheet).is_err(), "case {row}/{col}");
         }
+    }
+    #[test]
+    fn balance_is_advisory_when_present() {
+        let mut sheet = fixture();
+        sheet.rows[3][8] = "999999".into();
+        sheet.rows[4][8] = "1".into();
+        assert!(parse(&sheet).unwrap().is_some());
+    }
+
+    #[test]
+    fn copied_ledger_without_balance_column_is_supported() {
+        let mut sheet = fixture();
+        for row in &mut sheet.rows {
+            row.remove(8);
+        }
+        let parsed = parse(&sheet).unwrap().unwrap();
+        assert_eq!(parsed.rows.len(), 1);
+        assert!(parsed.has_month_total);
+    }
+
+    #[test]
+    fn copied_ledger_without_opening_balance_is_supported() {
         let mut sheet = fixture();
         sheet.rows.remove(2);
-        assert!(parse(&sheet).is_err());
+        assert_eq!(parse(&sheet).unwrap().unwrap().rows.len(), 1);
     }
     #[test]
     fn no_footer_copy_is_supported_without_claiming_total_check() {

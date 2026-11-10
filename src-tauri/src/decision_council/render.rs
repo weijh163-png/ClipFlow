@@ -82,6 +82,8 @@ pub fn report_payload(
             "version": contract["version"], "edited_by": contract["edited_by"]
         },
         "recommendation": synth["recommended"],
+        "action_flow": synth["action_flow"].clone(),
+        "lens": synth["lens"],
         "alternatives": synth["alternatives"].clone(),
         "dissent": synth["strongest_dissent"].clone(),
         "unverified": synth["unverified"].clone(),
@@ -572,6 +574,22 @@ mod tests {
         let first = md.find("先看结论").unwrap();
         let detail = md.find("## 一、推荐做什么").unwrap();
         assert!(first < detail, "结论必须排在详细章节之前");
+    }
+
+    #[test]
+    fn lens_only_payload_keeps_mode_and_rounds() {
+        let conn = seed();
+        let mut result = synth();
+        result["lens"] = json!({
+            "mode": "DUAL_LENS_ONLY",
+            "partial": false,
+            "rounds": [{"role": "practice_strategy_advisor", "round": "独立初稿",
+                "parse_state": "PROSE_KEPT", "skills": ["maodun-fenxi"]}]
+        });
+        let payload = report_payload(&conn, "s1", &result, &[]).unwrap();
+        assert_eq!(payload["lens"]["mode"], "DUAL_LENS_ONLY");
+        assert_eq!(payload["lens"]["rounds"].as_array().unwrap().len(), 1);
+        assert!(markdown(&payload).contains("双镜鉴复议记录"));
     }
 
     /// 双镜鉴章节：列出本次真正用到的 Skill，不罗列全部 25 个。

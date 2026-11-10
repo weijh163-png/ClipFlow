@@ -3,9 +3,8 @@ import { listen } from "@tauri-apps/api/event"
 import { save } from "@tauri-apps/plugin-dialog"
 import { writeTextFile } from "@tauri-apps/plugin-fs"
 import {
-  Plus, RefreshCw, Settings2, Activity, Download, Pause, Play, XCircle,
-  MessageSquare, Layers, FileText, Scale, ChevronRight, AlertTriangle,
-  ShieldCheck, FlaskConical, History,
+  Plus, RefreshCw, Settings2, Download, Pause, Play, XCircle,
+  MessageSquare, Layers, Scale, ChevronRight, FlaskConical, History,
 } from "lucide-react"
 import {
   api, STAGES, STATUS_LABEL, STATUS_TONE, timeAgo,
@@ -16,19 +15,17 @@ import { ChatView } from "./components/council/chat-view"
 import { EvidenceView } from "./components/council/evidence-view"
 import { ReportView } from "./components/council/report-view"
 import { AuditView } from "./components/council/audit-view"
-import { HistoryLensView } from "./components/council/history-view"
+import { DualLensView } from "./components/council/dual-lens-view"
 import { NewSessionDialog, RolesDialog, EvalDialog, ModelDialog } from "./components/council/dialogs"
 import "./components/council/council.css"
 
-type Tab = "cockpit" | "chat" | "evidence" | "history" | "report" | "audit"
+type Tab = "cockpit" | "chat" | "evidence" | "history"
 
 const TABS: { key: Tab; label: string; icon: typeof Layers }[] = [
-  { key: "cockpit", label: "决策驾驶舱", icon: Layers },
+  { key: "cockpit", label: "决策结论", icon: Layers },
   { key: "chat", label: "专家群聊", icon: MessageSquare },
-  { key: "evidence", label: "证据", icon: Scale },
-  { key: "history", label: "历史镜鉴", icon: History },
-  { key: "report", label: "报告", icon: FileText },
-  { key: "audit", label: "过程审计", icon: Activity },
+  { key: "history", label: "双镜鉴复议", icon: History },
+  { key: "evidence", label: "证据与审计", icon: Scale },
 ]
 
 export default function CouncilApp() {
@@ -89,7 +86,6 @@ export default function CouncilApp() {
 
   // 事件订阅：必须在卸载时解绑，避免重复监听导致重复刷新/重复发言（V6.0 §6.5）
   useEffect(() => {
-    let disposed = false
     const unlistenPromise = listen<any>("dc-progress", event => {
       const payload = event.payload || {}
       if (payload.session_id && currentIdRef.current && payload.session_id !== currentIdRef.current) {
@@ -103,8 +99,7 @@ export default function CouncilApp() {
       if (currentIdRef.current) void loadBundle(currentIdRef.current)
     })
     return () => {
-      disposed = true
-      void unlistenPromise.then(unlisten => { if (!disposed) unlisten() })
+      void unlistenPromise.then(unlisten => unlisten())
     }
   }, [loadSessions, loadBundle, notify])
 
@@ -112,13 +107,14 @@ export default function CouncilApp() {
   useEffect(() => {
     if (!currentId || !bundle) return
     const running = bundle.session.status === "RUNNING" || bundle.session.status === "PAUSED"
+      || bundle.discussion_runs?.some(item => item.status === "RUNNING")
     if (!running) return
     const timer = window.setInterval(() => {
       void loadBundle(currentId)
       void loadSessions()
     }, 3500)
     return () => window.clearInterval(timer)
-  }, [currentId, bundle?.session.status, loadBundle, loadSessions, bundle])
+  }, [currentId, bundle?.session.status, bundle?.discussion_runs, loadBundle, loadSessions])
 
   useEffect(() => {
     if (!currentId) { setBundle(null); return }
@@ -133,6 +129,7 @@ export default function CouncilApp() {
 
   const stageIndex = useMemo(() => {
     if (!bundle) return -1
+    if (["COMPLETED", "APPROVED", "APPROVED_WITH_EDITS", "NEEDS_EVIDENCE", "PILOT_FIRST", "DEFERRED", "REJECTED"].includes(bundle.session.status)) return STAGES.length
     return STAGES.findIndex(item => item.key === (bundle.session.stage as Stage))
   }, [bundle])
 
@@ -165,6 +162,11 @@ export default function CouncilApp() {
     }
   }
 
+  const startDiscussion = (kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number) => {
+    if (!currentId) return
+    void run("新一轮讨论", () => api.startDiscussion(currentId, kind, focus, rounds).then(() => {}))
+  }
+
   return (
     <div className="council-root">
       {/* 侧栏：会话与设置 */}
@@ -174,7 +176,7 @@ export default function CouncilApp() {
             <span className="council-mark">决</span>
             <div className="min-w-0">
               <p className="text-sm font-semibold leading-tight">AI 决策委员会</p>
-              <p className="text-[10px] text-muted-foreground leading-tight mt-0.5">多专家讨论 · 证据审查 · 人工裁决</p>
+              <p className="text-[10px] text-muted-foreground leading-tight mt-0.5">多专家讨论 · 证据审查 · 决策建议</p>
             </div>
           </div>
           <button className="council-primary mt-3" onClick={() => setNewOpen(true)}>
@@ -193,7 +195,7 @@ export default function CouncilApp() {
             return (
               <button
                 key={row.id}
-                onClick={() => setCurrentId(row.id)}
+                onClick={() => { setCurrentId(row.id); setTab(row.status === "RUNNING" ? "chat" : "cockpit") }}
                 className={`council-session ${selected ? "is-active" : ""}`}
               >
                 <div className="flex items-start justify-between gap-1">
@@ -236,7 +238,7 @@ export default function CouncilApp() {
               <p className="text-sm font-medium">还没有选中议题</p>
               <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
                 委员会不是聊天机器人：它先立证据，再让不同角度的专家独立提案，互相质询后修订，
-                最后由议长给出一份明确首选。最终只有你能批准。
+                最后由议长给出一份明确首选，供你判断和执行。
               </p>
               <button className="council-primary mx-auto mt-4" onClick={() => setNewOpen(true)}>
                 <Plus className="h-3.5 w-3.5" /> 新建议题
@@ -268,7 +270,7 @@ export default function CouncilApp() {
                   <button
                     className="council-primary"
                     disabled={loading}
-                    onClick={() => run("开始讨论", () => api.start(bundle.session.id))}
+                    onClick={() => { setTab("chat"); void run("开始讨论", () => api.start(bundle.session.id)) }}
                   >
                     <Play className="h-3 w-3" /> 开始讨论
                   </button>
@@ -292,6 +294,12 @@ export default function CouncilApp() {
                     <XCircle className="h-3 w-3" /> 取消
                   </button>
                 )}
+                {bundle.discussion_runs?.some(item => item.status === "RUNNING") && (
+                  <button className="council-action council-danger" disabled={loading}
+                    onClick={() => run("停止续议", () => api.cancelDiscussion(bundle.session.id))}>
+                    <XCircle className="h-3 w-3" /> 停止续议
+                  </button>
+                )}
                 <button className="council-action" onClick={handleExport}>
                   <Download className="h-3 w-3" /> 导出
                 </button>
@@ -300,67 +308,51 @@ export default function CouncilApp() {
 
             <StageBar bundle={bundle} stageIndex={stageIndex} />
 
-            {!bundle.consent && (
-              <div className="council-warn">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <div className="flex-1">
-                  <p className="font-medium">尚未确认外发内容</p>
-                  <p className="mt-0.5 leading-relaxed">
-                    开始前需要你确认：本场议题、背景、你勾选的剪贴板内容与附件摘录会被发送给 OpenRouter 免费模型。
-                    本模块不会上传完整剪贴板历史、业务数据库、原始 Excel 或任何 API 配置。
-                  </p>
-                </div>
-                <button
-                  className="council-primary shrink-0"
-                  onClick={() => run("确认外发", async () => {
-                    await api.setConsent(bundle.session.id, true)
-                  })}
-                >
-                  <ShieldCheck className="h-3 w-3" /> 我已确认
-                </button>
-              </div>
-            )}
-
             <nav className="council-tabs">
               {TABS.map(item => {
                 const Icon = item.icon
-                const disabled = item.key === "report" && !bundle.report
                 return (
                   <button
                     key={item.key}
                     className={`council-tab ${tab === item.key ? "is-active" : ""}`}
-                    disabled={disabled}
                     onClick={() => setTab(item.key)}
                   >
                     <Icon className="h-3.5 w-3.5" />
                     {item.label}
                     {item.key === "evidence" && <span className="council-count">{bundle.evidence.length}</span>}
-                    {item.key === "report" && bundle.report && <span className="council-count">v{bundle.report.version}</span>}
+                    {item.key === "cockpit" && bundle.report && <span className="council-count">v{bundle.report.version}</span>}
                   </button>
                 )
               })}
             </nav>
 
-            <div className="council-body">
-              {tab === "cockpit" && (
+            <div className={`council-body ${tab === "chat" ? "is-chat" : ""}`}>
+              {tab === "cockpit" && !bundle.report && (
                 <Cockpit
                   bundle={bundle}
                   stageIndex={stageIndex}
-                  onGoto={setTab}
+                  onGoto={dest => setTab(dest === "report" ? "cockpit" : dest === "audit" ? "evidence" : dest)}
                   onRecheck={(focus, roleId) => run("定向复议", () => api.recheck(bundle.session.id, focus, roleId))}
                   notify={notify}
                 />
               )}
+              {tab === "cockpit" && bundle.report && (
+                <ReportView bundle={bundle}
+                  onApprove={payload => run("记录裁决", () => api.approve({ ...payload, session_id: bundle.session.id }))}
+                  onExport={handleExport} onStartDiscussion={startDiscussion} notify={notify} />
+              )}
               {tab === "chat" && (
                 <ChatView
                   bundle={bundle}
+                  onStartDiscussion={startDiscussion}
+                  onInviteRole={roleId => run("邀请专家", () => api.inviteDiscussionRole(bundle.session.id, roleId))}
                   onSay={text => run("留言", () => api.say(bundle.session.id, text))}
                   onRecheck={(focus, roleId) => run("定向复议", () => api.recheck(bundle.session.id, focus, roleId))}
                   notify={notify}
                 />
               )}
               {tab === "evidence" && (
-                <EvidenceView
+                <div className="space-y-3"><EvidenceView
                   bundle={bundle}
                   onAdd={payload => run("新增证据", async () => { await api.addEvidence({ ...payload, session_id: bundle.session.id }) })}
                   onMark={(id, note) => run("标记已核对", () => api.markEvidence(id, note))}
@@ -369,24 +361,12 @@ export default function CouncilApp() {
                     notify(`已验算：${result.result.formatted}（已登记为已验算证据）`, "ok")
                   })}
                   notify={notify}
-                />
+                /><details className="cv-cockpit-details"><summary>模型调用与过程审计</summary><AuditView bundle={bundle} /></details></div>
               )}
               {tab === "history" && (
-                <HistoryLensView
-                  sessionId={bundle.session.id}
-                  issueText={bundle.session.issue_text}
-                  onToast={notify}
-                />
+                <DualLensView bundle={bundle} notify={notify}
+                  onRemoveLens={roleId => run("移出后续讨论", () => api.removeDiscussionLens(bundle.session.id, roleId))} />
               )}
-              {tab === "report" && bundle.report && (
-                <ReportView
-                  bundle={bundle}
-                  onApprove={payload => run("审批", () => api.approve({ ...payload, session_id: bundle.session.id }))}
-                  onExport={handleExport}
-                  notify={notify}
-                />
-              )}
-              {tab === "audit" && <AuditView bundle={bundle} />}
             </div>
           </>
         )}
@@ -464,7 +444,7 @@ function StageBar({ bundle, stageIndex }: { bundle: Bundle; stageIndex: number }
           </div>
         )
       })}
-      {bundle.session.status === "AWAIT_HUMAN" && <span className="council-stage-gate">等待人工裁决</span>}
+      {bundle.session.status === "AWAIT_HUMAN" && <span className="council-stage-gate">旧版议题等待裁决</span>}
     </div>
   )
 }

@@ -47,6 +47,7 @@ pub fn check(payload: &Value, evidence_rows: &[Value]) -> Vec<Finding> {
     let status = payload["status"].as_str().unwrap_or("");
     if !status.is_empty()
         && !status.starts_with("DRAFT")
+        && !matches!(status, "PUBLISHED_AUTO" | "PUBLISHED_AUTO_FLAGGED")
         && status != "APPROVED_WITH_EDITS"
         && !matches!(status, "APPROVED" | "REJECTED" | "DEFERRED" | "NEEDS_EVIDENCE" | "PILOT_FIRST")
     {
@@ -184,6 +185,26 @@ pub fn check(payload: &Value, evidence_rows: &[Value]) -> Vec<Finding> {
         }
     }
 
+    // ── 5b. 低置信建议：LOW 只是待验证假设，不得当作可直接执行的首选 ──
+    //（V6.8 复盘：此前 LOW 与 HIGH 外观一致且无任何约束，用户容易误判。
+    //  引擎侧已用 evidence_confidence 把置信度校正为证据支持的真实档位，
+    //  这里对最终落库值再做一道显式提醒。）
+    if confidence.eq_ignore_ascii_case("LOW") {
+        findings.push(Finding::warn(
+            "LOW_CONFIDENCE_RECOMMENDATION",
+            "推荐方案置信度为 LOW（已按证据状态校正）：这是待验证建议，不得直接批准；先补证或完成最小验证实验，再重开复议升级结论",
+        ));
+    }
+
+    // ── 5c. 证据不足：没有任何一条已核验证据时，推荐无从谈起 ─────────
+    let verified = summary["verified"].as_i64().unwrap_or(0);
+    if total > 0 && verified == 0 {
+        findings.push(Finding::warn(
+            "INSUFFICIENT_VERIFIED_EVIDENCE",
+            format!("本会话 {total} 条证据中没有一条已核验，推荐方案的依据全部处于未核验状态"),
+        ));
+    }
+
     // ── 6. 必须保留失败回退与触发条件 ────────────────────────────
     let failure_conditions = payload["failure_conditions"].as_array().map(|v| v.len()).unwrap_or(0);
     if failure_conditions == 0 {
@@ -210,6 +231,55 @@ pub fn verdict(findings: &[Finding]) -> (&'static str, bool) {
         ("DRAFT_FLAGGED", true)
     } else {
         ("DRAFT_PENDING_HUMAN_REVIEW", false)
+    }
+}
+
+/// 证据状态 → 客观置信档位（证据驱动，不采信模型自报）。
+///
+/// 口径（V6.8 复盘）：
+/// - 本会话没有任何证据 → LOW（无依据的推荐只能是假设）；
+/// - 存在冲突证据 → LOW（依据互相打架时谈不上把握）；
+/// - 已核验（SOURCE_CHECKED / CALC_VERIFIED）为 0 → LOW；
+/// - 已核验占比 ≥ 2/3 且证据总数 ≥ 3 → HIGH；
+/// - 其余 → MEDIUM。
+///
+/// 与 `evidence::summary` 共用同一套状态口径，避免两处各算一套。
+pub fn evidence_confidence(evidence_rows: &[Value]) -> &'static str {
+    let summary = evidence::summary(evidence_rows);
+    let total = summary["total"].as_i64().unwrap_or(0);
+    let verified = summary["verified"].as_i64().unwrap_or(0);
+    let conflicted = summary["conflicted"].as_i64().unwrap_or(0);
+    if total == 0 || conflicted > 0 || verified == 0 {
+        return "LOW";
+    }
+    if total >= 3 && verified * 3 >= total * 2 {
+        return "HIGH";
+    }
+    "MEDIUM"
+}
+
+/// 取两个置信档位中较低的那个（LOW < MEDIUM < HIGH）。
+///
+/// 用于把"模型自报置信度"与"证据状态客观档位"交叉校验：
+/// 引擎落库的置信度永远取两者较低者 —— 宁低勿高。
+/// 任一无法识别（空串 / 垃圾值 / 百分比）时返回另一个；
+/// 两者都无法识别时返回 LOW（最保守）。
+pub fn stricter(a: &str, b: &str) -> String {
+    fn rank(v: &str) -> Option<u8> {
+        match v.trim().to_ascii_uppercase().as_str() {
+            "LOW" => Some(0),
+            "MEDIUM" => Some(1),
+            "HIGH" => Some(2),
+            _ => None,
+        }
+    }
+    match (rank(a), rank(b)) {
+        (Some(x), Some(y)) => {
+            if x <= y { a.trim().to_ascii_uppercase() } else { b.trim().to_ascii_uppercase() }
+        }
+        (Some(_), None) => a.trim().to_ascii_uppercase(),
+        (None, Some(_)) => b.trim().to_ascii_uppercase(),
+        (None, None) => "LOW".to_string(),
     }
 }
 
@@ -518,6 +588,14 @@ fn recomputable_in_text(text: &str, target: f64) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn app_published_status_is_not_a_fake_approval() {
+        for status in ["PUBLISHED_AUTO", "PUBLISHED_AUTO_FLAGGED"] {
+            let payload = json!({"status": status, "recommendation": {"summary": "先核对证据"}});
+            assert!(!check(&payload, &[]).iter().any(|f| f.code == "FAKE_APPROVAL_STATUS"));
+        }
+    }
+
     fn evidence_row(id: &str, status: &str, content: &str) -> Value {
         json!({"id": id, "status": status, "content": content, "title": "t", "source": "s",
                "source_date": "2026-01-01", "limitations": "l", "hash": "h", "kind": "file"})
@@ -704,5 +782,86 @@ mod tests {
         });
         let findings = check(&payload, &[evidence_row("ev_1", evidence::SOURCE_CHECKED, "内容")]);
         assert_eq!(verdict(&findings).1, false, "unexpected blockers: {findings:?}");
+    }
+
+    // ── V6.8 复盘：置信度必须证据驱动，LOW 不得无约束地当首选 ─────────
+
+    #[test]
+    fn evidence_confidence_follows_verified_ratio() {
+        // 无证据 → LOW
+        assert_eq!(evidence_confidence(&[]), "LOW");
+        // 有证据但零核验 → LOW
+        let none_verified = vec![
+            evidence_row("ev_1", evidence::SOURCE_PRESENT, "a"),
+            evidence_row("ev_2", "UNVERIFIED", "b"),
+        ];
+        assert_eq!(evidence_confidence(&none_verified), "LOW");
+        // 存在冲突证据 → LOW
+        let conflicted = vec![
+            evidence_row("ev_1", evidence::SOURCE_CHECKED, "a"),
+            evidence_row("ev_2", "CONFLICTED", "b"),
+        ];
+        assert_eq!(evidence_confidence(&conflicted), "LOW");
+        // 少量已核验 → MEDIUM
+        let some = vec![
+            evidence_row("ev_1", evidence::SOURCE_CHECKED, "a"),
+            evidence_row("ev_2", evidence::SOURCE_PRESENT, "b"),
+        ];
+        assert_eq!(evidence_confidence(&some), "MEDIUM");
+        // 大多数已核验且数量足够 → HIGH
+        let most = vec![
+            evidence_row("ev_1", evidence::SOURCE_CHECKED, "a"),
+            evidence_row("ev_2", evidence::CALC_VERIFIED, "b"),
+            evidence_row("ev_3", evidence::SOURCE_CHECKED, "c"),
+        ];
+        assert_eq!(evidence_confidence(&most), "HIGH");
+    }
+
+    #[test]
+    fn stricter_takes_the_lower_confidence() {
+        assert_eq!(stricter("HIGH", "LOW"), "LOW");
+        assert_eq!(stricter("LOW", "HIGH"), "LOW");
+        assert_eq!(stricter("MEDIUM", "HIGH"), "MEDIUM");
+        assert_eq!(stricter("HIGH", "HIGH"), "HIGH");
+        // 模型自报垃圾值（百分比/空串）→ 以证据档位为准
+        assert_eq!(stricter("92%", "MEDIUM"), "MEDIUM");
+        assert_eq!(stricter("", "HIGH"), "HIGH");
+        // 两边都无法识别 → 最保守
+        assert_eq!(stricter("高", "很高"), "LOW");
+        // 大小写归一
+        assert_eq!(stricter("high", "low"), "LOW");
+    }
+
+    #[test]
+    fn low_confidence_recommendation_is_warned() {
+        let payload = json!({
+            "status": "PUBLISHED_AUTO",
+            "recommendation": {"title": "x", "confidence": "LOW"},
+            "failure_conditions": ["a"], "alternatives": [{"title": "b"}]
+        });
+        let findings = check(&payload, &[evidence_row("ev_1", evidence::SOURCE_CHECKED, "内容")]);
+        let hit = findings.iter().find(|f| f.code == "LOW_CONFIDENCE_RECOMMENDATION");
+        assert!(hit.is_some(), "LOW 置信必须有显式提醒：{findings:?}");
+        assert_eq!(hit.unwrap().level, WARNING);
+        // 提醒但不硬拦：用户仍是最终决策人。
+        assert_eq!(verdict(&findings).1, false);
+    }
+
+    #[test]
+    fn zero_verified_evidence_is_warned() {
+        let payload = json!({
+            "status": "PUBLISHED_AUTO",
+            "recommendation": {"title": "x", "confidence": "HIGH"},
+            "failure_conditions": ["a"], "alternatives": [{"title": "b"}]
+        });
+        let rows = vec![
+            evidence_row("ev_1", evidence::SOURCE_PRESENT, "内容"),
+            evidence_row("ev_2", "UNVERIFIED", "内容"),
+        ];
+        let findings = check(&payload, &rows);
+        assert!(
+            findings.iter().any(|f| f.code == "INSUFFICIENT_VERIFIED_EVIDENCE"),
+            "零核验证据必须有提醒：{findings:?}"
+        );
     }
 }

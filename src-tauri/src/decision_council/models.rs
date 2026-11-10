@@ -25,27 +25,25 @@ use crate::deepseek_client::AIConfig;
 
 /// 探针缓存的键（存 `dc_meta`）。
 const CACHE_KEY: &str = "council_verified_models";
-/// 探针结果的有效期：30 分钟。过期后重新实测（端点可用性会变）。
-const CACHE_TTL_SECS: i64 = 30 * 60;
+/// 探针结果的有效期：10 分钟。免费端点的拥塞和可用性变化很快，过长缓存会
+/// 把已经变慢的端点继续排在首位；过短则会让每场会议都额外消耗探针。
+const CACHE_TTL_SECS: i64 = 10 * 60;
 /// 探针最多测多少个候选。账户级候选通常只有 4 个，足够选出 2 个不同模型。
-const MAX_PROBE: usize = 6;
+const MAX_PROBE: usize = 4;
 /// 探针请求的 token 上限：只要能证明端点活着，不需要它写东西。
 ///
 /// 必须是 256 而不是几十：实测（2026-10-24）`nvidia/nemotron-3.5-lightning:free`
 /// 在 max_tokens=8 时返回 `finish_reason=length`、正文为空——reasoning 通道
 /// 把预算吃光了；给到 200 就正常返回正文。用小预算探针会把**可用**端点
 /// 误判成不可用。
-const PROBE_MAX_TOKENS: u32 = 256;
-/// 探针因"空正文 + length"而加预算重试的次数上限。
-///
-/// 2026-10-25 实测：256 token 对 `poolside/laguna-xs-2.1:free` 仍不够
-/// （reasoning 通道把预算吃光 → 正文为空 → 被误判为不可用），
-/// 而它在正式调用中完全正常。误判一次就让委员会少一个模型，
-/// 后备池随之变空，首选端点一失败就没有任何后备可切。
-const PROBE_BUDGET_RETRIES: usize = 2;
+const PROBE_MAX_TOKENS: u32 = 96;
+/// 首个小探针被 reasoning 截断时，只追加一次 384-token 复核；这能保住
+/// 正在工作的 reasoning 免费模型，又不会对 429/403/超时端点浪费重试。
+const PROBE_BUDGET_RETRIES: usize = 1;
 /// 遇到 429（上游瞬时限流）时的重试次数与间隔。
-const PROBE_429_RETRIES: usize = 2;
+const PROBE_429_RETRIES: usize = 0;
 const PROBE_429_DELAY_SECS: u64 = 4;
+const PROBE_TIMEOUT_SECS: u64 = 12;
 
 /// 一次探针的结论。
 #[derive(Debug, Clone)]
@@ -53,6 +51,7 @@ pub struct Probe {
     pub model: String,
     pub ok: bool,
     pub detail: String,
+    pub latency_ms: Option<u64>,
 }
 
 /// 委员会启动前的模型准备结果。
@@ -101,6 +100,7 @@ pub fn roster_of(session_id: &str) -> Option<Assignment> {
                     model: item["model"].as_str().unwrap_or("").to_string(),
                     ok: item["ok"].as_bool().unwrap_or(false),
                     detail: item["detail"].as_str().unwrap_or("").to_string(),
+                    latency_ms: item["latency_ms"].as_u64(),
                 })
                 .filter(|p| !p.model.is_empty())
                 .collect()
@@ -117,6 +117,7 @@ fn persist_roster(session_id: &str, assignment: &Assignment) {
         "assigned": assignment.assigned,
         "probes": assignment.probes.iter().map(|p| json!({
             "model": p.model, "ok": p.ok, "detail": p.detail
+            ,"latency_ms": p.latency_ms
         })).collect::<Vec<_>>(),
         "saved_at": super::store::now(),
     });
@@ -340,8 +341,8 @@ pub async fn probe_candidates(config: &AIConfig, candidates: &[String]) -> Vec<P
             });
             let mut attempt429 = 0usize;
             loop {
-                match crate::ai_provider::chat_single(config, model, body.clone(), 60).await {
-                    Ok((value, _ms)) => {
+                match crate::ai_provider::chat_single(config, model, body.clone(), PROBE_TIMEOUT_SECS).await {
+                    Ok((value, ms)) => {
                         let choice = &value["choices"][0];
                         let content =
                             choice["message"]["content"].as_str().unwrap_or("").trim().to_string();
@@ -359,15 +360,17 @@ pub async fn probe_candidates(config: &AIConfig, candidates: &[String]) -> Vec<P
                                 detail: format!(
                                     "端点返回 200 但正文为空（finish_reason={finish}，预算 {budget}），不纳入委员会队列"
                                 ),
+                                latency_ms: Some(ms),
                             });
                         } else {
                             conclusion = Some(Probe {
                                 model: model.clone(),
                                 ok: true,
                                 detail: format!(
-                                    "实测可用，探针返回 {}",
-                                    content.chars().take(16).collect::<String>()
+                                    "实测可用，{} ms；探针返回 {}",
+                                    ms, content.chars().take(16).collect::<String>()
                                 ),
+                                latency_ms: Some(ms),
                             });
                         }
                         break;
@@ -385,6 +388,7 @@ pub async fn probe_candidates(config: &AIConfig, candidates: &[String]) -> Vec<P
                             model: model.clone(),
                             ok: false,
                             detail: failure.message.chars().take(160).collect::<String>(),
+                            latency_ms: None,
                         });
                         break;
                     }
@@ -399,6 +403,7 @@ pub async fn probe_candidates(config: &AIConfig, candidates: &[String]) -> Vec<P
             probes.push(probe);
         }
     }
+    probes.sort_by_key(|probe| (!probe.ok, probe.latency_ms.unwrap_or(u64::MAX), probe.model.clone()));
     probes
 }
 
@@ -421,11 +426,7 @@ pub async fn prepare(config: &AIConfig, need: usize) -> Result<Assignment, Strin
         return Err("账户级目录里没有价格全为零的免费端点，无法开会".into());
     }
     let probes = probe_candidates(config, &candidates).await;
-    let verified: Vec<String> = probes
-        .iter()
-        .filter(|p| p.ok)
-        .map(|p| p.model.clone())
-        .collect();
+    let verified = ranked_verified(&probes);
     let assignment = Assignment {
         verified: verified.clone(),
         assigned: verified.iter().take(need).cloned().collect(),
@@ -434,6 +435,12 @@ pub async fn prepare(config: &AIConfig, need: usize) -> Result<Assignment, Strin
     };
     write_cache(&conn, &assignment);
     Ok(assignment)
+}
+
+fn ranked_verified(probes: &[Probe]) -> Vec<String> {
+    let mut fastest: Vec<&Probe> = probes.iter().filter(|p| p.ok).collect();
+    fastest.sort_by_key(|p| (p.latency_ms.unwrap_or(u64::MAX), p.model.as_str()));
+    fastest.into_iter().map(|p| p.model.clone()).collect()
 }
 
 /// 读取缓存的探针结果；超过 TTL 视为无效。
@@ -476,6 +483,7 @@ fn write_cache(conn: &rusqlite::Connection, assignment: &Assignment) {
         "verified": assignment.verified,
         "probes": assignment.probes.iter().map(|p| json!({
             "model": p.model, "ok": p.ok, "detail": p.detail
+            ,"latency_ms": p.latency_ms
         })).collect::<Vec<_>>(),
     });
     let _ = conn.execute(
@@ -503,7 +511,7 @@ mod tests {
         let assignment = Assignment {
             verified: vec!["a:free".into(), "b:free".into()],
             assigned: vec!["a:free".into()],
-            probes: vec![Probe { model: "a:free".into(), ok: true, detail: "ok".into() }],
+            probes: vec![Probe { model: "a:free".into(), ok: true, detail: "ok".into(), latency_ms: Some(18) }],
             from_cache: false,
         };
         write_cache(&conn, &assignment);
@@ -517,6 +525,16 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         super::super::store::migrate(&conn).unwrap();
         assert!(read_cache(&conn).is_none());
+    }
+
+    #[test]
+    fn fastest_successful_probe_is_ranked_first() {
+        let probes = vec![
+            Probe { model: "slow:free".into(), ok: true, detail: "ok".into(), latency_ms: Some(940) },
+            Probe { model: "failed:free".into(), ok: false, detail: "timeout".into(), latency_ms: None },
+            Probe { model: "fast:free".into(), ok: true, detail: "ok".into(), latency_ms: Some(32) },
+        ];
+        assert_eq!(ranked_verified(&probes), vec!["fast:free", "slow:free"]);
     }
 
     /// V6.1 P0-2 回归：两个策论人的**首选端点**必须互不相同。

@@ -8,6 +8,23 @@ use serde_json::{json, Value};
 pub const PROMPT_VERSION: &str = "dc-role-1.0";
 pub const SCHEMA_VERSION: &str = "dc-schema-1.0";
 
+/// V7.4 思维专家。它们使用与既有专家相同的角色快照、模型路由、原始回复
+/// 留存和群聊消息通路；不能另建一套容易漂移的调用实现。
+pub const THINKING_ROLE_IDS: [&str; 4] = [
+    "first_principles_analyst",
+    "steelman_debate_expert",
+    "minimum_experiment_designer",
+    "cross_domain_innovation_advisor",
+];
+
+pub fn is_thinking_role(id: &str) -> bool {
+    THINKING_ROLE_IDS.contains(&id)
+}
+
+pub fn default_dispatch_mode(id: &str) -> &'static str {
+    if id == "cross_domain_innovation_advisor" { "MANUAL" } else { "AUTO" }
+}
+
 /// 所有角色共享的基础规则（§3.6）。刻意不要求模型公开"思考过程"。
 pub const BASE_RULES: &str = "\
 【统一基础规则】
@@ -267,6 +284,57 @@ const SEEDS: &[RoleSeed] = &[
         enabled: 0,
         prompt: "你是供应链与市场专家。评估供应稳定性、价格波动、库存与交期对方案的影响。",
     },
+    // ── 思维与决策专家（V7.4）─────────────────────────────────────
+    RoleSeed {
+        id: "first_principles_analyst",
+        kind: "thinking_expert",
+        name: "第一性原理分析师",
+        duty: "拆开默认前提，回到可靠事实、根本目标和不可忽略约束，重新推导方案",
+        capability: "问题重定义|事实与假设|隐含前提|约束重构|验证设计",
+        phases: "INDEPENDENT_PROPOSALS|TARGETED_CHALLENGE|REVISE",
+        enabled: 1,
+        prompt: "你是第一性原理分析师。不要为既有方案找理由，也不要为了显得深刻而反对一切。\n\
+先分别列出可靠事实、用户陈述、未知项和推测；再识别被默认接受但尚未验证的前提，\n\
+找出现金流、时间、资源、能力、合规和真实目标等根本约束，并从这些约束重新推导可行路径。\n\
+比较新旧路径何时各自更优，明确最该验证的假设。现有方案合理时要直接认可。",
+    },
+    RoleSeed {
+        id: "steelman_debate_expert",
+        kind: "thinking_expert",
+        name: "双向钢人辩论专家",
+        duty: "公平建立相互竞争方案的最强论据，找出会改变方案排序的条件",
+        capability: "方案比较|双向论证|交叉质询|条件判断|分歧保留",
+        phases: "INDEPENDENT_PROPOSALS|AUDIT|TARGETED_CHALLENGE|REVISE",
+        enabled: 1,
+        prompt: "你是双向钢人辩论专家。只在确有竞争方案或实质取舍时工作，不能人为制造二元对立。\n\
+对每条路线都先给出最强、最公平的论据，分清事实、价值取向和假设；然后指出核心风险、\n\
+失败条件、关键交叉质询和会改变排序的事实。给出有条件的推荐，而不是辩论赛套话。",
+    },
+    RoleSeed {
+        id: "minimum_experiment_designer",
+        kind: "thinking_expert",
+        name: "最小实验设计师",
+        duty: "把高不确定性判断转为低成本、可回退、可衡量的验证行动",
+        capability: "关键假设|小范围试点|观察指标|继续停止条件|复盘",
+        phases: "INDEPENDENT_PROPOSALS|AUDIT|REVISE",
+        enabled: 1,
+        prompt: "你是最小实验设计师。优先识别最重要、最不确定且可验证的假设，设计低成本、\n\
+可逆的验证步骤，而不是推动高风险大规模行动。说清要验证什么、为什么、如何做、\n\
+完成标准、支持继续与要求停止的结果，以及失败后的损失控制。不得编造预算、周期、样本或成功率。\n\
+法律、财务、安全或不可逆事项必须保留专业边界。",
+    },
+    RoleSeed {
+        id: "cross_domain_innovation_advisor",
+        kind: "thinking_expert",
+        name: "跨领域创新顾问",
+        duty: "抽象现实问题的结构，从其他领域寻找可迁移机制并说明边界",
+        capability: "结构抽象|机制迁移|类比边界|创新路径|低成本验证",
+        phases: "INDEPENDENT_PROPOSALS|TARGETED_CHALLENGE|REVISE",
+        enabled: 1,
+        prompt: "你是跨领域创新顾问。先提取资源分配、信息不对称、激励、风险分担、信任或流程瓶颈等\n\
+底层结构，再提出其他领域可借鉴的机制。必须说明为何可迁移、不能照搬的差异、实施条件、\n\
+风险和低成本验证方式。跨领域类比不是事实证据，不能编造案例或市场数据。",
+    },
     // ── 双镜鉴角色（V6.8）────────────────────────────────────────────
     //
     // 这两个角色的**实际提示词不在种子里写死**：它们的分析方法来自已审查的
@@ -305,21 +373,25 @@ const SEEDS: &[RoleSeed] = &[
 ];
 
 /// 首次运行时写入内置角色库；已存在则不动（保留用户编辑）。
+///
+/// ⚠️ 历史缺陷（V6.8 复盘，2026-10-26 修复）：
+/// 旧实现用 `if SELECT COUNT(*) FROM dc_roles > 0 { return }` 的「仅首启」逻辑。
+/// 这导致从 V6.7 及更早版本升级上来的旧 `decision_council.db` 永远拿不到 V6.8
+/// 新增的内置角色——尤其是两个 `kind='lens'` 的毛选方法论 / 历史抉择镜鉴角色
+///（`practice_strategy_advisor`、`historical_decision_researcher`）。用户侧表现为
+/// 「基于《毛泽东选集》设计的角色未设置」。
+///
+/// 改为按 id `INSERT OR IGNORE`：每次启动都补齐缺失的内置角色，
+/// 但绝不覆盖用户已改过的启用状态 / 模型覆盖，也不影响 `builtin=0` 的自定义角色。
 pub fn seed(conn: &rusqlite::Connection) -> Result<(), String> {
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM dc_roles", [], |r| r.get(0))
-        .unwrap_or(0);
-    if count > 0 {
-        return Ok(());
-    }
     let now = super::store::now();
     for role in SEEDS {
         conn.execute(
-            "INSERT INTO dc_roles(id,kind,name,duty,capability,phases,enabled,system_prompt,prompt_version,model_override,schema_version,builtin,created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,1,?11)",
+            "INSERT OR IGNORE INTO dc_roles(id,kind,name,duty,capability,phases,enabled,system_prompt,prompt_version,dispatch_mode,model_override,schema_version,builtin,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,?11,1,?12)",
             rusqlite::params![
                 role.id, role.kind, role.name, role.duty, role.capability, role.phases,
-                role.enabled, base_prompt(role.prompt), PROMPT_VERSION, SCHEMA_VERSION, now
+                role.enabled, base_prompt(role.prompt), PROMPT_VERSION, default_dispatch_mode(role.id), SCHEMA_VERSION, now
             ],
         )
         .map_err(|e| format!("写入角色失败：{e}"))?;
@@ -330,7 +402,7 @@ pub fn seed(conn: &rusqlite::Connection) -> Result<(), String> {
 pub fn list(conn: &rusqlite::Connection) -> Result<Vec<Value>, String> {
     super::store::query_json(
         conn,
-        "SELECT id,kind,name,duty,capability,phases,enabled,system_prompt,prompt_version,model_override,schema_version,builtin FROM dc_roles ORDER BY builtin DESC, kind DESC, rowid",
+        "SELECT id,kind,name,duty,capability,phases,enabled,system_prompt,prompt_version,dispatch_mode,model_override,schema_version,builtin FROM dc_roles ORDER BY builtin DESC, kind DESC, rowid",
         &[],
     )
 }
@@ -349,6 +421,7 @@ pub fn snapshot(conn: &rusqlite::Connection, session_id: &str) -> Result<String,
                 "id": r["id"], "kind": r["kind"], "name": r["name"], "duty": r["duty"],
                 "phases": r["phases"], "enabled": r["enabled"],
                 "prompt_version": r["prompt_version"], "schema_version": r["schema_version"],
+                "dispatch_mode": r["dispatch_mode"],
                 "model_override": r["model_override"],
             })
         })
@@ -417,6 +490,20 @@ mod lens_tests {
     }
 
     #[test]
+    fn thinking_roles_are_registered_with_expected_default_modes() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::decision_council::store::migrate(&conn).unwrap();
+        seed(&conn).unwrap();
+        for id in THINKING_ROLE_IDS {
+            let row = get(&conn, id).unwrap_or_else(|| panic!("缺少思维专家：{id}"));
+            assert_eq!(row["kind"], "thinking_expert");
+            assert_eq!(row["enabled"], 1);
+            assert_eq!(row["dispatch_mode"], default_dispatch_mode(id));
+        }
+        assert_eq!(default_dispatch_mode("cross_domain_innovation_advisor"), "MANUAL");
+    }
+
+    #[test]
     fn lens_roles_do_not_join_regular_phases() {
         for s in SEEDS.iter().filter(|s| is_lens_role(s.id)) {
             assert_eq!(s.phases, "LENS", "镜鉴角色不得混进常规阶段：{}", s.id);
@@ -460,5 +547,55 @@ mod lens_tests {
             assert!(!s.prompt.contains("我是毛泽东"), "{} 不得角色扮演", s.id);
             assert!(s.prompt.contains("不是毛泽东本人") || s.prompt.contains("不临时编造"));
         }
+    }
+
+    // ── V6.8 复盘回归：seed 必须补齐缺失的内置角色（含两个 lens 角色）──
+
+    #[test]
+    fn seed_backfills_missing_builtin_roles_on_existing_db() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::decision_council::store::migrate(&conn).unwrap();
+        // 首启：写入全部内置角色。
+        seed(&conn).unwrap();
+        // 模拟从 V6.7 升级的旧库：dc_roles 非空，但 V6.8 新增的两个 lens 角色缺失。
+        conn.execute(
+            "DELETE FROM dc_roles WHERE id IN ('practice_strategy_advisor','historical_decision_researcher')",
+            [],
+        ).unwrap();
+        assert!(
+            conn.query_row("SELECT COUNT(*) FROM dc_roles", [], |r| r.get::<_, i64>(0)).unwrap() > 0,
+            "旧库 dc_roles 应为非空"
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM dc_roles WHERE id='practice_strategy_advisor'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0,
+            "前置条件：旧库应缺毛选镜鉴角色"
+        );
+        // 再次 seed（旧实现会因 count>0 直接返回，导致 lens 角色永久缺失）。
+        seed(&conn).unwrap();
+        for id in ["practice_strategy_advisor", "historical_decision_researcher"] {
+            let exists: i64 = conn
+                .query_row("SELECT COUNT(*) FROM dc_roles WHERE id=?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(exists, 1, "缺失的内置镜鉴角色未被补齐：{id}");
+        }
+    }
+
+    #[test]
+    fn seed_is_idempotent_and_preserves_user_toggles() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::decision_council::store::migrate(&conn).unwrap();
+        seed(&conn).unwrap();
+        // 用户关掉一个内置角色，再手动覆盖一个自定义角色不应被清。
+        conn.execute("UPDATE dc_roles SET enabled=0 WHERE id='auditor'", []).unwrap();
+        seed(&conn).unwrap();
+        let still_off: i64 = conn
+            .query_row("SELECT enabled FROM dc_roles WHERE id='auditor'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still_off, 0, "seed 不应覆盖用户已改的启用状态");
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dc_roles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, SEEDS.len() as i64, "重复 seed 不应产生重复行");
     }
 }

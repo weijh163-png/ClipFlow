@@ -35,9 +35,23 @@ interface QuickReplyConfig {
   mode: string
   model: string
   backup_model: string
+  backup_model_2: string
   auto_failover: boolean
   timeout_secs: number
   max_output_tokens: number
+}
+
+interface FastAiConfig {
+  enabled: boolean
+  model: string
+  backup_a: string
+  backup_b: string
+  streaming: boolean
+  auto_failover: boolean
+  timeout_quick_reply_secs: number
+  timeout_note_secs: number
+  timeout_summary_secs: number
+  timeout_title_secs: number
 }
 
 interface QuickReplyCandidate {
@@ -45,6 +59,7 @@ interface QuickReplyCandidate {
   label: string
   available: boolean
   note: string
+  reasoning_mandatory?: boolean
 }
 
 interface QuickReplyTestResult {
@@ -92,15 +107,32 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   const [poolBusy, setPoolBusy] = useState(false)
   const [poolMsg, setPoolMsg] = useState('')
   // AI 快捷回复独立配置（与其他 AI 模块完全隔离）
-  const [qr, setQr] = useState<QuickReplyConfig>({ mode: 'follow', model: 'nvidia/nemotron-3.5-lightning:free', backup_model: '', auto_failover: false, timeout_secs: 8, max_output_tokens: 2000 })
+  const [qr, setQr] = useState<QuickReplyConfig>({ mode: 'model', model: 'nvidia/nemotron-3.5-lightning:free', backup_model: 'nvidia/nemotron-3-ultra-550b-a55b:free', backup_model_2: 'nvidia/nemotron-3.5-super-vl:free', auto_failover: true, timeout_secs: 8, max_output_tokens: 2000 })
   const [qrCandidates, setQrCandidates] = useState<QuickReplyCandidate[]>([])
   const [qrTesting, setQrTesting] = useState(false)
   const [qrTest, setQrTest] = useState<QuickReplyTestResult | null>(null)
   const [qrMsg, setQrMsg] = useState('')
+  const [fast, setFast] = useState<FastAiConfig>({ enabled: true, model: 'nvidia/nemotron-3.5-lightning:free', backup_a: 'nvidia/nemotron-3-ultra-550b-a55b:free', backup_b: 'nvidia/nemotron-3.5-super-vl:free', streaming: true, auto_failover: true, timeout_quick_reply_secs: 8, timeout_note_secs: 12, timeout_summary_secs: 15, timeout_title_secs: 8 })
+  const [fastModels, setFastModels] = useState<QuickReplyCandidate[]>([])
+  const [fastMsg, setFastMsg] = useState('')
+
+  const saveFast = async (next: FastAiConfig) => {
+    setFast(next); setFastMsg('')
+    try {
+      setFast(await invoke<FastAiConfig>('fast_ai_save_config', { config: next }))
+      setFastMsg('已保存')
+      setTimeout(() => setFastMsg(''), 1600)
+    } catch (e) { setFastMsg(`保存失败：${String(e)}`) }
+  }
 
   const loadQr = () => {
     invoke<QuickReplyConfig>('quick_reply_load_config').then(setQr).catch(() => {})
     invoke<QuickReplyCandidate[]>('quick_reply_list_candidates').then(setQrCandidates).catch(() => setQrCandidates([]))
+  }
+
+  const loadFast = () => {
+    invoke<FastAiConfig>('fast_ai_load_config').then(setFast).catch(() => {})
+    invoke<QuickReplyCandidate[]>('quick_reply_list_candidates').then(setFastModels).catch(e => { setFastModels([]); setFastMsg(`免费模型目录读取失败：${String(e)}`) })
   }
 
   /** 快捷回复配置改动即存（所有设置项真实生效，不出现假配置）。 */
@@ -140,6 +172,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
       setQrTest(null); setQrMsg('')
       loadPool()
       loadQr()
+      loadFast()
     }
   }, [open])
 
@@ -301,7 +334,34 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               />
             </div>
           ))}
-          {/* AI 快捷回复独立配置（与其他 AI 模块完全隔离） */}
+          {/* 普通功能极速 AI：与财务对账和决策委员会配置隔离 */}
+          <div style={{ border: '1px solid var(--fin-border, #deded8)', borderRadius: 10, padding: '12px 14px', marginBottom: 14, background: '#fafaf7' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+              <Sparkles size={14} color="var(--fin-accent, #315f59)" /> 普通 AI 极速模式
+              {fastMsg && <span style={{ marginLeft: 'auto', fontWeight: 400, fontSize: 11, color: fastMsg.startsWith('保存失败') || fastMsg.startsWith('免费模型目录读取失败') ? '#DC2626' : '#059669' }}>{fastMsg}</span>}
+            </div>
+            <p style={{ fontSize: 11, color: '#6B7280', lineHeight: 1.6, marginBottom: 10 }}>只供便签、剪贴板等普通 AI 功能使用。请求强制零费用上限；银行对账和 AI 决策委员会不读取这套配置。</p>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, marginBottom: 10 }}><input type="checkbox" checked={fast.enabled} onChange={e => void saveFast({ ...fast, enabled: e.target.checked })} /> 极速路由（延迟优先）</label>
+            {([['主模型', 'model'], ['候补 A', 'backup_a'], ['候补 B', 'backup_b']] as const).map(([label, key]) => (
+              <label key={key} style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 8 }}>{label}
+                <select aria-label={`极速 AI ${label}`} value={fast[key]} onChange={e => void saveFast({ ...fast, [key]: e.target.value })} style={{ width: '100%', padding: 7, marginTop: 4, border: '1px solid #E5E7EB', borderRadius: 7, fontSize: 11 }}>
+                  {[...new Set([fast[key], ...fastModels.map(c => c.id)])].map(id => {
+                    const model = fastModels.find(c => c.id === id)
+                    return <option key={id} value={id}>{model?.label ?? id}{model?.reasoning_mandatory ? ' · 必须推理（手动选择）' : ''}</option>
+                  })}
+                </select>
+              </label>
+            ))}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 11, marginBottom: 8 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}><input type="checkbox" checked={fast.streaming} onChange={e => void saveFast({ ...fast, streaming: e.target.checked })} /> 流式响应</label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}><input type="checkbox" checked={fast.auto_failover} onChange={e => void saveFast({ ...fast, auto_failover: e.target.checked })} /> 自动切换候补</label>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 7, fontSize: 10, color: '#6B7280' }}>
+              {([['快捷回复', 'timeout_quick_reply_secs'], ['便签处理', 'timeout_note_secs'], ['文章摘要', 'timeout_summary_secs'], ['自动标题', 'timeout_title_secs']] as const).map(([label, key]) => <label key={key}>{label}超时（秒）<input aria-label={`${label}超时`} type="number" min={3} max={60} value={fast[key]} onChange={e => void saveFast({ ...fast, [key]: Math.max(3, Math.min(60, Number(e.target.value) || 8)) })} style={{ width: '100%', padding: '5px 6px', marginTop: 3, border: '1px solid #E5E7EB', borderRadius: 6, boxSizing: 'border-box' }} /></label>)}
+            </div>
+            <div style={{ fontSize: 10, color: '#9CA3AF', marginTop: 7 }}>候补只从当前 OpenRouter 免费目录挑选；无法关闭推理的模型会标注，未自动切换到收费服务。</div>
+          </div>
+          {/* AI 快捷回复独立配置（与普通 AI 其余模块也各自保存） */}
           <div style={{ border: '1px solid var(--fin-border, #deded8)', borderRadius: 10, padding: '12px 14px', marginBottom: 14, background: '#fafaf7' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
               <Sparkles size={14} color="var(--fin-accent, #315f59)" />
@@ -309,21 +369,15 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               {qrMsg && <span style={{ marginLeft: 'auto', fontWeight: 400, fontSize: 11, color: qrMsg.startsWith('保存失败') ? '#DC2626' : '#059669' }}>{qrMsg}</span>}
             </div>
             <p style={{ fontSize: 11, color: '#6B7280', lineHeight: 1.6, marginBottom: 10 }}>
-              仅作用于剪贴板 / Alt+Z 的「生成回复」；不影响银行对账、AI 辅助增强与 AI 决策委员会的模型。
+              仅作用于剪贴板 / Alt+Z 的「生成回复」；它的模型与普通 AI 默认模型独立保存。
             </p>
             <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>主模型</label>
-            <select aria-label="快捷回复主模型" value={qr.mode === 'follow' ? 'follow' : qr.mode === 'auto' ? 'auto' : qr.model}
-              onChange={e => {
-                const value = e.target.value
-                if (value === 'follow' || value === 'auto') { void saveQr({ ...qr, mode: value }) }
-                else { void saveQr({ ...qr, mode: 'model', model: value }) }
-              }}
+            <select aria-label="快捷回复主模型" value={qr.model}
+              onChange={e => { void saveQr({ ...qr, mode: 'model', model: e.target.value }) }}
               style={{ width: '100%', padding: 8, fontSize: 12, marginBottom: 10, border: '1px solid #E5E7EB', borderRadius: 8, boxSizing: 'border-box' }}>
-              <option value="follow">跟随原有 AI 模型（兼容模式，默认）</option>
-              <option value="auto">自动选择（优先实测可用的最快免费模型）</option>
               {qrCandidates.map(c => (
                 <option key={c.id} value={c.id} disabled={!c.available}>
-                  {c.label}{c.available ? '' : '（当前不可用）'}
+                  {c.label}{c.reasoning_mandatory ? '（必须推理）' : ''}{c.available ? '' : '（当前不可用）'}
                 </option>
               ))}
             </select>
@@ -333,12 +387,19 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
                 ? <p style={{ fontSize: 11, color: '#B45309', marginBottom: 10 }}>{picked.note}</p>
                 : null
             })()}
-            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>备用模型（可选）</label>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>备用模型 A（可选）</label>
             <select aria-label="快捷回复备用模型" value={qr.backup_model}
               onChange={e => void saveQr({ ...qr, backup_model: e.target.value })}
               style={{ width: '100%', padding: 8, fontSize: 12, marginBottom: 10, border: '1px solid #E5E7EB', borderRadius: 8, boxSizing: 'border-box' }}>
               <option value="">不使用备用模型</option>
               {qrCandidates.filter(c => c.available).map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
+            </select>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>备用模型 B（可选）</label>
+            <select aria-label="快捷回复第二备用模型" value={qr.backup_model_2}
+              onChange={e => void saveQr({ ...qr, backup_model_2: e.target.value })}
+              style={{ width: '100%', padding: 8, fontSize: 12, marginBottom: 10, border: '1px solid #E5E7EB', borderRadius: 8, boxSizing: 'border-box' }}>
+              <option value="">不使用第二备用</option>
+              {qrCandidates.filter(c => c.available).map(c => <option key={c.id} value={c.id}>{c.label}{c.reasoning_mandatory ? '（必须推理）' : ''}</option>)}
             </select>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10, flexWrap: 'wrap' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 11 }}>
@@ -366,7 +427,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               </div>
             )}
             <div style={{ fontSize: 10, color: '#9CA3AF', marginTop: 6, wordBreak: 'break-all' }}>
-              当前生效：{qr.mode === 'follow' ? '跟随原有 AI 模型队列' : qr.mode === 'auto' ? '自动选择（免费候选优先）' : qr.model}；全程零价封顶，绝不调用收费模型。
+              当前生效：{qr.model} → {qr.backup_model || '无候补 A'} → {qr.backup_model_2 || '无候补 B'}；全程零价封顶，绝不调用收费模型。
             </div>
           </div>
           {/* 测试结果 */}

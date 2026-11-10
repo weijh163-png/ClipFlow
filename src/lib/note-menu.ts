@@ -47,6 +47,15 @@ export interface NoteMenuState {
   contextInSelection: boolean
 }
 
+/** Position inside the WebView in CSS pixels; oversized menus scroll internally. */
+export function clampNoteMenu(x: number, y: number, width: number, height: number, viewportWidth: number, viewportHeight: number) {
+  const margin = 4
+  const w = Math.min(width, Math.max(0, viewportWidth - margin * 2))
+  const h = Math.min(height, Math.max(0, viewportHeight - margin * 2))
+  return { x: Math.max(margin, Math.min(x, viewportWidth - w - margin)),
+    y: Math.max(margin, Math.min(y, viewportHeight - h - margin)) }
+}
+
 /** 动态槽位：未选中完整任务时插入任务；选中时原位变成加入待办提醒。 */
 export function dynamicMenuSlot(state: NoteMenuState): { action: "insertTask" | "addTodo"; label: string } {
   const adding = state.contextInSelection && state.selectedTaskCount > 0

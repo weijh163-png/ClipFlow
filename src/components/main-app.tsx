@@ -1,10 +1,10 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion"
 import { invoke } from "@tauri-apps/api/core"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
-  Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, Power,
+  Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, FolderOpen, FileText, Trash2, Power,
   Layout, ChevronRight, Building2, ReceiptText, Camera, Printer, Scale,
 } from "lucide-react"
 import { listen } from "@tauri-apps/api/event"
@@ -29,6 +29,23 @@ import { TaskReminder } from "@/components/task-reminder"
 import { ShortcutInput } from "@/components/shortcut-input"
 
 type ActiveModule = "clipboard" | "todo" | "snippets"
+type QuickAccessKind = "file" | "folder"
+type QuickAccessItem = { id: string; path: string; name: string; kind: QuickAccessKind; addedAt: number; lastOpenedAt: number }
+
+const QUICK_ACCESS_STORAGE_KEY = "app-quick-access-items"
+
+function loadQuickAccessItems(): QuickAccessItem[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(QUICK_ACCESS_STORAGE_KEY) || "[]")
+    if (!Array.isArray(value)) return []
+    return value.filter((item): item is QuickAccessItem => item && typeof item.id === "string" && typeof item.path === "string" && typeof item.name === "string" && (item.kind === "file" || item.kind === "folder"))
+      .map(item => ({ ...item, addedAt: Number(item.addedAt) || 0, lastOpenedAt: Number(item.lastOpenedAt) || 0 }))
+  } catch (_) { return [] }
+}
+
+function pathName(path: string): string {
+  return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
+}
 
 export default function MainApp() {
   useClipboardRecorder()
@@ -48,6 +65,10 @@ export default function MainApp() {
   const [preferredScreenshot, setPreferredScreenshot] = useState("Ctrl+Shift+X")
   const [shortcutError, setShortcutError] = useState("")
   const [screenshotError, setScreenshotError] = useState("")
+  const [quickAccessOpen, setQuickAccessOpen] = useState(false)
+  const [quickAccessItems, setQuickAccessItems] = useState<QuickAccessItem[]>(loadQuickAccessItems)
+  const [quickAccessError, setQuickAccessError] = useState("")
+  const quickAccessRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     invoke("get_shortcut_config").then((cfg: any) => {
@@ -110,7 +131,52 @@ export default function MainApp() {
   }
 
   const { theme, setTheme } = useTheme()
-  const { clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, aiClipboardEnabled, setAiClipboardEnabled, aiFormEnabled, setAiFormEnabled, aiClipboardVisible, setAiClipboardVisible, taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
+  const { clipboardMaxItems, setClipboardMaxItems, clipboardRetentionDays, setClipboardRetentionDays, aiClipboardEnabled, setAiClipboardEnabled, aiClipboardVisible, setAiClipboardVisible, taxAutoReminder, setTaxAutoReminder, alwaysOnTop, setAlwaysOnTop, quickAccessEnabled, setQuickAccessEnabled, autoLaunch, setAutoLaunch, autoOpacity, setAutoOpacity, desktopSticker, setDesktopSticker, showCategoryCount, setShowCategoryCount, smartHide, setSmartHide, smartHideDelay, setSmartHideDelay } = useSettings()
+
+  useEffect(() => { try { localStorage.setItem(QUICK_ACCESS_STORAGE_KEY, JSON.stringify(quickAccessItems)) } catch (_) {} }, [quickAccessItems])
+  useEffect(() => {
+    if (!quickAccessOpen) return
+    const closeOutside = (event: PointerEvent) => { if (!quickAccessRef.current?.contains(event.target as Node)) setQuickAccessOpen(false) }
+    const closeEscape = (event: KeyboardEvent) => { if (event.key === "Escape") setQuickAccessOpen(false) }
+    document.addEventListener("pointerdown", closeOutside)
+    document.addEventListener("keydown", closeEscape)
+    return () => { document.removeEventListener("pointerdown", closeOutside); document.removeEventListener("keydown", closeEscape) }
+  }, [quickAccessOpen])
+
+  const addQuickAccess = (paths: string[], kind: QuickAccessKind) => {
+    setQuickAccessError("")
+    const additions = paths.filter(path => !quickAccessItems.some(item => item.path.toLowerCase() === path.toLowerCase()))
+      .map(path => ({ id: crypto.randomUUID(), path, name: pathName(path), kind, addedAt: Date.now(), lastOpenedAt: 0 }))
+    if (additions.length !== paths.length) setQuickAccessError("已添加过的项目已跳过。")
+    if (additions.length) setQuickAccessItems(items => [...items, ...additions])
+  }
+
+  const addQuickAccessFiles = async () => {
+    try {
+      const selected = await open({ multiple: true, title: "添加常用文件" })
+      const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
+      if (paths.length) addQuickAccess(paths, "file")
+    } catch (error) { setQuickAccessError(`选择文件失败：${String(error)}`) }
+  }
+
+  const addQuickAccessFolder = async () => {
+    try {
+      const selected = await open({ directory: true, title: "添加常用文件夹" })
+      if (typeof selected === "string") addQuickAccess([selected], "folder")
+    } catch (error) { setQuickAccessError(`选择文件夹失败：${String(error)}`) }
+  }
+
+  const openQuickAccessItem = async (item: QuickAccessItem) => {
+    setQuickAccessError("")
+    try {
+      await invoke("open_quick_access_path", { path: item.path, kind: item.kind })
+      const openedAt = Date.now()
+      setQuickAccessItems(items => items.map(entry => entry.id === item.id ? { ...entry, lastOpenedAt: openedAt } : entry))
+      setQuickAccessOpen(false)
+    } catch (error) { setQuickAccessError(`无法打开“${item.name}”：${String(error)}`) }
+  }
+
+  const orderedQuickAccessItems = [...quickAccessItems].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt || b.addedAt - a.addedAt)
   useSmartHide({ enabled: smartHide, delayMinutes: smartHideDelay,
     onIdle: () => { invoke("hide_main_window").catch(() => {}) },
     onActive: () => { invoke("show_main_window").catch(() => {}) },
@@ -196,6 +262,52 @@ export default function MainApp() {
             title={alwaysOnTop ? "取消置顶" : "窗口置顶"}>
             <Pin className={`h-3.5 w-3.5 transition-opacity duration-150 ${alwaysOnTop ? "opacity-100" : "opacity-35"}`} />
           </button>
+          {quickAccessEnabled && <div ref={quickAccessRef} className="relative">
+            <button type="button" aria-label="打开常用文件入口" aria-haspopup="dialog" aria-expanded={quickAccessOpen} aria-controls="quick-access-popover"
+              onClick={() => { setQuickAccessError(""); setQuickAccessOpen(open => !open) }}
+              className={`h-7 w-7 rounded-full flex items-center justify-center transition-colors duration-150 ${quickAccessOpen ? "bg-accent/10 text-accent" : "text-foreground/35 hover:text-foreground/60"}`}
+              title="常用文件和文件夹">
+              <FolderOpen className="h-3.5 w-3.5" />
+            </button>
+            <AnimatePresence>
+              {quickAccessOpen && <motion.div id="quick-access-popover" role="dialog" aria-label="常用入口"
+                initial={{ opacity: 0, y: -3 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -3 }}
+                transition={{ duration: reducedMotion ? 0.08 : 0.14 }}
+                className="absolute right-0 top-full z-[80] mt-1.5 w-60 max-w-[calc(100vw-16px)] overflow-hidden rounded-xl border border-border/70 bg-popover text-popover-foreground shadow-lg">
+                <div className="border-b border-border/50 px-3 py-2">
+                  <p className="text-xs font-medium">常用入口</p>
+                  <p className="mt-0.5 text-[10px] text-muted-foreground">只显示你添加的项目，按从此处打开时间排序</p>
+                </div>
+                {orderedQuickAccessItems.length ? <div className="max-h-64 overflow-y-auto p-1.5">
+                  {orderedQuickAccessItems.map(item => <div key={item.id} className="group flex items-center gap-1 rounded-lg px-1 hover:bg-secondary/60 focus-within:bg-secondary/60">
+                    <button type="button" onClick={() => void openQuickAccessItem(item)} title={item.path}
+                      className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                      {item.kind === "folder" ? <FolderOpen className="h-4 w-4 shrink-0 text-muted-foreground" /> : <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />}
+                      <span className="min-w-0 flex-1 truncate text-xs">{item.name}</span>
+                      <span className="shrink-0 text-[9px] text-muted-foreground/70">{item.kind === "folder" ? "文件夹" : "文件"}</span>
+                    </button>
+                    <button type="button" aria-label={`从常用入口移除${item.name}`} title="从列表移除"
+                      onClick={() => setQuickAccessItems(items => items.filter(entry => entry.id !== item.id))}
+                      className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted-foreground/40 opacity-60 transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100">
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>)}
+                </div> : <div className="px-3 py-5 text-center">
+                  <FolderOpen className="mx-auto mb-2 h-5 w-5 text-muted-foreground/50" />
+                  <p className="text-xs text-muted-foreground">还没有添加常用文件或文件夹</p>
+                </div>}
+                {quickAccessError && <p role="alert" className="mx-2 mb-2 rounded-md bg-destructive/10 px-2 py-1.5 text-[10px] text-destructive">{quickAccessError}</p>}
+                <div className="flex gap-1.5 border-t border-border/50 p-2">
+                  <button type="button" onClick={() => void addQuickAccessFiles()} className="flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[10px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                    <FileText className="h-3 w-3" />添加文件
+                  </button>
+                  <button type="button" onClick={() => void addQuickAccessFolder()} className="flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[10px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                    <FolderOpen className="h-3 w-3" />添加文件夹
+                  </button>
+                </div>
+              </motion.div>}
+            </AnimatePresence>
+          </div>}
           <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
             <SheetTrigger asChild>
               <Button
@@ -324,15 +436,11 @@ export default function MainApp() {
                   <div className="divide-y divide-border/20">
                     <div className="px-4 py-2.5 flex items-center justify-between gap-2">
                       <div><p className="text-xs">AI 魔术剪贴板</p><p className="text-[10px] text-muted-foreground">手动整理、提取与去敏</p></div>
-                      <Switch checked={aiClipboardEnabled} onCheckedChange={value => { setAiClipboardEnabled(value); if (!value && !aiFormEnabled) setAiClipboardVisible(false) }} className="scale-75" />
-                    </div>
-                    <div className="px-4 py-2.5 flex items-center justify-between gap-2">
-                      <div><p className="text-xs">AI 填表助手</p><p className="text-[10px] text-muted-foreground">根据选中内容生成可核对的草稿</p></div>
-                      <Switch checked={aiFormEnabled} onCheckedChange={value => { setAiFormEnabled(value); if (!value && !aiClipboardEnabled) setAiClipboardVisible(false) }} className="scale-75" />
+                      <Switch checked={aiClipboardEnabled} onCheckedChange={value => { setAiClipboardEnabled(value); if (!value) setAiClipboardVisible(false) }} className="scale-75" />
                     </div>
                     <div className="px-4 py-2.5 flex items-center justify-between gap-2">
                       <span className="text-xs">在 AI 处理中显示额外文字操作</span>
-                      <Switch checked={aiClipboardVisible && (aiClipboardEnabled || aiFormEnabled)} disabled={!aiClipboardEnabled && !aiFormEnabled} onCheckedChange={setAiClipboardVisible} className="scale-75" />
+                      <Switch checked={aiClipboardVisible && aiClipboardEnabled} disabled={!aiClipboardEnabled} onCheckedChange={setAiClipboardVisible} className="scale-75" />
                     </div>
                     <div onClick={() => { setSettingsOpen(false); invoke("dc_open").catch(console.error) }} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
                       <div>
@@ -497,6 +605,7 @@ export default function MainApp() {
         <DialogContent className="max-w-xs"><DialogHeader><DialogTitle className="text-base">窗口设置</DialogTitle></DialogHeader>
           <div className="space-y-3 py-3">
             {[{ k:"窗口置顶", d:"始终显示在最上层", v:alwaysOnTop, fn:(v:boolean)=>{if(v&&desktopSticker)setDesktopSticker(false);setAlwaysOnTop(v)} },
+              { k:"常用文件入口", d:"在置顶旁显示本地文件快捷按钮", v:quickAccessEnabled, fn:(v:boolean)=>{setQuickAccessEnabled(v);if(!v)setQuickAccessOpen(false)} },
               { k:"桌面贴纸", d:"贴在桌面上，避免误触", v:desktopSticker, fn:(v:boolean)=>{if(v&&alwaysOnTop)setAlwaysOnTop(false);setDesktopSticker(v)} },
               { k:"透明度自适应", d:"鼠标离开时降低透明度", v:autoOpacity, fn:setAutoOpacity },
               { k:"显示分类数量", d:"在分类标签旁显示数量", v:showCategoryCount, fn:setShowCategoryCount },

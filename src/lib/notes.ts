@@ -72,7 +72,7 @@ export type { NoteColor } from "@/lib/note-colors"
 
 export type NoteAiAction = "note_tidy" | "note_summary" | "note_checklist"
 export const transformNote = (action: NoteAiAction, text: string) =>
-  invoke<{ output: string; model: string }>("note_ai_transform", { action, text })
+  invoke<{ output: string; model: string }>("note_ai_transform", { action, text, requestId: null })
 
 /** 便签清单项与正式待办的关联，只存放在便签专属数据区。 */
 export interface NoteTaskLink {

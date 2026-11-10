@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import {
-  buildNoteMenu, dynamicMenuSlot, menuStateFor, rangeTaskIds, selectedTaskBlocks, NOTE_MENU_TEXT,
+  buildNoteMenu, clampNoteMenu, dynamicMenuSlot, menuStateFor, rangeTaskIds, selectedTaskBlocks, NOTE_MENU_TEXT,
 } from "../src/lib/note-menu.ts"
 import { parseNote } from "../src/lib/note-markdown.ts"
 
@@ -18,6 +18,12 @@ const blocks = parseNote([
 const tasks = blocks.filter(block => block.kind === "task")
 const taskIds = tasks.map(block => block.id)
 const items = (entries) => entries.filter(entry => entry.kind === "item")
+
+test("菜单靠近窗口右下角时保持在可视区域，过高时贴顶", () => {
+  assert.deepEqual(clampNoteMenu(365, 620, 186, 300, 380, 650), { x: 190, y: 346 })
+  assert.deepEqual(clampNoteMenu(10, 620, 186, 900, 380, 650), { x: 10, y: 4 })
+  assert.deepEqual(clampNoteMenu(-30, -20, 186, 200, 380, 650), { x: 4, y: 4 })
+})
 
 test("原版「格式」9 项与「文本」3 项完整保留且顺序不变", () => {
   const menu = buildNoteMenu({ selectedTaskCount: 0, contextInSelection: false })

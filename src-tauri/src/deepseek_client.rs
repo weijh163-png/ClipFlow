@@ -392,17 +392,18 @@ pub fn extract_entities_regex(text: &str) -> Vec<ExtractedEntity> {
     out
 }
 
-pub async fn extract_entities_relations(config:&AIConfig,text:&str)->Result<ExtractionResult,String>{
+pub async fn extract_entities_relations(_config:&AIConfig,text:&str)->Result<ExtractionResult,String>{
     let mut out=ExtractionResult::default();
     for chunk in crate::ai_batch::text_chunks(text){
-        let part=extract_entities_chunk(config,chunk).await?;
+        let part=extract_entities_chunk(chunk).await?;
         for e in part.entities{if !out.entities.iter().any(|x|x.name==e.name&&x.etype==e.etype){out.entities.push(e);}}
         for r in part.relations{if !out.relations.iter().any(|x|x.source==r.source&&x.target==r.target&&x.rtype==r.rtype){out.relations.push(r);}}
     }
     Ok(out)
 }
-async fn extract_entities_chunk(config: &AIConfig, text: &str) -> Result<ExtractionResult, String> {
-    if config.api_key.is_empty() {
+async fn extract_entities_chunk(text: &str) -> Result<ExtractionResult, String> {
+    let api = crate::deepseek_client::load_provider_config("openrouter")?;
+    if api.api_key.is_empty() {
         return Ok(ExtractionResult { entities: extract_entities_regex(text), relations: vec![] });
     }
     if text.trim().is_empty() { return Ok(ExtractionResult::default()); }
@@ -422,23 +423,29 @@ async fn extract_entities_chunk(config: &AIConfig, text: &str) -> Result<Extract
     );
 
     let body = serde_json::json!({
-        "model": config.model,
+        "model": crate::fast_ai::load_config().model,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.1,
+        "temperature": 0.4,
         "max_tokens": 4096,
-        "response_format": { "type": "json_object" }
     });
-    let value=crate::ai_provider::chat(config,body,90).await?;
-    let envelope:ChatResponse=serde_json::from_value(value).map_err(|_|"实体抽取响应无效")?;
-    let resp_text=envelope.choices.first().ok_or("实体抽取无结果")?.message.content.clone();
-    let trimmed = resp_text.trim();
-    let json_str = if let Some(s) = trimmed.find("```json") {
-        let inner = &trimmed[s + 7..];
-        inner[..inner.find("```").unwrap_or(inner.len())].trim()
-    } else { trimmed };
-    let result: ExtractionResult = serde_json::from_str(json_str)
-        .map_err(|e| format!("解析抽取结果失败: {}", e))?;
-    Ok(result)
+    let fast = crate::fast_ai::load_config();
+    let models = [fast.model, fast.backup_a, fast.backup_b];
+    let mut failures = Vec::new();
+    for model in models {
+        if model.trim().is_empty() { continue; }
+        let response = match crate::fast_ai::complete("kg_extract", body.clone(), Some(vec![model.clone()]), None, None, Some(false)).await {
+            Ok(value) => value,
+            Err(error) => { failures.push(format!("{model}: {error}")); continue; }
+        };
+        let content = response["choices"][0]["message"]["content"].as_str().unwrap_or("").trim();
+        let json_str = if let Some(start) = content.find("```json") {
+            let inner = &content[start + 7..];
+            inner[..inner.find("```").unwrap_or(inner.len())].trim()
+        } else { content };
+        if let Ok(result) = serde_json::from_str::<ExtractionResult>(json_str) { return Ok(result); }
+        failures.push(format!("{model}: 未返回完整实体 JSON"));
+    }
+    Err(format!("免费模型均未完成实体抽取；未切换收费服务。{}", failures.join("；")))
 }
 
 #[cfg(test)]

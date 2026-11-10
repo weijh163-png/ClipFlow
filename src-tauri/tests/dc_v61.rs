@@ -111,14 +111,14 @@ fn api_calls(session_id: &str) -> Vec<Value> {
 fn assert_report_invariants(session_id: &str, data: &Value) {
     let session = &data["session"];
     assert_eq!(
-        session["status"], "AWAIT_HUMAN",
-        "完整流水线结束后必须停在等待人工裁决，实际：{}",
+        session["status"], "COMPLETED",
+        "完整流水线结束后必须自动交付，实际：{}",
         session["status"]
     );
     assert_eq!(
         store::checkpoint(&store::open().unwrap(), session_id).as_deref(),
-        Some("AWAIT_HUMAN"),
-        "检查点必须写到 AWAIT_HUMAN"
+        Some("REPORT_REVIEW"),
+        "检查点必须写到 REPORT_REVIEW"
     );
 
     // 方案：至少 2 个且标题互不相同（不允许人为改名充数）。
@@ -214,8 +214,8 @@ fn assert_report_invariants(session_id: &str, data: &Value) {
     }
     let status = report["status"].as_str().unwrap_or("");
     assert!(
-        status.starts_with("DRAFT_PENDING_HUMAN_REVIEW"),
-        "报告状态必须处于待人工评审族，实际：{status}"
+        status.starts_with("PUBLISHED_AUTO"),
+        "报告状态必须处于自动交付族，实际：{status}"
     );
     let markdown = report["markdown"].as_str().unwrap_or("");
     // 用户可见层也必须能看到首选标题（不是只在 JSON 里躺着）。
@@ -542,8 +542,8 @@ fn e2e_finance_reconciliation_meeting() {
             .expect("定向复议必须跑通");
         let after = bundle(&session_id);
         assert_eq!(
-            after["session"]["status"], "AWAIT_HUMAN",
-            "复议后必须回到等待人工裁决，实际 {}",
+            after["session"]["status"], "COMPLETED",
+            "复议后必须自动交付，实际 {}",
             after["session"]["status"]
         );
         let all_calls = api_calls(&session_id);

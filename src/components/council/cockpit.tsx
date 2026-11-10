@@ -47,7 +47,7 @@ function ModePanel({ sessionId, status, notify }: { sessionId: string; status: s
     return () => { alive = false }
   }, [sessionId])
 
-  const running = status === "RUNNING"
+  const running = status === "RUNNING" || status === "PAUSED"
   const current = state?.current || "STANDARD_EXPERT"
   const currentOption = state?.options.find(o => o.id === current)
 
@@ -131,7 +131,7 @@ export function Cockpit({ bundle, stageIndex, onGoto, onRecheck, notify }: Props
     const recent = [...bundle.messages].slice(-4).reverse()
     return (
       <div className="space-y-3">
-        <div className="cv-card is-focus">
+        <div className="cv-card is-focus cv-cockpit-focus">
           <div className="flex items-start justify-between gap-3">
             <div>
               <p className="cv-eyebrow">当前阶段</p>
@@ -149,13 +149,10 @@ export function Cockpit({ bundle, stageIndex, onGoto, onRecheck, notify }: Props
             <Metric label="待裁决争议" value={`${unresolvedDisputes}`} hint={bundle.disputes.length > 0 ? `共 ${bundle.disputes.length} 条` : "尚未产生争议"} />
             <Metric label="证据条目" value={`${summary.total}`} hint={`已核验 ${summary.verified} 条`} />
           </div>
-
-          <CallStrip calls={calls} />
-
-          <ModePanel sessionId={bundle.session.id} status={bundle.session.status} notify={notify} />
-
-          <RealProgressPanel sessionId={bundle.session.id} />
+          <button className="cv-btn cv-btn-primary mt-3" onClick={() => onGoto("chat")}>进入讨论现场 <ArrowRight size={13} /></button>
         </div>
+
+        {bundle.session.status === "DRAFT" && <ModePanel sessionId={bundle.session.id} status={bundle.session.status} notify={notify} />}
 
         {bundle.session.failure && (
           <div className="cv-card" style={{ borderColor: "color-mix(in oklab, var(--destructive) 40%, var(--border))" }}>
@@ -201,6 +198,12 @@ export function Cockpit({ bundle, stageIndex, onGoto, onRecheck, notify }: Props
           </div>
         )}
 
+        <details className="cv-cockpit-details"><summary>运行与模型调用详情</summary>
+          <RealProgressPanel sessionId={bundle.session.id} />
+          <CallStrip calls={calls} />
+          {bundle.session.status !== "DRAFT" && <ModePanel sessionId={bundle.session.id} status={bundle.session.status} notify={notify} />}
+        </details>
+
         <div className="cv-card">
           <div className="cv-h"><HelpCircle className="h-3 w-3" /> 现在可以做什么</div>
           <div className="flex flex-wrap gap-1.5">
@@ -231,10 +234,7 @@ export function Cockpit({ bundle, stageIndex, onGoto, onRecheck, notify }: Props
       <div className="cv-card is-focus">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <p className="cv-eyebrow">
-              推荐方案
-              {bundle.session.status !== "COMPLETED" && "（尚未批准，需你本人裁决）"}
-            </p>
+            <p className="cv-eyebrow">推荐方案</p>
             <p className="cv-title">{rec.title || "未命名方案"}</p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -257,7 +257,20 @@ export function Cockpit({ bundle, stageIndex, onGoto, onRecheck, notify }: Props
         </div>
       </div>
 
-      <CallStrip calls={calls} />
+      {/* V6.8 复盘：低置信建议必须显式降级提示，不能和 HIGH 外观一致 */}
+      {String(rec.confidence || "").toUpperCase() === "LOW" && (
+        <div className="cv-card" style={{ borderColor: "color-mix(in oklab, var(--destructive) 40%, var(--border))" }}>
+          <div className="cv-h" style={{ color: "var(--destructive)" }}>
+            <TriangleAlert className="h-3 w-3" /> 置信度偏低：这是待验证建议，不是可直接执行的结论
+          </div>
+          <p className="cv-sub">
+            置信度已按本会话证据状态校正为 LOW。请先补充并核验关键证据，或完成下方「最小验证实验」，
+            再用「定向复议」重开一轮升级结论；在此之前不建议按本方案执行或批准。
+          </p>
+        </div>
+      )}
+
+      <details className="cv-cockpit-details"><summary>本轮模型调用详情</summary><CallStrip calls={calls} /></details>
 
       {/* 质量闸门：可检查的最终结论，不依赖模型自报 */}
       <QualityGatePanel gate={bundle.report?.content?.quality_gate} status={bundle.report?.status} />

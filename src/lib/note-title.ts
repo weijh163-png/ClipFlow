@@ -1,6 +1,10 @@
 /** A fast local title for notes that have not been named by the user. */
+export function noteTextOnly(content: string): string {
+  return content.replace(/!\[[^\]\n]*\]\([^\n)]*\)/g, "").replace(/<!--nk:[0-9a-f]{8}-->/g, "").trim()
+}
+
 export function suggestNoteTitle(content: string): string {
-  const lines = content.split(/\r?\n/).map(line => line
+  const lines = noteTextOnly(content).split(/\r?\n/).map(line => line
     .replace(/^\s*(?:[-*+]\s+\[[ xX]\]\s*|\d+[.)]\s+\[[ xX]\]\s*|[-*+•]\s+|\d+[.)、]\s*|[☐☑✅]\s*)/, "")
     .trim())
   const line = lines.find(value => value && !/^\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?$/.test(value))

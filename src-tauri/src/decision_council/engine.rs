@@ -57,9 +57,9 @@ pub const STAGE_AWAIT_HUMAN: &str = "AWAIT_HUMAN";
 /// 这里在最外层用 `tokio::time::timeout` 兜一个**硬上限**：
 /// 超时即判该端点本轮不可用，走换端点路径，绝不无限等待。
 ///
-/// 取值依据：实测正常调用 7—110 秒；加预算重试时最长约 110 秒。
-/// 300 秒留足余量（约 3 倍于最慢的正常调用），又能避免无限等待。
-pub const MODEL_CALL_WATCHDOG_SECS: u64 = 300;
+/// 免费池以交互响应为优先：35 秒无首包即冷却该端点并切换下一候选，避免
+/// 单一端点的半开连接把整场会议拖到数分钟。
+pub const MODEL_CALL_WATCHDOG_SECS: u64 = 35;
 
 pub const STATUS_RUNNING: &str = "RUNNING";
 pub const STATUS_AWAIT_HUMAN: &str = "AWAIT_HUMAN";
@@ -67,6 +67,11 @@ pub const STATUS_AWAIT_HUMAN: &str = "AWAIT_HUMAN";
 pub const STATUS_COMPLETED: &str = "COMPLETED";
 pub const STATUS_FAILED: &str = "FAILED";
 pub const STATUS_CANCELLED: &str = "CANCELLED";
+
+fn published_status(inherited_flag: bool, review_flag: bool, findings: &[quality_gate::Finding]) -> &'static str {
+    let (_, gate_flag) = quality_gate::verdict(findings);
+    if inherited_flag || review_flag || gate_flag { "PUBLISHED_AUTO_FLAGGED" } else { "PUBLISHED_AUTO" }
+}
 
 pub fn stage_order() -> Vec<&'static str> {
     vec![
@@ -123,6 +128,20 @@ pub async fn drive_full(sink: &Sink, session_id: &str) -> Result<(), String> {
     result
 }
 
+/// 供集成测试同步驱动双镜鉴独立模式，与桌面启动路径共用同一实现。
+pub async fn drive_lens_only(sink: &Sink, session_id: &str) -> Result<(), String> {
+    let rt = runtime(session_id);
+    if rt.running.swap(true, Ordering::SeqCst) {
+        return Err("该会话已有运行中的引擎".into());
+    }
+    rt.paused.store(false, Ordering::SeqCst);
+    rt.cancelled.store(false, Ordering::SeqCst);
+    let result = run_lens_only(sink, session_id, &rt).await;
+    rt.running.store(false, Ordering::SeqCst);
+    forget(session_id);
+    result
+}
+
 /// 供集成测试驱动定向复议（质询→修订→综合→复核）。
 pub async fn drive_recheck(sink: &Sink, session_id: &str, focus: &str, role_id: &str) -> Result<(), String> {
     let rt = runtime(session_id);
@@ -147,7 +166,7 @@ fn publish(sink: &Sink, _session_id: &str, payload: Value) {
     sink.send("dc-progress", payload);
 }
 
-async fn gate(rt: &Runtime, sink: &Sink, session_id: &str, stage: &str) -> Result<(), String> {
+pub(crate) async fn gate(rt: &Runtime, sink: &Sink, session_id: &str, stage: &str) -> Result<(), String> {
     loop {
         if rt.cancelled.load(Ordering::SeqCst) {
             return Err("CANCELLED".into());
@@ -250,7 +269,7 @@ fn next_seq(conn: &rusqlite::Connection, session_id: &str) -> i64 {
     .unwrap_or(1)
 }
 
-fn add_message(
+pub(crate) fn add_message(
     conn: &rusqlite::Connection,
     session_id: &str,
     role_id: &str,
@@ -376,7 +395,7 @@ pub(crate) async fn ask_for_lens(
     system: &str,
     user: &str,
     max_tokens: u32,
-) -> Result<(Value, String), String> {
+) -> Result<(Value, String, String), String> {
     // 第十章：镜鉴角色的输出**不得**因为不是 JSON 就被整轮丢弃。
     // 镜鉴侧自己用 `lenient` 三级处理，这里只负责把原文拿回来。
     ask_raw(sink, config, session_id, phase, role_id, system, user, max_tokens).await
@@ -397,7 +416,9 @@ async fn ask(
     user: &str,
     max_tokens: u32,
 ) -> Result<(Value, String), String> {
-    ask_with(sink, config, session_id, phase, role_id, system, user, max_tokens, true).await
+    ask_with(sink, config, session_id, phase, role_id, system, user, max_tokens, true)
+        .await
+        .map(|(value, model, _raw)| (value, model))
 }
 
 /// 与 `ask` 相同，但**不要求**返回 JSON。
@@ -414,7 +435,7 @@ async fn ask_raw(
     system: &str,
     user: &str,
     max_tokens: u32,
-) -> Result<(Value, String), String> {
+) -> Result<(Value, String, String), String> {
     ask_with(sink, config, session_id, phase, role_id, system, user, max_tokens, false).await
 }
 
@@ -428,7 +449,7 @@ async fn ask_with(
     user: &str,
     max_tokens: u32,
     require_json: bool,
-) -> Result<(Value, String), String> {
+) -> Result<(Value, String, String), String> {
     // 实测（2026-10-24，nemotron 免费端点）：一次结构化回答会先花约 300 个
     // reasoning token，900 的预算直接撞长度上限并触发模型切换。所以这里
     // 允许一次"加预算重试"，而不是把一个可救的截断判成失败。
@@ -462,7 +483,7 @@ async fn ask_pinned(
     max_tokens: u32,
     candidates: &[String],
     require_json: bool,
-) -> Result<(Value, String), String> {
+) -> Result<(Value, String, String), String> {
     if let Some(override_model) = role_model_override(session_id, role_id) {
         return ask_inner(sink, config, session_id, phase, role_id, system, user, max_tokens, Some(&override_model), PinnedKind::UserOverride, require_json).await;
     }
@@ -600,7 +621,7 @@ async fn ask_inner(
     pinned: Option<&str>,
     kind: PinnedKind,
     require_json: bool,
-) -> Result<(Value, String), String> {
+) -> Result<(Value, String, String), String> {
     let mut budget = max_tokens;
     let mut last_error = String::new();
     // 第十章：JSON 解析失败时不要立刻放弃整轮。实测免费端点常先输出一段
@@ -665,7 +686,6 @@ async fn ask_inner(
                 // 2026-10-24 实测：poolside/laguna 偶发 429，若直接判失败，
                 // 策论人整条腿就废了（实测导致"独立提案不足 2 条"）。
                 // 这里对 429 做有限次退避重试，重试仍失败才如实判失败。
-                let mut attempt_429 = 0u32;
                 loop {
                     // V6.1 缺陷 Q（2026-10-25 实测）：**外层看门狗超时**。
                     //
@@ -681,25 +701,12 @@ async fn ask_inner(
                     // 超时即视为该端点本轮失败，走换端点路径，不让会议卡死。
                     let watch = Duration::from_secs(MODEL_CALL_WATCHDOG_SECS);
                     match with_watchdog(crate::ai_provider::chat_single(
-                        config, model, body.clone(), 240,
+                        config, model, body.clone(), 30,
                     ))
                     .await
                     {
                         Watchdog::Finished(Ok((value, _ms))) => break Ok(value),
-                        Watchdog::Finished(Err(failure)) => {
-                            let is_429 = failure.status == Some(429);
-                            if is_429 && attempt_429 < 2 {
-                                attempt_429 += 1;
-                                let wait = failure.retry_after.unwrap_or(4 * attempt_429 as u64).min(20);
-                                publish(sink, session_id, json!({
-                                    "session_id": session_id, "phase": phase, "status": "RUNNING",
-                                    "message": format!("{model} 触发上游限流（HTTP 429），{wait} 秒后重试同一端点（第 {attempt_429} 次）")
-                                }));
-                                tokio::time::sleep(Duration::from_secs(wait)).await;
-                                continue;
-                            }
-                            break Err(failure.message);
-                        }
+                        Watchdog::Finished(Err(failure)) => break Err(failure.message),
                         Watchdog::TimedOut => {
                             // 看门狗超时：如实判该端点本轮不可用，交由调用方换端点。
                             let message = format!(
@@ -749,7 +756,7 @@ async fn ask_inner(
                 match prompt::parse_json(&content) {
                     Ok(data) => {
                         record_call(session_id, phase, role_id, &requested, &model, latency, usage, status, None);
-                        return Ok((data, model));
+                        return Ok((data, model, content));
                     }
                     Err(error) => {
                         // 截断导致的 JSON 不可解析：加预算重试一次，而不是立刻放弃这个模型。
@@ -761,7 +768,7 @@ async fn ask_inner(
                         // 绝不因为"结构不对"把模型实际产出丢掉。
                         if !require_json && !content.trim().is_empty() {
                             record_call(session_id, phase, role_id, &requested, &model, latency, usage, status, Some("非 JSON 输出，已原样保留"));
-                            return Ok((json!({"text": content}), model));
+                            return Ok((json!({"text": content.clone()}), model, content));
                         }
                         record_call(
                             session_id, phase, role_id, &requested, &model, latency, usage,
@@ -1090,7 +1097,7 @@ pub fn spawn(app: AppHandle, session_id: String, recheck: Option<(String, String
                     };
                     if mode == crate::decision_council::dual_lens::modes::DUAL_LENS_ONLY {
                         *lens_only.borrow_mut() = true;
-                        run_lens_only(&sink, &session_id).await
+                        run_lens_only(&sink, &session_id, &rt).await
                     } else {
                         run_full(&sink, &session_id, &rt).await
                     }
@@ -1204,16 +1211,56 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         ],
     ).map_err(|e| format!("保存决策契约失败：{e}"))?;
 
-    let angles: Vec<(String, String)> = prompt::arr(&triage, "angles")
+    // 调度不增加额外模型调用：复用编排官已经给出的分析角度，并在本地按
+    // 用户设置过滤思维专家。每场最多两位，MANUAL 角色绝不因全局启用而入场。
+    let auto_thinking: std::collections::HashSet<String> = store::query_json(
+        &conn,
+        "SELECT id FROM dc_roles WHERE kind='thinking_expert' AND enabled=1 AND dispatch_mode='AUTO'",
+        &[],
+    )?
+    .into_iter()
+    .filter_map(|row| row["id"].as_str().map(str::to_string))
+    .collect();
+    let mut thinking_count = 0usize;
+    let mut angles: Vec<(String, String)> = prompt::arr(&triage, "angles")
         .into_iter()
         .map(|a| {
-            let role = prompt::s(&a, "role_id");
-            let role = if role.is_empty() || role == "general" { "planner_a".to_string() } else { role };
+            let requested = prompt::s(&a, "role_id");
+            let role = if roles::is_thinking_role(&requested)
+                && auto_thinking.contains(&requested)
+                && thinking_count < 2
+            {
+                thinking_count += 1;
+                requested
+            } else if requested.is_empty() || requested == "general" {
+                "planner_a".to_string()
+            } else {
+                requested
+            };
             (prompt::s(&a, "angle"), role)
         })
         .filter(|(angle, _)| !angle.is_empty())
         .take(3)
         .collect();
+    // 编排官的历史提示词可能尚未建议 V7.4 角色。这里用议题中的可解释
+    // 本地信号补一个候选，且仍受 AUTO、最多两位、最多三条提案的硬限制。
+    // 不以此做任何模型调用或分类请求。
+    let issue_hint = ctx.issue.to_lowercase();
+    let local_candidates = [
+        ("first_principles_analyst", ["战略", "创业", "商业模式", "投资", "方向", "卡住"].as_slice(), "重新审视问题定义、基本假设与根本约束"),
+        ("steelman_debate_expert", ["取舍", "对比", "还是", "选择", "两种方案", "争议"].as_slice(), "公平比较相互竞争方案的关键条件"),
+        ("minimum_experiment_designer", ["验证", "试点", "实验", "可行性", "测试"].as_slice(), "用低成本步骤验证最关键的不确定性"),
+    ];
+    for (role_id, hints, angle) in local_candidates {
+        if thinking_count >= 2 || angles.len() >= 3 { break; }
+        if auto_thinking.contains(role_id)
+            && !angles.iter().any(|(_, assigned)| assigned == role_id)
+            && hints.iter().any(|hint| issue_hint.contains(hint))
+        {
+            angles.push((angle.to_string(), role_id.to_string()));
+            thinking_count += 1;
+        }
+    }
     // 落库供检查点恢复时重建提案配对（V6.1）。
     let _ = conn.execute(
         "UPDATE dc_sessions SET angles=?1 WHERE id=?2",
@@ -1341,7 +1388,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         .enumerate()
         .take(3)
         .map(|(index, (_, role_id))| {
-            if role_id.starts_with("planner") {
+            if role_id.starts_with("planner") || roles::is_thinking_role(role_id) {
                 role_id.clone()
             } else {
                 format!("planner_{}", if index == 0 { "a" } else { "b" })
@@ -1361,7 +1408,11 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             // 顺序执行以保证免费额度下的稳定性；两次调用之间不共享任何内容。
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        let role = if role_id.starts_with("planner") { role_id.clone() } else { format!("planner_{}", if index == 0 { "a" } else { "b" }) };
+        let role = if role_id.starts_with("planner") || roles::is_thinking_role(role_id) {
+            role_id.clone()
+        } else {
+            format!("planner_{}", if index == 0 { "a" } else { "b" })
+        };
         let name = role_name(&ctx, &role);
         // 该角色的候选模型来自互斥分配：首选已预留给他人时不会出现在这里。
         // 再叠加运行时过滤——别的策论人已经用掉的端点，这里直接剔除，
@@ -1375,7 +1426,10 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         // 这个策论人不再拿。静态分配只能保证首选不同，回退路径必须靠这里拦。
         let candidates: Vec<String> = models::exclude_used(&assigned, &planner_used_models);
         emit(sink, session_id, STAGE_PROPOSALS, STATUS_RUNNING, &format!("{name} 正在独立提案"));
-        let proposal_user = format!("{}\n\n【你的分析角度】{angle}", role_prompt(&ctx, &role));
+        let thinking_contract = if roles::is_thinking_role(&role) {
+            "\n【思维专家共用结构】除候选方案必要字段外，尽量在 JSON 中保留 summary、facts、assumptions、key_insights、options、objections、recommendation、risks、action_items、decision_triggers、evidence_refs；没有可靠内容可省略，不能为填字段编造。第一性原理可补 hidden_assumptions/reconstructed_options；钢人辩论可补 strongest_cases/decisive_variables；最小实验可补 hypothesis/experiment_plan/success_criteria；跨领域可补 source_domain/transfer_mechanism/analogy_limitations。"
+        } else { "" };
+        let proposal_user = format!("{}\n\n【你的分析角度】{angle}{thinking_contract}", role_prompt(&ctx, &role));
         let proposal_prompt_text = prompt::proposal_prompt(&brief, angle, &name, index);
         // 第一轮：按分配好的候选依次尝试。
         let mut outcome = ask_pinned(
@@ -1420,7 +1474,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             }
         }
         match outcome {
-            Ok((mut data, model)) => {
+            Ok((mut data, model, _raw)) => {
                 planner_used_models.push(model.clone());
                 // 一次定向补齐：提案缺 claims/steps 时只让模型补这两项。
                 let _ = repair_contract(
@@ -1573,7 +1627,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             }
         }
         let (mut data, model) = match audit_outcome {
-            Ok(value) => value,
+            Ok((data, model, _raw)) => (data, model),
             Err(error) => {
                 emit(sink, session_id, STAGE_AUDIT, "WARN", &format!("{name} 本轮未返回可用意见：{error}"));
                 continue;
@@ -1802,16 +1856,25 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         store::set_checkpoint(&conn, session_id, STAGE_REVISE)?;
     }
 
-    let result = synthesize_and_report(sink, &config, session_id, rt, &conn).await;
+    let lens_pending = crate::decision_council::dual_lens::store::session_mode(&conn, session_id)
+        == crate::decision_council::dual_lens::modes::EXPERT_PLUS_DUAL_REVIEW;
+    let result = synthesize_and_report(sink, &config, session_id, rt, &conn, !lens_pending).await;
     // 模式 B：专家委员会已经出完方案与报告，这时才让双镜鉴独立复议。
     // 放在主流程之后是刻意的 —— 专家流程一步都不改，镜鉴只是追加一层。
     if result.is_ok() {
-        if let Err(error) = run_lens_review(sink, &config, session_id, &conn).await {
+        if let Err(error) = run_lens_review(sink, &config, session_id, rt, &conn).await {
+            if error == "CANCELLED" {
+                return Err(error);
+            }
             // 复议失败不推翻已有报告，只如实记一条。
             let _ = add_message(
                 &conn, session_id, "system", "系统", STAGE_REPORT_REVIEW, "notice",
                 &format!("双镜鉴复议未跑完（专家报告不受影响）：{error}"), "", json!({}),
             );
+        }
+        if lens_pending {
+            set_status(&conn, session_id, STATUS_COMPLETED, None)?;
+            emit(sink, session_id, STAGE_REPORT_REVIEW, STATUS_COMPLETED, "双镜鉴复议已结束，报告可以查看");
         }
     }
     result
@@ -1824,6 +1887,7 @@ async fn run_lens_review(
     sink: &Sink,
     config: &AIConfig,
     session_id: &str,
+    rt: &Runtime,
     conn: &rusqlite::Connection,
 ) -> Result<(), String> {
     let mode = crate::decision_council::dual_lens::store::session_mode(conn, session_id);
@@ -1849,8 +1913,11 @@ async fn run_lens_review(
     );
 
     let out = crate::decision_council::dual_lens::orchestrator::run_dual_lens(
-        sink, config, session_id, &issue, &mode, expert.as_ref(),
-    ).await;
+        sink, config, session_id, &issue, &mode, expert.as_ref(), Some(rt),
+    ).await?;
+    if !out.rounds.iter().any(|r| r.round == "独立初稿" && r.usable()) {
+        return Err("两个镜鉴均未形成可用初稿，保留原专家报告".into());
+    }
 
     // 差异：综合结论有实质内容才算改动，否则明说维持原方案（第八章允许维持）。
     let changed = out.failures.is_empty() && out.synthesis.chars().count() > 60;
@@ -1883,6 +1950,16 @@ async fn run_lens_review(
         if changed {
             content["recommendation"]["summary"] = json!(out.synthesis);
             content["recommendation"]["reviewed_by_lens"] = json!(true);
+            let final_json = out.rounds.last().map(|r| &r.parsed).unwrap_or(&Value::Null);
+            if let Some(why) = final_json["why_this"].as_str() {
+                content["recommendation"]["why_this"] = json!(why);
+            }
+            // 复议改了方案后，旧执行路线不能冒充新路线。
+            content["recommendation"]["steps"] = final_json["steps"].clone();
+            content["action_flow"] = final_json["action_flow"].clone();
+            if final_json["warning_thresholds"].is_array() {
+                content["recommendation"]["warning_thresholds"] = final_json["warning_thresholds"].clone();
+            }
         }
         content["lens"] = json!({
             "mode": out.mode,
@@ -1894,7 +1971,7 @@ async fn run_lens_review(
             "final_recommendation": out.synthesis,
             "rounds": out.rounds.iter().map(|r| json!({
                 "role": r.role, "round": r.round, "parse_state": r.parse_state,
-                "skills": r.skills, "routed_by_model": r.routed_by_model,
+                "skills": r.skills, "model": r.model, "routed_by_model": r.routed_by_model,
                 "error": r.error,
             })).collect::<Vec<Value>>(),
         });
@@ -1905,76 +1982,148 @@ async fn run_lens_review(
                 |r| r.get(0),
             )
             .unwrap_or(2);
+        let original_flagged: bool = conn.query_row(
+            "SELECT status FROM dc_reports WHERE session_id=?1 ORDER BY version DESC LIMIT 1",
+            [session_id], |r| r.get::<_, String>(0),
+        ).unwrap_or_default().contains("FLAGGED");
+        let evidence_rows = load_context(conn, session_id)?.evidence_rows;
+        // V6.8 复盘：复议版同样按证据状态校正置信度（落库取较低者），
+        // 且必须在闸门检查前覆写，让闸门看到最终落库值。
+        let objective = quality_gate::evidence_confidence(&evidence_rows);
+        let self_reported = prompt::s(&content["recommendation"], "confidence");
+        let final_confidence = quality_gate::stricter(&self_reported, objective);
+        if final_confidence != self_reported {
+            content["recommendation"]["confidence"] = json!(final_confidence);
+            let _ = add_message(
+                conn, session_id, "system", "系统", STAGE_REPORT_REVIEW, "notice",
+                &format!(
+                    "复议版置信度已按证据状态校正：模型自报「{self_reported}」→「{final_confidence}」。低置信建议只是待验证假设，请先补证或完成最小验证实验。",
+                ),
+                "", json!({"confidence_self_reported": self_reported, "confidence_objective": objective}),
+            );
+        }
+        let gate_findings = quality_gate::check(&content, &evidence_rows);
+        let status = published_status(original_flagged, out.partial, &gate_findings);
+        let gate_detail = json!({
+            "hard_blockers": gate_findings.iter().filter(|f| f.level == quality_gate::HARD_BLOCKER).count(),
+            "warnings": gate_findings.iter().filter(|f| f.level == quality_gate::WARNING).count(),
+            "findings": gate_findings.iter().map(|f| json!({
+                "level": f.level, "code": f.code, "detail": f.detail
+            })).collect::<Vec<_>>(),
+            "inherited_flag": original_flagged,
+        });
+        content["status"] = json!(status);
+        content["quality_gate"] = gate_detail.clone();
         let markdown = render::markdown(&content);
         let rid = store::uid("rpt");
         conn.execute(
-            "INSERT INTO dc_reports(id,session_id,version,content,review_id,status,markdown,created_at)
-             VALUES(?1,?2,?3,?4,NULL,?5,?6,?7)",
+            "INSERT INTO dc_reports(id,session_id,version,content,review_id,status,markdown,created_at,auto_published)
+             VALUES(?1,?2,?3,?4,NULL,?5,?6,?7,1)",
             rusqlite::params![
                 rid, session_id, version, content.to_string(),
-                if out.partial { "PUBLISHED_AUTO_FLAGGED" } else { "PUBLISHED_AUTO" },
+                status,
                 markdown, store::now()
             ],
-        )
-        .ok();
+        ).map_err(|e| format!("保存双镜鉴复议报告失败：{e}"))?;
+        conn.execute(
+            "INSERT INTO dc_quality_gates(id,session_id,report_id,result,detail,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![store::uid("qg"), session_id, rid, status, gate_detail.to_string(), store::now()],
+        ).map_err(|e| format!("保存双镜鉴复议闸门失败：{e}"))?;
     }
 
-    let _ = add_message(
-        conn, session_id, "system", "双镜鉴", STAGE_REPORT_REVIEW, "lens_review",
-        &out.synthesis, "",
-        json!({"mode": mode, "partial": out.partial, "failures": out.failures}),
-    );
     Ok(())
 }
 
 /// 模式 C：跳过常规专家流程，直接由双镜鉴独立成案并生成报告。
-async fn run_lens_only(sink: &Sink, session_id: &str) -> Result<(), String> {
+async fn run_lens_only(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), String> {
     let config = load_free_config()?;
     let conn = store::open()?;
-    let issue: String = conn
-        .query_row("SELECT issue_text FROM dc_sessions WHERE id=?1", [session_id], |r| r.get(0))
-        .unwrap_or_default();
+    let ctx = load_context(&conn, session_id)?;
+    let brief = build_brief(&ctx);
     let mode = crate::decision_council::dual_lens::store::session_mode(&conn, session_id);
+
+    // 镜鉴独立模式也必须使用同一份实测、按延迟排序的免费端点名单；否则它会
+    // 绕开标准委员会的快速路由，退回通用模型队列并再次遭遇慢端点或限流。
+    let assignment = models::prepare_for_session(&config, session_id, 2).await?;
+    add_message(
+        &conn, session_id, "system", "系统", STAGE_PROPOSALS, "notice",
+        &format!("已选定 {} 个当前实测可用的快速免费模型，双镜鉴将按该顺序调用。", assignment.verified.len()),
+        "", json!({"models": assignment.verified, "from_cache": assignment.from_cache}),
+    )?;
 
     emit(sink, session_id, STAGE_PROPOSALS, STATUS_RUNNING, "两个镜鉴角色正在独立分析");
     let out = crate::decision_council::dual_lens::orchestrator::run_dual_lens(
-        sink, &config, session_id, &issue, &mode, None,
-    ).await;
+        sink, &config, session_id, &brief, &mode, None, Some(rt),
+    ).await?;
+    if !out.rounds.iter().any(|r| r.round == "独立初稿" && r.usable()) {
+        return Err("两个镜鉴均未形成可用初稿，未生成决策报告".into());
+    }
 
+    // V6.8 复盘：镜鉴独立成案同样按证据状态校正置信度（落库取较低者）。
+    let objective = quality_gate::evidence_confidence(&ctx.evidence_rows);
+    let base_confidence: &str = if out.partial { "MEDIUM" } else { "HIGH" };
+    let lens_confidence = quality_gate::stricter(base_confidence, objective);
+    if lens_confidence == "LOW" {
+        let _ = add_message(
+            &conn, session_id, "system", "系统", STAGE_PROPOSALS, "notice",
+            "双镜鉴建议置信度已按证据状态校正为 LOW：这是待验证建议，不得直接批准；请先补证或完成最小验证实验。",
+            "", json!({"confidence_objective": objective}),
+        );
+    }
+
+    let final_json = out.rounds.last().map(|r| &r.parsed).unwrap_or(&Value::Null);
     let synth = json!({
         "recommended": {
-            "title": "双镜鉴综合建议",
+            "title": final_json["title"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("双镜鉴综合建议"),
             "summary": out.synthesis,
-            "confidence": if out.partial { "MEDIUM" } else { "HIGH" },
+            "why_this": final_json["why_this"],
+            "steps": final_json["steps"],
+            "warning_thresholds": final_json["warning_thresholds"],
+            "confidence": lens_confidence,
         },
+        "action_flow": final_json["action_flow"],
+        "unverified": final_json["unverified"],
+        "strongest_dissent": {"text": final_json["dissent"]},
         "lens": {
             "mode": out.mode,
             "rounds": out.rounds.iter().map(|r| json!({
                 "role": r.role, "round": r.round, "parse_state": r.parse_state,
-                "skills": r.skills, "routed_by_model": r.routed_by_model,
+                "skills": r.skills, "model": r.model, "routed_by_model": r.routed_by_model,
                 "error": r.error,
             })).collect::<Vec<_>>(),
             "failures": out.failures,
             "partial": out.partial,
         },
     });
-    add_message(
-        &conn, session_id, "leader", "议长", STAGE_SYNTHESIZE, "synthesis",
-        &out.synthesis, "", json!({"mode": mode, "partial": out.partial}),
-    )?;
-
-    let payload = render::report_payload(&conn, session_id, &synth, &[])?;
+    let mut payload = render::report_payload(&conn, session_id, &synth, &ctx.evidence_rows)?;
+    let gate_findings = quality_gate::check(&payload, &ctx.evidence_rows);
+    let status = published_status(false, out.partial, &gate_findings);
+    let gate_detail = json!({
+        "hard_blockers": gate_findings.iter().filter(|f| f.level == quality_gate::HARD_BLOCKER).count(),
+        "warnings": gate_findings.iter().filter(|f| f.level == quality_gate::WARNING).count(),
+        "findings": gate_findings.iter().map(|f| json!({
+            "level": f.level, "code": f.code, "detail": f.detail
+        })).collect::<Vec<_>>(),
+    });
+    payload["status"] = json!(status);
+    payload["quality_gate"] = gate_detail.clone();
     let markdown = render::markdown(&payload);
     let rid = store::uid("rpt");
     conn.execute(
-        "INSERT INTO dc_reports(id,session_id,version,content,review_id,status,markdown,created_at)
-         VALUES(?1,?2,1,?3,NULL,?4,?5,?6)",
+        "INSERT INTO dc_reports(id,session_id,version,content,review_id,status,markdown,created_at,auto_published)
+         VALUES(?1,?2,1,?3,NULL,?4,?5,?6,1)",
         rusqlite::params![
             rid, session_id, payload.to_string(),
-            if out.partial { "PUBLISHED_AUTO_FLAGGED" } else { "PUBLISHED_AUTO" },
+            status,
             markdown, store::now()
         ],
     ).map_err(|e| format!("保存双镜鉴报告失败：{e}"))?;
+    conn.execute(
+        "INSERT INTO dc_quality_gates(id,session_id,report_id,result,detail,created_at)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![store::uid("qg"), session_id, rid, status, gate_detail.to_string(), store::now()],
+    ).map_err(|e| format!("保存双镜鉴报告闸门失败：{e}"))?;
 
     set_stage(&conn, session_id, STAGE_REPORT_REVIEW, "报告已生成并自动交付")?;
     set_status(&conn, session_id, STATUS_COMPLETED, None)?;
@@ -1988,6 +2137,7 @@ async fn synthesize_and_report(
     session_id: &str,
     rt: &Runtime,
     conn: &rusqlite::Connection,
+    complete_after_report: bool,
 ) -> Result<(), String> {
     // ── 7. 综合决策 ───────────────────────────────────────────
     gate(rt, sink, session_id, STAGE_SYNTHESIZE).await?;
@@ -2034,6 +2184,26 @@ async fn synthesize_and_report(
         &["strongest_dissent", "alternatives"],
         "strongest_dissent: {text, held_by, valid_when}；alternatives: [{title, when_to_choose, main_risk}]",
     ).await;
+
+    // V6.8 复盘（推荐可信度）：置信度不得只信模型自报。
+    // 用证据状态算客观档位，落库永远取「自报 ∨ 客观」中较低者；
+    // 被降级时留痕一条 notice，用户能看到"为什么从 HIGH 变成 LOW"。
+    let objective = quality_gate::evidence_confidence(&ctx.evidence_rows);
+    let self_reported = prompt::s(&synth["recommended"], "confidence");
+    let final_confidence = quality_gate::stricter(&self_reported, objective);
+    if final_confidence != self_reported {
+        let _ = add_message(
+            conn, session_id, "system", "系统", STAGE_SYNTHESIZE, "notice",
+            &format!(
+                "置信度已按证据状态校正：模型自报「{}」，本会话证据状态支持「{}」（已核验 {}/{} 条），已按较低档落库。低置信建议只是待验证假设，请先补证或完成最小验证实验。",
+                self_reported, objective,
+                summary["verified"].as_i64().unwrap_or(0),
+                summary["total"].as_i64().unwrap_or(0),
+            ),
+            "", json!({"confidence_self_reported": self_reported, "confidence_objective": objective}),
+        );
+    }
+    synth["recommended"]["confidence"] = json!(final_confidence);
 
     add_message(
         conn, session_id, "leader", "议长", STAGE_SYNTHESIZE, "synthesis",
@@ -2144,15 +2314,7 @@ async fn synthesize_and_report(
     // 模型复核只是"意见"，最终能否交付由本地可检查的闸门决定：
     // 引用不存在的证据 / 关键财务算错 / 谎报审批状态 → DRAFT_FLAGGED。
     let gate_findings = quality_gate::check(&content, &ctx.evidence_rows);
-    let (gate_status, flagged) = quality_gate::verdict(&gate_findings);
-    let final_status = if flagged {
-        gate_status.to_string()
-    } else if report_status == "PUBLISHED_AUTO_FLAGGED" {
-        // 复核有 HIGH 但机器闸门没抓到问题：仍然保持标旗，不降级。
-        report_status.to_string()
-    } else {
-        gate_status.to_string()
-    };
+    let final_status = published_status(false, report_status == "PUBLISHED_AUTO_FLAGGED", &gate_findings);
     let gate_detail = json!({
         "hard_blockers": gate_findings.iter().filter(|f| f.level == quality_gate::HARD_BLOCKER).count(),
         "warnings": gate_findings.iter().filter(|f| f.level == quality_gate::WARNING).count(),
@@ -2168,15 +2330,15 @@ async fn synthesize_and_report(
             store::uid("qg"), session_id, report_id, final_status,
             gate_detail.to_string(), store::now()
         ],
-    ).ok();
-    conn.execute(
-        "UPDATE dc_reports SET status=?1 WHERE id=?2",
-        rusqlite::params![final_status, report_id],
-    ).ok();
+    ).map_err(|e| format!("保存质量闸门失败：{e}"))?;
     if let Some(object) = content.as_object_mut() {
         object.insert("quality_gate".into(), gate_detail.clone());
         object.insert("status".into(), json!(final_status));
     }
+    conn.execute(
+        "UPDATE dc_reports SET status=?1, content=?2, markdown=?3, auto_published=1 WHERE id=?4",
+        rusqlite::params![final_status, content.to_string(), render::markdown(&content), report_id],
+    ).map_err(|e| format!("更新报告状态失败：{e}"))?;
     // 闸门结论写进群聊，让用户一眼看到为什么被拦。
     let hard_count = gate_findings.iter().filter(|f| f.level == quality_gate::HARD_BLOCKER).count();
     let warn_count = gate_findings.iter().filter(|f| f.level == quality_gate::WARNING).count();
@@ -2192,10 +2354,14 @@ async fn synthesize_and_report(
 
     // 第十一章：报告已生成即完成，不等待人工审批。
     // 用户仍可主动发起「定向复议」或重新讨论，那是他的选择，不是流程卡点。
-    set_stage(conn, session_id, STAGE_REPORT_REVIEW, "报告已生成并自动交付")?;
-    set_status(conn, session_id, STATUS_COMPLETED, None)?;
+    set_stage(conn, session_id, STAGE_REPORT_REVIEW, if complete_after_report { "报告已生成并自动交付" } else { "专家报告已生成，双镜鉴正在复议" })?;
+    if complete_after_report {
+        set_status(conn, session_id, STATUS_COMPLETED, None)?;
+    }
     store::set_checkpoint(conn, session_id, STAGE_REPORT_REVIEW)?;
-    emit(sink, session_id, STAGE_REPORT_REVIEW, STATUS_COMPLETED, "报告已生成，可以直接查看");
+    emit(sink, session_id, STAGE_REPORT_REVIEW,
+        if complete_after_report { STATUS_COMPLETED } else { STATUS_RUNNING },
+        if complete_after_report { "报告已生成，可以直接查看" } else { "专家报告已生成，双镜鉴正在复议" });
     Ok(())
 }
 
@@ -2303,7 +2469,7 @@ async fn run_recheck(
         }
     }
 
-    synthesize_and_report(sink, &config, session_id, rt, &conn).await
+    synthesize_and_report(sink, &config, session_id, rt, &conn, true).await
 }
 
 /// 把每份方案的最新版本拼成审查输入。
@@ -2548,6 +2714,19 @@ async fn eval_run_with_session(sink: &Sink, case_id: &str, mode: &str, session_i
 mod tests {
     use super::*;
 
+    #[test]
+    fn published_report_never_loses_existing_or_new_flags() {
+        let blocker = quality_gate::Finding {
+            level: quality_gate::HARD_BLOCKER,
+            code: "TEST_BLOCKER",
+            detail: "测试严重问题".to_string(),
+        };
+        assert_eq!(published_status(false, false, &[]), "PUBLISHED_AUTO");
+        assert_eq!(published_status(true, false, &[]), "PUBLISHED_AUTO_FLAGGED");
+        assert_eq!(published_status(false, true, &[]), "PUBLISHED_AUTO_FLAGGED");
+        assert_eq!(published_status(false, false, &[blocker]), "PUBLISHED_AUTO_FLAGGED");
+    }
+
     /// 「自然语言表达最高规则」必须从**第一次发言**就生效，
     /// 而不是等到最终报告才统一改写。
     ///
@@ -2615,7 +2794,7 @@ mod tests {
             .build()
             .expect("构建测试运行时失败");
         let outcome = rt.block_on(async {
-            // 用 1 秒时限的看门狗（生产是 300 秒），测试才不会真的等 5 分钟。
+            // 用 1 秒时限的看门狗（生产是 35 秒），测试才不会真的等 35 秒。
             with_watchdog_secs::<u64>(1, async {
                 // 模拟"服务端挂起不返回"：永远 pending。
                 std::future::pending::<()>().await;
@@ -2653,10 +2832,10 @@ mod tests {
             MODEL_CALL_WATCHDOG_SECS <= 600,
             "看门狗时限过长，失去兜底意义：{MODEL_CALL_WATCHDOG_SECS}"
         );
-        // 必须明显大于实测的最慢正常调用（约 110 秒），否则会误杀正常请求。
+        // 快速免费路由不能等待到分钟级；35 秒足够容纳普通短回复，失败后应切换。
         assert!(
-            MODEL_CALL_WATCHDOG_SECS >= 180,
-            "看门狗时限过短，会误杀耗时 110 秒级的正常调用：{MODEL_CALL_WATCHDOG_SECS}"
+            (20..=60).contains(&MODEL_CALL_WATCHDOG_SECS),
+            "快速路由的看门狗应在 20~60 秒：{MODEL_CALL_WATCHDOG_SECS}"
         );
     }
 }

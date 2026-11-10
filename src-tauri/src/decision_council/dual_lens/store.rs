@@ -320,7 +320,7 @@ pub fn list_runs(conn: &Connection, session_id: &str, round: Option<&str>) -> Re
     if round.is_some() {
         sql.push_str(" AND round=?2");
     }
-    sql.push_str(" ORDER BY created_at");
+    sql.push_str(" ORDER BY created_at, rowid");
     let mut stmt = conn.prepare(&sql).map_err(|e| format!("查询镜鉴调用失败：{e}"))?;
     let rows = if let Some(r) = round {
         stmt.query_map(rusqlite::params![session_id, r], map_run)

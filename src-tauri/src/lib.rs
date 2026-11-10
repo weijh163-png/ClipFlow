@@ -19,8 +19,10 @@ mod joint_reconciliation;
 mod yonyou_paste;
 mod ai_review_budget;
 mod ai_provider;
+mod fast_ai;
 mod ai_free_pool;
 mod clipboard_ai;
+mod action_advice;
 mod notes;
 mod ai_batch;
 mod focus_guard;
@@ -49,6 +51,37 @@ const SINGLE_INSTANCE_PORT: u16 = 19876;
 const CLIPBOARD_POPUP_WIDTH: i32 = 320;
 const CLIPBOARD_POPUP_HEIGHT: i32 = 420;
 const POPUP_CURSOR_MARGIN: i32 = 8;
+
+#[tauri::command]
+fn open_quick_access_path(path: String, kind: String) -> Result<(), String> {
+    use std::path::Path;
+    let target = Path::new(&path);
+    if !target.is_absolute() {
+        return Err("路径必须是本地绝对路径".into());
+    }
+    let metadata = std::fs::metadata(target).map_err(|error| format!("路径不可用：{error}"))?;
+    match kind.as_str() {
+        "folder" if !metadata.is_dir() => return Err("该常用入口已不再是文件夹".into()),
+        "file" if !metadata.is_file() => return Err("该常用入口已不再是文件".into()),
+        "folder" | "file" => {},
+        _ => return Err("不支持的常用入口类型".into()),
+    }
+
+    #[cfg(windows)] {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let result = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) } as isize;
+        if result <= 32 {
+            return Err(format!("Windows 无法打开此路径（代码 {result}）"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    { Err("常用本地文件入口目前仅支持 Windows".into()) }
+}
 
 
 
@@ -481,14 +514,85 @@ fn hide_clipboard_popup(app: tauri::AppHandle) -> Result<(), String> {
 struct AiReplyState {
     payload: std::sync::Mutex<Option<serde_json::Value>>,
     cancelled: std::sync::Mutex<std::collections::HashSet<u64>>,
+    main_bounds_before_action: std::sync::Mutex<Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>>,
+    pending_note_actions: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
 }
 
-async fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
-    let payload = serde_json::json!({ "text": text, "source": source, "noteId": note_id, "action": action });
+fn place_note_action_preview_window(app: &tauri::AppHandle, result: &tauri::WebviewWindow) {
+    let Some(main) = app.get_webview_window("main") else { return; };
+    let monitor = main.current_monitor().ok().flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return; };
+    let (Ok(main_position), Ok(main_size)) = (main.outer_position(), main.outer_size()) else { return; };
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor().max(1.0);
+    let width = (420.0 * scale).round().min(area.size.width as f64) as u32;
+    let height = (650.0 * scale).round().min(area.size.height as f64) as u32;
+    let gap = (12.0 * scale).round() as i32;
+    let right = main_position.x + main_size.width as i32 + gap;
+    let left = main_position.x - width as i32 - gap;
+    let x = if right + width as i32 <= area.position.x + area.size.width as i32 {
+        right
+    } else if left >= area.position.x {
+        left
+    } else {
+        main_position.x + (main_size.width as i32 - width as i32) / 2
+    }.max(area.position.x)
+        .min(area.position.x + area.size.width as i32 - width as i32);
+    let y = (main_position.y + (main_size.height as i32 - height as i32) / 2)
+        .max(area.position.y)
+        .min(area.position.y + area.size.height as i32 - height as i32);
+    let _ = result.set_size(tauri::PhysicalSize::new(width, height));
+    let _ = result.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+fn arrange_note_action_windows(app: &tauri::AppHandle) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("找不到财务小秘书主窗口")?;
+    let result = app.get_webview_window("ai-reply").ok_or("行动建议结果窗口已关闭")?;
+    let monitor = main.current_monitor().ok().flatten()
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .ok_or("无法识别当前显示器")?;
+    let (position, size) = (main.outer_position().map_err(|e| e.to_string())?, main.outer_size().map_err(|e| e.to_string())?);
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor().max(1.0);
+    let gap = (16.0 * scale).round() as i32;
+    let width = size.width.min(((area.size.width as i32 - gap).max(2) / 2) as u32);
+    let height = size.height.min(area.size.height);
+    let shared_size = tauri::PhysicalSize::new(width, height);
+    let pair_width = width as i32 * 2 + gap;
+    let left = area.position.x + (area.size.width as i32 - pair_width).max(0) / 2;
+    let top = position.y.max(area.position.y)
+        .min(area.position.y + area.size.height as i32 - height as i32);
+    {
+        let state = app.state::<AiReplyState>();
+        let mut previous = state.main_bounds_before_action.lock().unwrap();
+        if previous.is_none() { *previous = Some((position, size)); }
+    }
+    main.set_size(shared_size).map_err(|e| format!("无法调整主窗口尺寸：{e}"))?;
+    main.set_position(tauri::PhysicalPosition::new(left, top)).map_err(|e| format!("无法摆放主窗口：{e}"))?;
+    result.set_size(shared_size).map_err(|e| format!("无法调整结果窗口尺寸：{e}"))?;
+    result.set_position(tauri::PhysicalPosition::new(left + width as i32 + gap, top)).map_err(|e| format!("无法摆放结果窗口：{e}"))?;
+    result.set_focus().map_err(|e| format!("无法聚焦结果窗口：{e}"))?;
+    Ok(())
+}
+
+fn restore_main_after_action(app: &tauri::AppHandle) {
+    let state = app.state::<AiReplyState>();
+    let previous = state.main_bounds_before_action.lock().unwrap().take();
+    if let (Some((position, size)), Some(main)) = (previous, app.get_webview_window("main")) {
+        let _ = main.set_size(size);
+        let _ = main.set_position(position);
+    }
+}
+
+async fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>, note_snapshot: Option<String>, result: Option<serde_json::Value>) -> Result<(), String> {
+    let note_action = source == "note" && action.as_deref() == Some("note_actions");
+    let has_result = result.is_some();
+    let payload = serde_json::json!({ "text": text, "source": source, "noteId": note_id, "action": action, "noteSnapshot": note_snapshot, "result": result });
     *app.state::<AiReplyState>().payload.lock().unwrap() = Some(payload);
     if let Some(window) = app.get_webview_window("ai-reply") {
-        let _ = window.show();
-        let _ = window.set_focus();
+        if note_action { place_note_action_preview_window(&app, &window); let _ = window.set_title("便签行动建议"); }
+        if note_action && !has_result { let _ = window.hide(); } else { let _ = window.show(); let _ = window.set_focus(); }
         let _ = app.emit("ai-reply-payload", ());
         return Ok(());
     }
@@ -499,11 +603,21 @@ async fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: 
     app.run_on_main_thread(move || {
         let result = tauri::WebviewWindowBuilder::new(&handle, "ai-reply",
                 tauri::WebviewUrl::App("index.html?window=ai-reply".into()))
-            .title("AI 处理")
-            .inner_size(500.0, 680.0).min_inner_size(360.0, 440.0)
-            .decorations(false).center()
+            .title(if note_action { "便签行动建议" } else { "AI 处理" })
+            .inner_size(if note_action { 420.0 } else { 500.0 }, if note_action { 650.0 } else { 680.0 })
+            .min_inner_size(360.0, 440.0)
+            .decorations(false).center().visible(!note_action || result.is_some())
             .build().map_err(|e| format!("打开 AI 回复窗口失败：{e}"));
-        let _ = reply.send(result);
+        if let Ok(window) = &result {
+            if note_action { place_note_action_preview_window(&handle, window); }
+            let app = handle.clone();
+            window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    restore_main_after_action(&app);
+                }
+            });
+        }
+        let _ = reply.send(result.map(|_| ()));
     }).map_err(|e| format!("AI 回复窗口调度失败：{e}"))?;
     ready.await.map_err(|_| "AI 回复窗口初始化中断".to_string())?.map(|_| ())?;
     Ok(())
@@ -512,8 +626,30 @@ async fn open_ai_reply_window_impl(app: tauri::AppHandle, text: String, source: 
 
 
 #[tauri::command]
-async fn open_ai_reply_window(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>) -> Result<(), String> {
-    open_ai_reply_window_impl(app, text, source, note_id, action).await
+async fn open_ai_reply_window(app: tauri::AppHandle, text: String, source: String, note_id: Option<String>, action: Option<String>, note_snapshot: Option<String>) -> Result<(), String> {
+    open_ai_reply_window_impl(app, text, source, note_id, action, note_snapshot, None).await
+}
+
+#[tauri::command]
+async fn show_note_action_result(app: tauri::AppHandle, text: String, note_id: String, note_snapshot: String, output: String, model: String, advice: Option<serde_json::Value>) -> Result<(), String> {
+    open_ai_reply_window_impl(app, text, "note".into(), Some(note_id), Some("note_actions".into()), Some(note_snapshot), Some(serde_json::json!({ "output": output, "model": model, "advice": advice }))).await
+}
+
+#[tauri::command]
+fn queue_note_action_result(app: tauri::AppHandle, note_id: String, text: String, snapshot: String, output: String, model: String, advice: Option<serde_json::Value>) -> Result<(), String> {
+    let result = serde_json::json!({ "text": text, "snapshot": snapshot, "output": output, "model": model, "advice": advice });
+    app.state::<AiReplyState>().pending_note_actions.lock().unwrap().insert(note_id.clone(), result);
+    app.emit("note-action-result-ready", note_id).map_err(|e| format!("通知便签结果失败：{e}"))
+}
+
+#[tauri::command]
+fn take_note_action_result(app: tauri::AppHandle, note_id: String) -> Option<serde_json::Value> {
+    app.state::<AiReplyState>().pending_note_actions.lock().unwrap().remove(&note_id)
+}
+
+#[tauri::command]
+fn arrange_note_action_result(app: tauri::AppHandle) -> Result<(), String> {
+    arrange_note_action_windows(&app)
 }
 
 #[tauri::command]
@@ -937,6 +1073,7 @@ pub fn run() {
         .manage(AiReplyState::default())
         .manage(Mutex::new(initial_print_files.clone()))
         .invoke_handler(tauri::generate_handler![
+            open_quick_access_path,
             joint_reconciliation::joint_review_create,
             joint_reconciliation::joint_rerun_local,
             joint_reconciliation::joint_review_load,
@@ -959,6 +1096,10 @@ pub fn run() {
             decision_council::dc_set_consent,
             decision_council::dc_get_session,
             decision_council::dc_start,
+            decision_council::dc_start_discussion,
+            decision_council::dc_remove_discussion_lens,
+            decision_council::dc_invite_discussion_role,
+            decision_council::dc_cancel_discussion,
             decision_council::dc_pause,
             decision_council::dc_resume,
             decision_council::dc_cancel,
@@ -1083,7 +1224,8 @@ pub fn run() {
             clipboard_ai::note_ai_transform, clipboard_ai::ai_reply,
             clipboard_ai::quick_reply_load_config, clipboard_ai::quick_reply_save_config,
             clipboard_ai::quick_reply_list_candidates, clipboard_ai::quick_reply_test_connection,
-            open_ai_reply_window, ai_reply_payload, ai_reply_cancel,
+            fast_ai::fast_ai_load_config, fast_ai::fast_ai_save_config, fast_ai::fast_ai_list_models,
+            open_ai_reply_window, show_note_action_result, arrange_note_action_result, queue_note_action_result, take_note_action_result, ai_reply_payload, ai_reply_cancel,
             notes::notes_list, notes::notes_get, notes::notes_create,
             notes::notes_update, notes::notes_delete, notes::notes_discard_blank, notes::notes_options, notes::notes_set_color,
             notes::notes_set_opacity, notes::notes_apply_opacity,
@@ -1300,7 +1442,7 @@ pub fn run() {
                                     let text = arboard::Clipboard::new()
                                         .and_then(|mut clipboard| clipboard.get_text())
                                         .unwrap_or_default();
-                                    let _ = open_ai_reply_window_impl(app_handle, text, "clipboard".into(), None, None).await;
+                                    let _ = open_ai_reply_window_impl(app_handle, text, "clipboard".into(), None, None, None, None).await;
                                 });
                             } else if shortcut_matches("Ctrl+Alt+H", shortcut) {
                                 // 便签隐私隐藏：按一次隐藏全部便签，再按恢复
@@ -1531,4 +1673,15 @@ fn image_to_data_url(img: &arboard::ImageData) -> Option<String> {
     { let mut cursor = std::io::Cursor::new(&mut png_bytes); thumb.write_to(&mut cursor, image::ImageFormat::Png).ok()?; }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
     Some(format!("data:image/png;base64,{}", b64))
+}
+
+#[cfg(all(test, feature = "custom-protocol"))]
+mod portable_asset_tests {
+    #[test]
+    fn release_context_embeds_frontend_instead_of_dev_server() {
+        let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        assert!(!tauri::is_dev(), "发布版不能连接开发服务器");
+        assert!(context.assets().iter().any(|(key, _)| key.as_ref() == "/index.html"), "缺少主页面");
+        assert!(context.assets().iter().any(|(key, _)| key.as_ref().starts_with("/assets/") && key.as_ref().ends_with(".js")), "缺少前端脚本");
+    }
 }

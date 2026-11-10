@@ -47,7 +47,7 @@ impl HistorianModel for EngineModel {
         rt.block_on(async {
             let sink = crate::decision_council::engine::Sink::Noop;
             let config = crate::decision_council::engine::load_free_config_for_lens()?;
-            let (value, _raw) = crate::decision_council::engine::ask_for_lens(
+            let (value, _model, _raw) = crate::decision_council::engine::ask_for_lens(
                 &sink,
                 &config,
                 &self.session_id,
@@ -761,7 +761,7 @@ async fn ask_review_role(
     system: &str,
     user: &str,
 ) -> Result<String, String> {
-    let (value, _raw) = crate::decision_council::engine::ask_for_lens(
+    let (value, _model, _raw) = crate::decision_council::engine::ask_for_lens(
         sink,
         config,
         session_id,

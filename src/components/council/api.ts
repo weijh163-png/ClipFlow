@@ -18,13 +18,13 @@ export const STAGES: { key: Stage; label: string }[] = [
   { key: "REVISE", label: "方案修订" },
   { key: "SYNTHESIZE", label: "综合决策" },
   { key: "REPORT_REVIEW", label: "报告复核" },
-  { key: "AWAIT_HUMAN", label: "人工裁决" },
 ]
 
 export const STATUS_LABEL: Record<string, string> = {
   DRAFT: "待启动",
   RUNNING: "讨论中",
   PAUSED: "已暂停",
+  COMPLETED: "报告已生成",
   AWAIT_HUMAN: "待你裁决",
   APPROVED: "已批准",
   APPROVED_WITH_EDITS: "修改后批准",
@@ -105,6 +105,10 @@ export type Bundle = {
   disputes: any[]
   reviews: any[]
   report: { id: string; version: number; content: any; markdown: string; status: string; created_at: number } | null
+  reports: { id: string; version: number; content: any; markdown: string; status: string; created_at: number }[]
+  discussion_runs: { id: string; kind: string; status: string; rounds: number; source_version: number; output_version: number | null; error: string | null; started_at: number; finished_at: number | null }[]
+  discussion_participants: { role_id: string; active: number; joined_at: number; left_at: number | null }[]
+  discussion_run_participants: { run_id: string; role_id: string; status: string; last_error: string | null; updated_at: number }[]
   approvals: any[]
   api_calls: any[]
   role_snapshot: any
@@ -122,6 +126,7 @@ export type Role = {
   enabled: number
   system_prompt: string
   prompt_version: string
+  dispatch_mode: "AUTO" | "MANUAL"
   model_override: string | null
   builtin: number
 }
@@ -336,6 +341,11 @@ export const api = {
   getSession: (sessionId: string) => invoke<Bundle>("dc_get_session", { sessionId }),
   setConsent: (sessionId: string, consent: boolean) => invoke<void>("dc_set_consent", { sessionId, consent }),
   start: (sessionId: string) => invoke<void>("dc_start", { sessionId }),
+  startDiscussion: (sessionId: string, kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number) =>
+    invoke<string>("dc_start_discussion", { sessionId, kind, focus, rounds }),
+  inviteDiscussionRole: (sessionId: string, roleId: string) => invoke<void>("dc_invite_discussion_role", { sessionId, roleId }),
+  removeDiscussionLens: (sessionId: string, roleId: string) => invoke<void>("dc_remove_discussion_lens", { sessionId, roleId }),
+  cancelDiscussion: (sessionId: string) => invoke<void>("dc_cancel_discussion", { sessionId }),
   pause: (sessionId: string) => invoke<void>("dc_pause", { sessionId }),
   resume: (sessionId: string) => invoke<void>("dc_resume", { sessionId }),
   cancel: (sessionId: string) => invoke<void>("dc_cancel", { sessionId }),
@@ -403,6 +413,13 @@ export const ROLE_TONE: Record<string, string> = {
   tech_arch: "bg-sky-700",
   cost_benefit: "bg-orange-600",
   legal: "bg-violet-700",
+  practice_strategy_advisor: "bg-sky-700",
+  historical_decision_researcher: "bg-indigo-700",
+  chair: "bg-[var(--primary)]",
+  first_principles_analyst: "bg-sky-700",
+  steelman_debate_expert: "bg-amber-700",
+  minimum_experiment_designer: "bg-emerald-700",
+  cross_domain_innovation_advisor: "bg-fuchsia-700",
   business: "bg-fuchsia-700",
   supply_market: "bg-lime-700",
   user: "bg-[var(--foreground)]",

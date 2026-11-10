@@ -235,21 +235,44 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
   const [adding, setAdding] = useState(false)
   const [overrideDraft, setOverrideDraft] = useState<Record<string, string>>({})
   const [fallback, setFallback] = useState("fail")
+  // V6.8 复盘：读取失败时必须在弹层内显式报错，不能只弹 toast 后留一屏"（空）"，
+  // 否则"读取失败"会被用户看成"角色库是空的/页面空白"。
+  const [loadError, setLoadError] = useState("")
 
   const load = async () => {
     try {
       const [roleList, prefs] = await Promise.all([api.listRoles(), api.getPreferences()])
       setRoles(roleList)
+      setLoadError("")
       setFallback(prefs.override_fallback || "fail")
       const next: Record<string, string> = {}
       for (const role of roleList) next[role.id] = role.model_override || ""
       setOverrideDraft(next)
     } catch (error) {
+      setLoadError(String(error))
       notify(`读取角色失败：${String(error)}`, "error")
     }
   }
 
   useEffect(() => { if (isOpen) void load() }, [isOpen])
+
+  const groups = useMemo(() => ({
+    process: roles.filter(role => role.kind === "process"),
+    domain: roles.filter(role => role.kind === "domain"),
+    thinking: roles.filter(role => role.kind === "thinking_expert"),
+    // V6.8 复盘：毛选方法论 / 历史抉择两个镜鉴角色是 kind='lens'，
+    // 之前被分组过滤整组丢弃，用户在角色库里看不到它们。
+    lens: roles.filter(role => role.kind === "lens"),
+    custom: roles.filter(role => role.kind === "custom"),
+  }), [roles])
+
+  const GROUP_LABEL: Record<string, string> = {
+    process: "流程角色（始终参与）",
+    domain: "领域专家（默认关闭）",
+    thinking: "思维与决策专家（按需参与）",
+    lens: "镜鉴角色（由「专家 + 双镜鉴复议」/「双镜鉴独立决策」模式启用；标准模式不调用）",
+    custom: "自定义角色",
+  }
 
   if (!isOpen) return null
 
@@ -270,6 +293,17 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
       await api.saveRole({ id: role.id, model_override: value })
       await load()
       notify(value ? `${role.name} 将固定使用 ${value}（不可用时按回退策略处理）` : `${role.name} 已恢复自动免费队列`, "ok")
+    } catch (error) {
+      notify(String(error), "error")
+    } finally { setBusy(false) }
+  }
+
+  const saveDispatchMode = async (role: Role, dispatchMode: "AUTO" | "MANUAL") => {
+    setBusy(true)
+    try {
+      await api.saveRole({ id: role.id, dispatch_mode: dispatchMode })
+      await load()
+      notify(dispatchMode === "AUTO" ? `${role.name} 可由本地规则按需调度` : `${role.name} 仅在你邀请后加入下一轮讨论`, "ok")
     } catch (error) {
       notify(String(error), "error")
     } finally { setBusy(false) }
@@ -307,12 +341,6 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
     } finally { setBusy(false) }
   }
 
-  const groups = useMemo(() => ({
-    process: roles.filter(role => role.kind === "process"),
-    domain: roles.filter(role => role.kind === "domain"),
-    custom: roles.filter(role => role.kind === "custom"),
-  }), [roles])
-
   return (
     <Overlay onClose={onClose} wide>
       <div className="cv-modal-head">
@@ -325,9 +353,18 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
         <button className="cv-btn cv-btn-ghost" onClick={onClose}><X className="h-3.5 w-3.5" /></button>
       </div>
       <div className="cv-modal-body space-y-3">
-        {(["process", "domain", "custom"] as const).map(key => (
+        {loadError && (
+          <div className="rounded-lg border px-2 py-1.5" style={{ borderColor: "color-mix(in oklab, var(--destructive) 40%, var(--border))" }}>
+            <p className="flex items-center gap-1.5 text-[11px] font-medium" style={{ color: "var(--destructive)" }}>
+              <AlertTriangle className="h-3 w-3 shrink-0" /> 角色库读取失败
+            </p>
+            <p className="mt-0.5 text-[10.5px] leading-relaxed text-muted-foreground">{loadError}</p>
+            <button className="cv-btn cv-btn-ghost mt-1" disabled={busy} onClick={() => void load()}>重试</button>
+          </div>
+        )}
+        {(["process", "domain", "thinking", "lens", "custom"] as const).map(key => (
           <div key={key}>
-            <p className="cv-label">{key === "process" ? "流程角色（始终参与）" : key === "domain" ? "领域专家（默认关闭）" : "自定义角色"}</p>
+            <p className="cv-label">{GROUP_LABEL[key]}</p>
             <div className="space-y-1">
               {groups[key].map(role => (
                 <div key={role.id} className="rounded-lg border border-border/60 bg-secondary/20 px-2 py-1.5">
@@ -338,6 +375,7 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
                         <span className="cv-chip ml-1.5">{role.phases || "按需"}</span>
                         {role.builtin === 1 && <span className="cv-chip ml-1">内置</span>}
                         {role.model_override && <span className="cv-chip ml-1">固定 {role.model_override}</span>}
+                        {role.kind === "thinking_expert" && <span className="cv-chip ml-1">{role.dispatch_mode === "MANUAL" ? "仅手动邀请" : "智能调度"}</span>}
                       </p>
                       <p className="mt-0.5 text-[10px] leading-relaxed text-muted-foreground">{role.duty}</p>
                     </div>
@@ -366,6 +404,16 @@ export function RolesDialog({ open: isOpen, onClose, notify }: { open: boolean; 
                       <p className="text-[10px] leading-relaxed text-muted-foreground">
                         固定后该角色的每次调用都直连指定免费模型；不可用时按下方回退策略处理，不会无提示换模型。
                       </p>
+                      {role.kind === "thinking_expert" && (
+                        <label className="flex items-center gap-2 text-[10.5px] text-muted-foreground">
+                          调用方式
+                          <select className="cv-input flex-1" disabled={busy} value={role.dispatch_mode || "AUTO"}
+                            onChange={event => void saveDispatchMode(role, event.target.value as "AUTO" | "MANUAL")}>
+                            <option value="AUTO">智能调度（有增量价值才入场）</option>
+                            <option value="MANUAL">仅手动邀请</option>
+                          </select>
+                        </label>
+                      )}
                     </div>
                   )}
                 </div>

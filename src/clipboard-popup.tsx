@@ -328,7 +328,7 @@ function ItemRow({
         {formatTime(item.timestamp)}
       </span>
       {item.source === "clip" && item.type !== "image" && <button type="button" disabled={creating} onClick={event => { event.stopPropagation(); onCreate() }} style={{ fontSize: 10, color: palette.textStrong, background: palette.badge, border: 0, borderRadius: 5, padding: "3px 5px", cursor: "pointer" }}>{creating ? "创建中" : created ? "查看待办" : "创建待办"}</button>}
-      {item.source === "clip" && item.type !== "image" && onAi && <button type="button" title="用这条文字生成三个回复版本" onClick={event => { event.stopPropagation(); onAi() }} style={{ fontSize: 10, color: palette.textStrong, background: palette.badge, border: 0, borderRadius: 5, padding: "3px 5px", cursor: "pointer" }}>AI 回复</button>}
+      {item.source === "clip" && item.type !== "image" && onAi && <button type="button" title="回复对方并查看处理建议" onClick={event => { event.stopPropagation(); onAi() }} style={{ fontSize: 10, color: palette.textStrong, background: palette.badge, border: 0, borderRadius: 5, padding: "3px 5px", cursor: "pointer" }}>回复对方</button>}
       {item.source === "clip" && item.type !== "image" && <button type="button" onClick={event => { event.stopPropagation(); onEdit() }} style={{ fontSize: 10, color: palette.subtle, background: "transparent", border: 0, cursor: "pointer" }}>编辑</button>}
     </div>
   )
@@ -553,7 +553,7 @@ export default function ClipboardPopup() {
             onCreate={() => { if (createdIds.has(item.id)) void handleView(item).catch(error => setCreateMessage(`查看失败：${String(error)}`)); else void handleCreate(item) }}
             onAi={aiEntryEnabled && item.type !== "image" ? () => {
               if (!item.clip) return
-              void invoke("open_ai_reply_window", { text: item.clip.content, source: "clipboard", noteId: null, action: null })
+              void invoke("open_ai_reply_window", { text: item.clip.content, source: "clipboard", noteId: null, action: "clipboard_incoming", noteSnapshot: null })
                 .catch(error => setCreateMessage(`打开 AI 回复失败：${String(error)}`))
             } : undefined}
             onEdit={() => {

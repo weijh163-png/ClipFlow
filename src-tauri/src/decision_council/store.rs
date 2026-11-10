@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 /// V4（2026-10-26）：双镜鉴、开源 Skill 注册表、无阻断输出留痕、决策模式。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 pub fn db_path() -> PathBuf {
     crate::ai_db::app_data_dir().join("decision_council.db")
@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS dc_roles (
   enabled INTEGER NOT NULL DEFAULT 1,
   system_prompt TEXT NOT NULL,
   prompt_version TEXT NOT NULL,
+  dispatch_mode TEXT NOT NULL DEFAULT 'AUTO',
   model_override TEXT,
   schema_version TEXT NOT NULL,
   builtin INTEGER NOT NULL DEFAULT 1,
@@ -257,6 +258,42 @@ CREATE TABLE IF NOT EXISTS dc_reports (
 );
 CREATE INDEX IF NOT EXISTS ix_report_session ON dc_reports(session_id, version);
 
+-- V7.2: one topic can have several bounded discussion runs. Existing reports and
+-- messages remain valid without a run id (the initial meeting is legacy run 1).
+CREATE TABLE IF NOT EXISTS dc_discussion_runs (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  rounds INTEGER NOT NULL,
+  input_context TEXT NOT NULL,
+  source_report_id TEXT NOT NULL,
+  source_version INTEGER NOT NULL,
+  output_report_id TEXT,
+  output_version INTEGER,
+  error TEXT,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_discussion_session ON dc_discussion_runs(session_id, started_at);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_discussion_one_active ON dc_discussion_runs(session_id) WHERE status='RUNNING';
+CREATE TABLE IF NOT EXISTS dc_discussion_participants (
+  session_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  joined_at INTEGER NOT NULL,
+  left_at INTEGER,
+  PRIMARY KEY(session_id,role_id)
+);
+CREATE TABLE IF NOT EXISTS dc_discussion_run_participants (
+  run_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  last_error TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(run_id,role_id)
+);
+
 CREATE TABLE IF NOT EXISTS dc_approvals (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -358,6 +395,23 @@ CREATE TABLE IF NOT EXISTS dc_eval_results (
     if has_roster == 0 {
         conn.execute("ALTER TABLE dc_sessions ADD COLUMN model_roster TEXT", [])
             .map_err(|e| format!("新增模型名单列失败：{e}"))?;
+    }
+
+    // V7.4：角色的启用状态与调用方式分离。AUTO 表示可由本地规则选择，
+    // MANUAL 只在用户临时邀请时参加；旧库平滑默认为 AUTO。
+    let has_dispatch_mode: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('dc_roles') WHERE name='dispatch_mode'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_dispatch_mode == 0 {
+        conn.execute(
+            "ALTER TABLE dc_roles ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'AUTO'",
+            [],
+        )
+        .map_err(|e| format!("新增角色调用方式列失败：{e}"))?;
     }
 
     let current: Option<String> = conn

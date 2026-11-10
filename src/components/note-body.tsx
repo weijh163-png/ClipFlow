@@ -7,8 +7,9 @@ import { Bold, Heading2, Image as ImageIcon, Italic, List, ListChecks, ListOrder
 import { NoteBatchDialog, type BatchPayload, type BatchResult } from "@/components/note-batch-dialog"
 import { createNoteTask, errorText, loadNoteTaskLinks, openNoteTask } from "@/lib/note-todo"
 import type { NoteTaskLink } from "@/lib/notes"
+import { noteTextOnly } from "@/lib/note-title"
 import {
-  buildNoteMenu, menuStateFor, rangeTaskIds, selectedTaskBlocks,
+  buildNoteMenu, clampNoteMenu, menuStateFor, rangeTaskIds, selectedTaskBlocks,
   type NoteMenuAction, type NoteMenuState,
 } from "@/lib/note-menu"
 import {
@@ -18,7 +19,7 @@ import {
 
 type FocusTarget = { id: string; caret: number | "end" }
 
-interface MenuState { blockId: string; x: number; y: number; image: boolean; state: NoteMenuState }
+interface MenuState { blockId: string; x: number; y: number; image: boolean; state: NoteMenuState; selectedText: string }
 
 /**
  * 便签正文编辑区。
@@ -60,6 +61,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   const historyRef = useRef<string[]>([])
   const futureRef = useRef<string[]>([])
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const menuReturnFocus = useRef<HTMLElement | null>(null)
 
   // 外部改动（AI 采用、另一窗口编辑、撤销恢复）才重新解析；自身输入不回灌。
   useEffect(() => {
@@ -154,7 +156,13 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       if (menuRef.current?.contains(event.target as Node)) return
       setMenu(null)
     }
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setMenu(null) }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      setMenu(null)
+      if (menuReturnFocus.current?.isConnected && menuReturnFocus.current !== document.body) menuReturnFocus.current.focus()
+      else if (!menu.image) startEdit(menu.blockId, "end")
+    }
     window.addEventListener("mousedown", onPointer)
     window.addEventListener("keydown", onKey)
     return () => { window.removeEventListener("mousedown", onPointer); window.removeEventListener("keydown", onKey) }
@@ -193,7 +201,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   }
 
   const updateText = (id: string, text: string) => {
-    commit(blocksRef.current.map(block => block.id === id ? { ...block, text } : block))
+    commit(blocksRef.current.map(block => block.id === id ? { ...block, kind: block.kind === "blank" && text ? "paragraph" : block.kind, text } : block))
   }
 
   const toggleTask = (block: NoteBlock) => {
@@ -488,6 +496,10 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     event.preventDefault()
     const state = menuStateFor(blocksRef.current, selectedRef.current, block.id)
     const image = block.kind === "image"
+    const input = editingIdRef.current ? inputFor(editingIdRef.current) : null
+    const selectedText = input && input.selectionEnd > input.selectionStart ? input.value.slice(input.selectionStart, input.selectionEnd) : ""
+    menuReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setAiOpen(false)
     // 首帧贴鼠标；边界修正在下方 useLayoutEffect 里按菜单真实尺寸完成（估算不准是显示不全的根因）。
     setMenu({
       blockId: block.id,
@@ -495,6 +507,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       y: event.clientY,
       image,
       state,
+      selectedText,
     })
     if (!image) void refreshLinks()
   }
@@ -507,14 +520,14 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     const element = menuRef.current
     if (!element) return
     const rect = element.getBoundingClientRect()
-    const margin = 4
-    const maxWidth = window.innerWidth - margin * 2
-    const width = Math.min(rect.width, maxWidth)
-    const x = Math.max(margin, Math.min(menu.x, window.innerWidth - width - margin))
-    const height = Math.min(rect.height, window.innerHeight - margin * 2)
-    const y = Math.max(margin, Math.min(menu.y, window.innerHeight - height - margin))
+    const { x, y } = clampNoteMenu(menu.x, menu.y, rect.width, rect.height, window.innerWidth, window.innerHeight)
     if (x !== menu.x || y !== menu.y) setMenu(previous => previous ? { ...previous, x, y } : previous)
   }, [menu, aiOpen])
+
+  useEffect(() => {
+    if (!menu) return
+    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true })
+  }, [menu?.blockId])
 
   const openBatch = () => {
     const tasks = selectedTaskBlocks(blocksRef.current, selectedRef.current)
@@ -585,14 +598,15 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   /** 便签右键 AI：有选区时只发选区，否则发送整篇正文；不改写便签。 */
   const runNoteAi = (action: "note_key_points" | "note_actions", block: NoteBlock | null) => {
     const element = editingIdRef.current ? inputFor(editingIdRef.current) : null
-    const picked = element && element.selectionEnd > element.selectionStart
+    const picked = menu?.selectedText || (element && element.selectionEnd > element.selectionStart
       ? element.value.slice(element.selectionStart, element.selectionEnd)
-      : ""
-    const scoped = picked.trim() || (block && block.kind !== "image" ? serializedRef.current.trim() : "")
+      : "")
+    const fullSource = serializedRef.current
+    const scoped = noteTextOnly(picked.trim() || (block && block.kind !== "image" ? fullSource : ""))
     if (!scoped) { setMenu(null); onError("当前便签没有可处理的文字"); return }
     setMenu(null)
     void ensureSaved().then(() => invoke("open_ai_reply_window", {
-      text: scoped, source: "note", noteId, action,
+      text: scoped, source: "note", noteId, action, noteSnapshot: fullSource,
     })).catch(error => onError(errorText(error)))
   }
 
@@ -682,7 +696,8 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
                 onKeyDown={event => onKeyDown(event, block, index)}
                 onPaste={event => void onPaste(event, index)}
                 onFocus={event => { if (activeInputRef) activeInputRef.current = event.currentTarget }}
-                onBlur={() => {
+                onBlur={event => {
+                  if (event.relatedTarget && menuRef.current?.contains(event.relatedTarget as Node)) return
                   if (activeInputRef) activeInputRef.current = null
                   setEditingId(current => current === block.id ? null : current)
                 }} />
@@ -694,7 +709,20 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       {notice.taskId && <button type="button" className="note-notice-action" onClick={() => void openNoteTask(notice.taskId as string)}>查看</button>}
       <button type="button" className="note-notice-close" aria-label="关闭提示" onClick={() => setNotice(null)}><X className="h-3 w-3" /></button>
     </div>}
-    {menu && menuBlock && <div ref={menuRef} className="note-menu" role="menu"
+    {menu && menuBlock && <div ref={menuRef} className="note-menu" role="menu" onKeyDown={event => {
+      const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
+      const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) && buttons.length) {
+        event.preventDefault()
+        const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+          : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length
+        buttons[next].focus()
+      }
+      if (event.key === "ArrowRight" && document.activeElement?.getAttribute("aria-haspopup") === "menu") {
+        event.preventDefault(); setAiOpen(true)
+      }
+      if (event.key === "ArrowLeft" && aiOpen) { event.preventDefault(); setAiOpen(false) }
+    }}
       style={{
         left: menu.x, top: menu.y,
         ["--note-menu-bg" as string]: menuTheme?.paper,

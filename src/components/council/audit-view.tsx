@@ -55,7 +55,7 @@ function LensRunPanel({ sessionId }: { sessionId: string }) {
           {runs.map(run => {
             const meta = LENS_STATE_LABEL[run.parse_state] || { label: run.parse_state, tone: "" }
             let skills: string[] = []
-            try { skills = JSON.parse(run.skill_ids || "[]") } catch { /* 旧数据无清单 */ }
+            try { skills = Array.isArray(run.skill_ids) ? run.skill_ids : JSON.parse(run.skill_ids || "[]") } catch { /* 旧数据无清单 */ }
             return (
               <div key={run.id} className="rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-2">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -70,6 +70,19 @@ function LensRunPanel({ sessionId }: { sessionId: string }) {
                     {run.raw_reply}
                   </pre>
                 )}
+                {run.parsed && run.parsed !== "null" && (
+                  <details className="mt-1 text-[10px]">
+                    <summary className="cursor-pointer text-muted-foreground">查看解析后的结构</summary>
+                    <pre className="cv-mono mt-1 max-h-56 overflow-auto whitespace-pre-wrap rounded-md bg-secondary/40 p-2">{run.parsed}</pre>
+                  </details>
+                )}
+                {run.prompt_snapshot && (
+                  <details className="mt-1 text-[10px]">
+                    <summary className="cursor-pointer text-muted-foreground">查看本次提示词</summary>
+                    <pre className="cv-mono mt-1 max-h-56 overflow-auto whitespace-pre-wrap rounded-md bg-secondary/40 p-2">{run.prompt_snapshot}</pre>
+                  </details>
+                )}
+                {run.error && <p className="mt-1 text-[10px] text-rose-700">调用失败：{run.error}</p>}
               </div>
             )
           })}
@@ -77,6 +90,36 @@ function LensRunPanel({ sessionId }: { sessionId: string }) {
       )}
     </div>
   )
+}
+
+function SkillSourcePanel({ sessionId }: { sessionId: string }) {
+  const [open, setOpen] = useState(false)
+  const [items, setItems] = useState<any[] | null>(null)
+  const [used, setUsed] = useState<string[]>([])
+  const toggle = async () => {
+    if (!open && items === null) {
+      try {
+        const [sources, result] = await Promise.all([api.skillSources(), api.lensRuns(sessionId)])
+        const ids = new Set<string>()
+        for (const run of result.runs || []) {
+          try { for (const id of Array.isArray(run.skill_ids) ? run.skill_ids : JSON.parse(run.skill_ids || "[]")) ids.add(id) } catch { /* 旧记录无 Skill 清单 */ }
+        }
+        setUsed([...ids])
+        setItems(sources.items || [])
+      } catch { setItems([]) }
+    }
+    setOpen(value => !value)
+  }
+  return <div className="cv-card"><div className="flex items-center justify-between"><div className="cv-h mb-0"><BookLock className="h-3 w-3" /> Skill 来源与版本</div>
+    <button className="cv-btn cv-btn-ghost" onClick={toggle}>{open ? "收起" : "展开"}</button></div>
+    {open && <div className="mt-2 space-y-2">{items === null ? <p className="cv-sub">读取中…</p> : used.length === 0
+      ? <p className="cv-sub cv-muted">本场暂无已加载的双镜鉴 Skill。</p>
+      : used.map(id => { const source = items.find(item => item.skill_id === id)
+        return <div className="rounded-lg border border-border/60 p-2" key={id}><strong>{source?.display_name || id}</strong>
+          <p className="cv-sub">{id} · {source?.version || "版本未登记"} · {source?.license || "许可证未登记"}</p>
+          {source && <p className="cv-mono mt-1 break-all text-[10px] text-muted-foreground">{source.repo} @ {source.commit_sha}</p>}
+        </div> })}</div>}
+  </div>
 }
 
 export function AuditView({ bundle }: { bundle: Bundle }) {
@@ -211,6 +254,7 @@ export function AuditView({ bundle }: { bundle: Bundle }) {
       </div>
 
       <LensRunPanel sessionId={bundle.session.id} />
+      <SkillSourcePanel sessionId={bundle.session.id} />
 
       {bundle.role_snapshot && (
         <div className="cv-card">

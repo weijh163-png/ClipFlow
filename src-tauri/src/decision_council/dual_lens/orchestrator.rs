@@ -15,8 +15,8 @@
 use serde_json::{json, Value};
 
 use super::modes::{self, LensRun, Round};
-use crate::decision_council::engine::Sink;
-use crate::decision_council::lenient::{self, Outcome};
+use crate::decision_council::engine::{Runtime, Sink};
+use crate::decision_council::lenient;
 use crate::decision_council::skill_adapter::registry::{ROLE_HISTORY, ROLE_MAO};
 use crate::decision_council::skill_adapter::{self, PreparedContext};
 use crate::deepseek_client::AIConfig;
@@ -28,6 +28,9 @@ pub struct LensOutput {
     pub round: String,
     /// 给人看的文本（结构化时是紧凑 JSON，散文时是原文）。
     pub text: String,
+    pub raw_reply: String,
+    pub model: String,
+    pub prompt_snapshot: String,
     pub parsed: Value,
     /// STRUCTURED / REPAIRED / PROSE_KEPT / EMPTY / FAILED
     pub parse_state: String,
@@ -63,6 +66,20 @@ fn stage_issue(issue: &str, extra: &str) -> String {
         issue.to_string()
     } else {
         format!("{issue}\n\n{extra}")
+    }
+}
+
+fn completed_output(role: &str, round: &str, ctx: &PreparedContext, user: &str, raw: String, model: String) -> LensOutput {
+    let outcome = lenient::parse_lenient(&raw);
+    LensOutput {
+        role: role.to_string(), round: round.to_string(), text: outcome.display_text(),
+        raw_reply: raw, model,
+        prompt_snapshot: format!("【系统提示】\n{}\n\n【本轮输入】\n{}",
+            crate::decision_council::prompt::with_plain_language_rule(&ctx.system), user),
+        parsed: outcome.as_value().cloned().unwrap_or(Value::Null),
+        parse_state: outcome.state().to_string(),
+        skills: ctx.skills.iter().map(|m| m.skill_id.clone()).collect(),
+        routed_by_model: ctx.routed_by_model, error: None,
     }
 }
 
@@ -145,11 +162,16 @@ pub fn synthesis_prompt(issue: &str, mao: &str, hist: &str, expert: Option<&Valu
          2. 不一致的地方，**以现实证据和可执行约束为准**，并把分歧如实写出来；\n\
          3. 历史类比和方法论都不能凌驾于已经核实的现实事实；\n\
          4. 没有新增有效信息时，可以维持原专家方案，但要写明「维持」的理由。\n\n\
-         输出要求（这一段会直接放在报告第一屏）：\n\
-         先用一段连贯的话说清楚：现在建议怎么做、为什么这样建议、最主要的风险是什么、\
-         下一步应该做什么。不要罗列小标题，不要堆术语。\n\n\
-         然后用「分歧与保留」四个字起头，单独写一段说明两个视角的分歧在哪里、\
-         哪些历史或方法意见没有被采纳、为什么。",
+         输出一个 JSON 对象，字段为 title、summary、why_this、steps、action_flow、\
+         warning_thresholds、unverified、dissent、keep_original（布尔值）、change_reason。\
+         若确无实质改进，keep_original 设为 true，并明确写出保留原方案的理由。\
+         summary 用一段连贯的话说清楚：\
+         现在建议怎么做、为什么这样建议、最主要的风险是什么、下一步应该做什么。\
+         dissent 写清两个视角的分歧与保留，不要堆术语。\n\
+         steps 中每项写 action、owner、checkpoint。action_flow 使用\
+         nodes（id、title、type、action、prerequisite、outcome、checkpoint、risk、\
+         stop_condition、evidence）和 edges（from、to、condition）。\
+         只有真实建议里出现的条件才画分支；没有足够信息时返回空数组，绝不编造。",
         issue = issue,
         mao = mao,
         hist = hist,
@@ -168,26 +190,15 @@ async fn ask_lens(
     system: &str,
     user: &str,
     max_tokens: u32,
-) -> Result<String, String> {
-    let (value, raw) = crate::decision_council::engine::ask_for_lens(
+) -> Result<(String, String), String> {
+    let (_value, model, raw) = crate::decision_council::engine::ask_for_lens(
         sink, config, session_id, "LENS", role, system, user, max_tokens,
     )
     .await?;
-    // 优先用引擎给的规范化文本；拿不到就用原始回复。
-    let text = match &value {
-        Value::String(s) if !s.trim().is_empty() => s.clone(),
-        Value::Object(m) => m
-            .get("text")
-            .or_else(|| m.get("content"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(&raw)
-            .to_string(),
-        _ => raw.clone(),
-    };
-    if text.trim().is_empty() {
+    if raw.trim().is_empty() {
         return Err("模型没有返回任何内容".to_string());
     }
-    Ok(text)
+    Ok((raw, model))
 }
 
 /// 准备某个角色：先让模型路由选方法，再组装系统提示词。
@@ -206,14 +217,35 @@ async fn prepare_role(
         let cands = skill_adapter::mao_candidates(issue, 6);
         let rp = skill_adapter::mao_route_prompt(issue, &cands);
         // 路由用的系统提示词保持极短：它只是个分类任务，不需要角色人设。
+        let route_system = "你是一个方法选择助手，只输出 JSON 数组，不解释。";
         match ask_lens(
             sink, config, session_id, role,
-            "你是一个方法选择助手，只输出 JSON 数组，不解释。", &rp, 300,
+            route_system, &rp, 300,
         )
         .await
         {
-            Ok(t) => model_pick = Some(t),
-            Err(_) => model_pick = None, // 静默降级，不阻断
+            Ok((t, model)) => {
+                let parsed = lenient::parse_lenient(&t);
+                persist_output(session_id, mode, &LensOutput {
+                    role: role.to_string(), round: "方法路由".to_string(),
+                    text: parsed.display_text(), raw_reply: t.clone(), model,
+                    prompt_snapshot: format!("【系统提示】\n{}\n\n【本轮输入】\n{rp}", crate::decision_council::prompt::with_plain_language_rule(route_system)),
+                    parsed: parsed.as_value().cloned().unwrap_or(Value::Null),
+                    parse_state: parsed.state().to_string(), skills: Vec::new(),
+                    routed_by_model: true, error: None,
+                });
+                model_pick = Some(t);
+            }
+            Err(error) => {
+                persist_output(session_id, mode, &LensOutput {
+                    role: role.to_string(), round: "方法路由".to_string(),
+                    text: String::new(), raw_reply: String::new(), model: String::new(),
+                    prompt_snapshot: format!("【系统提示】\n{}\n\n【本轮输入】\n{rp}", crate::decision_council::prompt::with_plain_language_rule(route_system)),
+                    parsed: Value::Null, parse_state: "FAILED".to_string(),
+                    skills: Vec::new(), routed_by_model: false, error: Some(error),
+                });
+                model_pick = None; // 路由失败不阻断分析
+            }
         }
     }
     skill_adapter::prepare(role, issue, &modes::lens_constraint(mode, role), model_pick.as_deref())
@@ -230,35 +262,106 @@ async fn run_one(
     round: Round,
     extra_user: &str,
     max_tokens: u32,
-) -> LensOutput {
+    control: Option<&Runtime>,
+) -> Result<LensOutput, String> {
     let ctx = prepare_role(sink, config, session_id, role, issue, mode).await;
-    let user = stage_issue(issue, extra_user);
+    checkpoint(control, sink, session_id).await?;
+    let user = if round == Round::Independent {
+        extra_user.to_string()
+    } else {
+        stage_issue(issue, extra_user)
+    };
     let state_label = round.label().to_string();
 
-    match ask_lens(sink, config, session_id, role, &ctx.system, &user, max_tokens).await {
-        Ok(text) => {
-            let outcome = lenient::parse_lenient(&text);
-            LensOutput {
-                role: role.to_string(),
-                round: state_label,
-                text: outcome.display_text(),
-                parsed: outcome.as_value().cloned().unwrap_or(Value::Null),
-                parse_state: outcome.state().to_string(),
-                skills: ctx.skills.iter().map(|m| m.skill_id.clone()).collect(),
-                routed_by_model: ctx.routed_by_model,
-                error: None,
-            }
+    let output = match ask_lens(sink, config, session_id, role, &ctx.system, &user, max_tokens).await {
+        Ok((text, model)) => {
+            completed_output(role, &state_label, &ctx, &user, text, model)
         }
         Err(e) => LensOutput {
             role: role.to_string(),
             round: state_label,
             text: String::new(),
+            raw_reply: String::new(),
+            model: String::new(),
+            prompt_snapshot: format!("【系统提示】\n{}\n\n【本轮输入】\n{}", crate::decision_council::prompt::with_plain_language_rule(&ctx.system), user),
             parsed: Value::Null,
             parse_state: "FAILED".to_string(),
             skills: ctx.skills.iter().map(|m| m.skill_id.clone()).collect(),
             routed_by_model: ctx.routed_by_model,
             error: Some(e),
         },
+    };
+    persist_output(session_id, mode, &output);
+    Ok(output)
+}
+
+fn persist_output(session_id: &str, mode: &str, output: &LensOutput) {
+    if let Ok(conn) = crate::decision_council::store::open() {
+        persist_output_in(&conn, session_id, mode, output);
+    }
+}
+
+fn persist_output_in(conn: &rusqlite::Connection, session_id: &str, mode: &str, output: &LensOutput) {
+    let run = LensRun {
+        id: crate::decision_council::store::uid("lens"),
+        session_id: session_id.to_string(),
+        mode: mode.to_string(),
+        round: output.round.clone(),
+        role_id: output.role.clone(),
+        skill_ids: output.skills.clone(),
+        prompt_snapshot: output.prompt_snapshot.clone(),
+        raw_reply: output.raw_reply.clone(),
+        parse_state: output.parse_state.clone(),
+        parsed: output.parsed.clone(),
+        routed_by_model: output.routed_by_model,
+        created_at: crate::decision_council::store::now(),
+    };
+    if super::store::save_lens_run(conn, &run).is_ok() {
+        if let Some(error) = &output.error {
+            let _ = conn.execute("UPDATE dc_lens_run SET error=?1 WHERE id=?2",
+                rusqlite::params![error, run.id]);
+        }
+        // 审计记录保留原文；讨论流只显示这一轮给用户看的内容。
+        // 方法路由是内部步骤，不作为专家发言显示。
+        let stage = match output.round.as_str() {
+            "独立初稿" => Some(("INDEPENDENT_PROPOSALS", "proposal")),
+            "交叉质询" => Some(("TARGETED_CHALLENGE", "challenge")),
+            "定向修订" => Some(("REVISE", "revision")),
+            "综合决策" => Some(("SYNTHESIZE", "synthesis")),
+            _ => None,
+        };
+        if let Some((phase, kind)) = stage {
+            let discussion_run: Option<String> = conn.query_row(
+                "SELECT id FROM dc_discussion_runs WHERE session_id=?1 AND status='RUNNING' ORDER BY started_at DESC LIMIT 1",
+                [session_id], |row| row.get(0),
+            ).ok();
+            let reply_to_message_id: Option<String> = if output.round == "交叉质询" || output.round == "定向修订" {
+                let peer = if output.role == ROLE_MAO { ROLE_HISTORY } else { ROLE_MAO };
+                conn.query_row("SELECT id FROM dc_messages WHERE session_id=?1 AND role_id=?2 ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![session_id, peer], |row| row.get(0)).ok()
+            } else { None };
+            let role_name = match output.role.as_str() {
+                ROLE_MAO => "实践与战略决策顾问",
+                ROLE_HISTORY => "历史抉择镜鉴",
+                "chair" => "议长",
+                _ => output.role.as_str(),
+            };
+            let content = if output.usable() {
+                if output.raw_reply.trim().is_empty() { output.text.clone() } else { output.raw_reply.clone() }
+            } else {
+                format!("本轮未形成可用回复：{}", output.error.as_deref().unwrap_or("模型未返回内容"))
+            };
+            let _ = crate::decision_council::engine::add_message(
+                conn, session_id, &output.role, role_name, phase,
+                if output.usable() { kind } else { "error" }, &content, &output.model,
+                json!({"lens_run_id": run.id, "lens_round": output.round,
+                    "run_id": discussion_run, "reply_to_message_id": reply_to_message_id,
+                    "parse_state": output.parse_state, "mode": mode,
+                    "reply_to_role": if output.round == "交叉质询" || output.round == "定向修订" {
+                        if output.role == ROLE_MAO { ROLE_HISTORY } else { ROLE_MAO }
+                    } else { "" }}),
+            );
+        }
     }
 }
 
@@ -274,17 +377,20 @@ pub async fn run_dual_lens(
     issue: &str,
     mode: &str,
     expert: Option<&Value>,
-) -> DualLensResult {
+    control: Option<&Runtime>,
+) -> Result<DualLensResult, String> {
     let mode = modes::normalize(mode);
     let mut rounds: Vec<LensOutput> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
 
     // ── 第一轮：完全独立 ──
     // 两个角色的调用互不传入对方内容，这就是「独立」的物理保证。
+    checkpoint(control, sink, session_id).await?;
     let mao_r1 = run_one(sink, config, session_id, ROLE_MAO, issue, mode, Round::Independent,
-        &independent_prompt(issue, expert), 2200).await;
+        &independent_prompt(issue, expert), 2200, control).await?;
+    checkpoint(control, sink, session_id).await?;
     let hist_r1 = run_one(sink, config, session_id, ROLE_HISTORY, issue, mode, Round::Independent,
-        &independent_prompt(issue, expert), 2200).await;
+        &independent_prompt(issue, expert), 2200, control).await?;
 
     let mao_side = mao_r1.clone();
     let hist_side = hist_r1.clone();
@@ -299,8 +405,9 @@ pub async fn run_dual_lens(
     // ── 第二轮：交叉质询 ──
     // 只有对方第一轮有可用成果时才质询；否则跳过，不制造空转。
     let mao_challenge = if hist_side.usable() {
+        checkpoint(control, sink, session_id).await?;
         let p = challenge_prompt(ROLE_HISTORY, &hist_side.text);
-        let o = run_one(sink, config, session_id, ROLE_MAO, issue, mode, Round::CrossChallenge, &p, 1500).await;
+        let o = run_one(sink, config, session_id, ROLE_MAO, issue, mode, Round::CrossChallenge, &p, 1500, control).await?;
         if let Some(e) = &o.error {
             failures.push(format!("毛选质询失败：{e}"));
         }
@@ -310,8 +417,9 @@ pub async fn run_dual_lens(
         None
     };
     let hist_challenge = if mao_side.usable() {
+        checkpoint(control, sink, session_id).await?;
         let p = challenge_prompt(ROLE_MAO, &mao_side.text);
-        let o = run_one(sink, config, session_id, ROLE_HISTORY, issue, mode, Round::CrossChallenge, &p, 1500).await;
+        let o = run_one(sink, config, session_id, ROLE_HISTORY, issue, mode, Round::CrossChallenge, &p, 1500, control).await?;
         if let Some(e) = &o.error {
             failures.push(format!("历史质询失败：{e}"));
         }
@@ -325,15 +433,17 @@ pub async fn run_dual_lens(
     // 把针对自己的质疑回传，让角色自己决定接受还是坚持。
     let mao_r3 = match &hist_challenge {
         Some(c) if c.usable() => {
+            checkpoint(control, sink, session_id).await?;
             let p = revision_prompt(&mao_side.text, &c.text);
-            Some(run_one(sink, config, session_id, ROLE_MAO, issue, mode, Round::Revision, &p, 2000).await)
+            Some(run_one(sink, config, session_id, ROLE_MAO, issue, mode, Round::Revision, &p, 2000, control).await?)
         }
         _ => None,
     };
     let hist_r3 = match &mao_challenge {
         Some(c) if c.usable() => {
+            checkpoint(control, sink, session_id).await?;
             let p = revision_prompt(&hist_side.text, &c.text);
-            Some(run_one(sink, config, session_id, ROLE_HISTORY, issue, mode, Round::Revision, &p, 2000).await)
+            Some(run_one(sink, config, session_id, ROLE_HISTORY, issue, mode, Round::Revision, &p, 2000, control).await?)
         }
         _ => None,
     };
@@ -354,62 +464,61 @@ pub async fn run_dual_lens(
 
     // ── 第四轮：综合决策 ──
     let syn_prompt = synthesis_prompt(issue, &mao_final_text, &hist_final_text, expert);
-    let synthesis = match ask_lens(
+    checkpoint(control, sink, session_id).await?;
+    let synthesis_system = "你是本次讨论的议长，负责把两个视角合成一份可执行的建议。\
+          你必须使用自然、连贯、通俗易懂的中文，先说建议怎么做，再解释为什么。";
+    let synthesis_reply = ask_lens(
         sink, config, session_id, "chair",
-        "你是本次讨论的议长，负责把两个视角合成一份可执行的建议。\
-         你必须使用自然、连贯、通俗易懂的中文，先说建议怎么做，再解释为什么。",
+        synthesis_system,
         &syn_prompt, 2500,
-    )
-    .await
-    {
-        Ok(t) => {
-            // 综合结论即使不是 JSON 也必须保留
-            match lenient::parse_lenient(&t) {
-                Outcome::Prose(p) => p,
-                other => other.display_text(),
-            }
+    ).await;
+    let (synthesis, synthesis_raw, synthesis_model, synthesis_state, synthesis_parsed, synthesis_error) = match synthesis_reply {
+        Ok((t, model)) => {
+            let outcome = lenient::parse_lenient(&t);
+            let display = outcome.as_value().and_then(|v| v["summary"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| outcome.display_text());
+            (display, t, model, outcome.state().to_string(),
+                outcome.as_value().cloned().unwrap_or(Value::Null), None)
         }
         Err(e) => {
             failures.push(format!("综合决策失败：{e}"));
             // 兜底：把两个视角的结论原样拼起来，绝不返回空白
-            format!(
+            (format!(
                 "（综合环节未完成，以下是两个视角的原始结论）\n\n毛选方法论视角：\n{}\n\n历史抉择视角：\n{}",
                 mao_final_text, hist_final_text
-            )
+            ), String::new(), String::new(), "FAILED".to_string(), Value::Null, Some(e))
         }
     };
+    let synthesis_output = LensOutput {
+        role: "chair".to_string(),
+        round: Round::Synthesis.label().to_string(),
+        text: synthesis.clone(),
+        raw_reply: synthesis_raw,
+        model: synthesis_model,
+        prompt_snapshot: format!("【系统提示】\n{}\n\n【本轮输入】\n{syn_prompt}", crate::decision_council::prompt::with_plain_language_rule(synthesis_system)),
+        parsed: synthesis_parsed,
+        parse_state: synthesis_state,
+        skills: Vec::new(),
+        routed_by_model: false,
+        error: synthesis_error,
+    };
+    persist_output(session_id, mode, &synthesis_output);
+    rounds.push(synthesis_output);
+    checkpoint(control, sink, session_id).await?;
 
     let partial = !failures.is_empty();
 
     // 落库（Connection 非 Send，放进 blocking 段）
     let session_owned = session_id.to_string();
     let mode_owned = mode.to_string();
-    let runs: Vec<LensRun> = rounds
-        .iter()
-        .map(|o| LensRun {
-            id: crate::decision_council::store::uid("lens"),
-            session_id: session_owned.clone(),
-            mode: mode_owned.clone(),
-            round: o.round.clone(),
-            role_id: o.role.clone(),
-            skill_ids: o.skills.clone(),
-            prompt_snapshot: String::new(),
-            raw_reply: o.text.clone(),
-            parse_state: o.parse_state.clone(),
-            parsed: o.parsed.clone(),
-            routed_by_model: o.routed_by_model,
-            created_at: crate::decision_council::store::now(),
-        })
-        .collect();
     let synthesis_db = synthesis.clone();
     let failures_db: Vec<Value> = failures.iter().map(|f| Value::String(f.clone())).collect();
     let partial_db = partial;
     let _ = tokio::task::spawn_blocking(move || {
         if let Ok(conn) = crate::decision_council::store::open() {
             let _ = super::store::migrate_v4(&conn);
-            for r in &runs {
-                let _ = super::store::save_lens_run(&conn, r);
-            }
             let _ = super::store::save_final_plan(
                 &conn, &session_owned, &mode_owned,
                 &json!({"synthesis": synthesis_db, "failures": failures_db}),
@@ -419,13 +528,20 @@ pub async fn run_dual_lens(
     })
     .await;
 
-    DualLensResult {
+    Ok(DualLensResult {
         mode: mode.to_string(),
         rounds,
         synthesis,
         partial,
         failures,
+    })
+}
+
+async fn checkpoint(control: Option<&Runtime>, sink: &Sink, session_id: &str) -> Result<(), String> {
+    if let Some(rt) = control {
+        crate::decision_council::engine::gate(rt, sink, session_id, "LENS").await?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -490,11 +606,69 @@ mod tests {
     fn lens_output_usability_rules() {
         let ok = LensOutput {
             role: "x".into(), round: "y".into(), text: "有内容".into(),
+            raw_reply: "有内容".into(), model: String::new(), prompt_snapshot: String::new(),
             parsed: Value::Null, parse_state: "PROSE_KEPT".into(),
             skills: vec![], routed_by_model: false, error: None,
         };
         assert!(ok.usable(), "散文也必须算可用成果");
         let failed = LensOutput { parse_state: "FAILED".into(), error: Some("超时".into()), ..ok.clone() };
         assert!(!failed.usable());
+    }
+
+    #[test]
+    fn lens_round_is_visible_in_chat_but_method_route_is_audit_only() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::decision_council::store::migrate(&conn).unwrap();
+        let mut output = LensOutput {
+            role: ROLE_MAO.into(), round: "独立初稿".into(), text: "建议先试点".into(),
+            raw_reply: "建议先试点".into(), model: "mock-local".into(), prompt_snapshot: "提示词".into(),
+            parsed: Value::Null, parse_state: "PROSE_KEPT".into(),
+            skills: vec![], routed_by_model: false, error: None,
+        };
+        persist_output_in(&conn, "session-test", modes::DUAL_LENS_ONLY, &output);
+        output.round = "方法路由".into();
+        persist_output_in(&conn, "session-test", modes::DUAL_LENS_ONLY, &output);
+        let chat_count: i64 = conn.query_row("SELECT COUNT(*) FROM dc_messages", [], |r| r.get(0)).unwrap();
+        let (role, model): (String, String) = conn.query_row(
+            "SELECT role_id, model FROM dc_messages LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        let audit_count: i64 = conn.query_row("SELECT COUNT(*) FROM dc_lens_run", [], |r| r.get(0)).unwrap();
+        assert_eq!(chat_count, 1);
+        assert_eq!((role.as_str(), model.as_str()), (ROLE_MAO, "mock-local"));
+        assert_eq!(audit_count, 2);
+    }
+
+    #[test]
+    fn local_mao_reply_flows_from_loaded_skill_to_chat_and_challenge() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::decision_council::store::migrate(&conn).unwrap();
+        let issue = "第三家门店是否先试点";
+        let ctx = skill_adapter::prepare(ROLE_MAO, issue, "", None);
+        assert!(!ctx.skills.is_empty());
+        assert!(ctx.system.contains("【本次实际加载的分析方法"));
+        let raw = "先核实现金流，再做四周试点。".to_string();
+        let output = completed_output(ROLE_MAO, "独立初稿", &ctx, issue, raw.clone(), "local-fake".into());
+        assert!(output.usable());
+        assert_eq!(output.raw_reply, raw);
+        assert_eq!(output.parse_state, "PROSE_KEPT");
+        persist_output_in(&conn, "session-local", modes::DUAL_LENS_ONLY, &output);
+        let (role, chat): (String, String) = conn.query_row(
+            "SELECT role_id, content FROM dc_messages", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(role, ROLE_MAO);
+        assert_eq!(chat, raw);
+        assert!(challenge_prompt(ROLE_MAO, &output.text).contains(&raw));
+
+        let malformed = completed_output(ROLE_MAO, "定向修订", &ctx, issue,
+            "{\"recommendation\": \"先试点\",}".into(), "local-fake".into());
+        assert!(malformed.usable());
+        assert!(!malformed.raw_reply.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_checkpoint_stops_before_next_lens_call() {
+        let runtime = Runtime::default();
+        runtime.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(checkpoint(Some(&runtime), &Sink::Noop, "test").await.unwrap_err(), "CANCELLED");
     }
 }

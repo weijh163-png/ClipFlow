@@ -1,11 +1,14 @@
 import { useMemo, useState } from "react"
 import { Beaker, CheckCheck, Download, FileWarning, Gavel, RotateCcw, ThumbsDown, TimerOff } from "lucide-react"
-import { STATUS_TEXT, STATUS_TONE, type Bundle } from "./api"
+import { type Bundle } from "./api"
+import { ActionRoadmap } from "./action-roadmap"
+import { ReportDepth } from "./report-depth"
 
 type Props = {
   bundle: Bundle
   onApprove: (payload: Record<string, any>) => void
   onExport: () => void
+  onStartDiscussion: (kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number) => void
   notify: (text: string, tone?: "info" | "error" | "ok") => void
 }
 
@@ -20,18 +23,26 @@ const ACTIONS: Action[] = [
   { key: "REJECTED", label: "驳回", icon: ThumbsDown, hint: "必须写原因" },
 ]
 
-export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
-  const report = bundle.report
+export function ReportView({ bundle, onApprove, onExport, onStartDiscussion, notify }: Props) {
+  const [selectedVersion, setSelectedVersion] = useState<number | null>(null)
+  const [followup, setFollowup] = useState("")
+  const [rounds, setRounds] = useState(2)
+  const [moreActions, setMoreActions] = useState(false)
+  const reports = bundle.reports || (bundle.report ? [bundle.report] : [])
+  const report = reports.find(item => item.version === selectedVersion) || bundle.report
+  const previousReport = reports.find(item => item.version === (report?.version || 0) - 1)
+  const activeRun = bundle.discussion_runs?.find(item => item.status === "RUNNING")
+  const selectedIsLatest = report?.version === bundle.report?.version
   const payload = report?.content || {}
   const rec = payload.recommendation || {}
+  const addedRisks = (Array.isArray(payload.risks) ? payload.risks : []).filter((item: unknown) =>
+    !(Array.isArray(previousReport?.content?.risks) ? previousReport.content.risks : []).some((old: unknown) => JSON.stringify(old) === JSON.stringify(item)))
+  const addedUnknowns = (Array.isArray(payload.unverified) ? payload.unverified : []).filter((item: unknown) =>
+    !(Array.isArray(previousReport?.content?.unverified) ? previousReport.content.unverified : []).some((old: unknown) => JSON.stringify(old) === JSON.stringify(item)))
   const [comment, setComment] = useState("")
   const [edited, setEdited] = useState("")
   const [mode, setMode] = useState<null | string>(null)
-  const [showRaw, setShowRaw] = useState(false)
-  // V6.8 第十二章：简明 / 标准 / 完整三档阅读，默认标准。
-  const [level, setLevel] = useState<"brief" | "standard" | "full">("standard")
-  const detailed = level !== "brief"
-  const full = level === "full"
+  const [level, setLevel] = useState<"brief" | "standard" | "full">("brief")
 
   const status = bundle.session.status
   const decided = ["APPROVED", "APPROVED_WITH_EDITS", "REJECTED", "NEEDS_EVIDENCE", "PILOT_FIRST", "DEFERRED"].includes(status)
@@ -44,10 +55,6 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
 
   const steps: any[] = Array.isArray(rec.steps) ? rec.steps : []
   const evidenceItems: any[] = Array.isArray(payload.evidence?.items) ? payload.evidence.items : []
-  const reviews: any[] = Array.isArray(payload.reviews) ? payload.reviews : []
-  const disputes: any[] = Array.isArray(payload.disputes) ? payload.disputes : []
-  const plans: any[] = Array.isArray(payload.plans) ? payload.plans : []
-  const approvals: any[] = Array.isArray(bundle.approvals) ? bundle.approvals : []
 
   const checklist = useMemo(() => {
     const items = [
@@ -81,15 +88,27 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
   }
 
   const lens = payload.lens || null
+  const lowConfidence = String(rec.confidence || "").toUpperCase() === "LOW"
+  const primarySummary = String(rec.summary || lens?.final_recommendation || "本轮尚未形成明确建议。")
+  const firstRisk = payload.dissent?.text || payload.failure_conditions?.[0] || payload.unverified?.[0]
+    || "本轮尚未列出明确风险，请结合证据和讨论记录判断。"
+  const firstSteps = steps.slice(0, 3)
+  const checksPassed = checklist.filter(item => item.ok).length
 
   return (
-    <div className="space-y-3 cv-report">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex gap-1">
+    <div className="space-y-3 cv-report cv-report-page">
+      <div className="cv-report-toolbar">
+        <span>阅读报告</span>
+        {reports.length > 1 && <select className="cv-input cv-report-version-select" aria-label="选择报告版本"
+          value={report?.version || ""} onChange={event => setSelectedVersion(Number(event.target.value))}>
+          {reports.slice().reverse().map(item => <option value={item.version} key={item.id}>V{item.version} · {item.content?.discussion_run?.kind === "LENS_HANDOFF" ? "双镜鉴复议" : item.content?.discussion_run?.kind === "JOINT_GROUP" ? "联合群聊" : item.content?.discussion_run?.kind === "EXPERT_CONTINUE" ? "继续讨论" : "初次结论"}</option>)}
+        </select>}
+        <div className="cv-report-level" role="group" aria-label="报告阅读深度">
           {([["brief", "简明"], ["standard", "标准"], ["full", "完整"]] as const).map(([key, label]) => (
             <button
               key={key}
-              className={`cv-btn ${level === key ? "cv-btn-primary" : ""}`}
+              className={level === key ? "is-active" : ""}
+              aria-pressed={level === key}
               onClick={() => setLevel(key)}
               title={key === "brief" ? "只看结论、步骤和下一步" : key === "standard" ? "结论 + 依据 + 风险 + 证据" : "全部章节，含逐字记录与原文"}
             >
@@ -97,210 +116,85 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
             </button>
           ))}
         </div>
-        <span className="cv-sub cv-muted">
-          {level === "brief" ? "只看要做什么" : level === "standard" ? "结论与依据" : "逐字记录全展开"}
-        </span>
       </div>
-
-      {flagged && (
-        <div className="cv-card" style={{ borderColor: "color-mix(in oklab, var(--warning) 50%, var(--border))", background: "color-mix(in oklab, var(--warning) 8%, var(--card))" }}>
-          <p className="cv-h mb-0" style={{ color: "color-mix(in oklab, var(--warning) 75%, var(--foreground))" }}>
-            <FileWarning className="h-3 w-3" /> 这份报告没有通过独立复核
-          </p>
-          <p className="cv-sub">
-            报告审核官给出了高危缺陷，或复核本身没跑完。内容仍然可读，但请把下面的「复核记录」当成必读项，
-            不要直接按首屏建议执行。
-          </p>
+      {activeRun && <div className="cv-report-running" role="status">新一轮讨论正在进行 · 目前仍显示已完成的 V{bundle.report?.version} 结论</div>}
+      {previousReport && <details className="cv-report-version-diff"><summary>查看 V{previousReport.version} → V{report?.version} 的主要变化</summary>
+        <div className="cv-report-version-diff-grid"><div><strong>上一版建议</strong><p>{previousReport.content?.recommendation?.summary || "未记录"}</p></div>
+          <div><strong>本版建议</strong><p>{rec.summary || "未记录"}</p></div></div>
+        <p>{payload.discussion_run?.change_reason || (payload.discussion_run?.kept_original ? "本轮保留了上一版建议。" : "具体修改理由见本轮讨论记录。")}</p>
+        {addedRisks.length > 0 && <p>新增风险：{addedRisks.map((item: unknown) => typeof item === "string" ? item : JSON.stringify(item)).join("；")}</p>}
+        {addedUnknowns.length > 0 && <p>新增待核实事项：{addedUnknowns.map((item: unknown) => typeof item === "string" ? item : JSON.stringify(item)).join("；")}</p>}
+      </details>}
+      {(flagged || lowConfidence) && <div className="cv-report-warning" role="note">
+        <FileWarning size={18} />
+        <div><strong>{payload.discussion_run?.review_state === "NOT_INDEPENDENTLY_REVIEWED" ? "续议结论尚未独立复核" : flagged ? "复核发现问题，请先核对" : "证据不足，建议先验证"}</strong>
+          <p>{payload.discussion_run?.review_state === "NOT_INDEPENDENTLY_REVIEWED" ? "这一版由续议或复议综合形成，已保留真实发言与上一版对照；执行前请核对新增事实、分歧和行动步骤。" : flagged ? "报告审核官提出高危问题，或复核未完成。请阅读复核记录后再决定是否执行。" : "本轮置信度偏低。优先补证或小范围试点，再决定是否执行。"}</p>
+          {flagged && lowConfidence && <p>本轮证据支持度也偏低。</p>}
         </div>
-      )}
+      </div>}
 
-      <div className="cv-card is-focus">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <p className="cv-eyebrow">报告 v{report.version} · {report.status === "PUBLISHED_AUTO" ? "已生成，可直接查看" : report.status === "PUBLISHED_AUTO_FLAGGED" ? "已生成但有标旗，请先看复核记录" : report.status}</p>
-            <p className="cv-title">{rec.title || "未命名方案"}</p>
+      <section className="cv-report-hero">
+        <div className="cv-report-hero-head">
+          <div><p className="cv-eyebrow">决策建议 · 第 {report.version} 版</p><h2>{rec.title || "未命名方案"}</h2></div>
+          <div className="cv-report-hero-actions">
+            <span className={`council-badge ${lowConfidence || flagged ? "border-rose-200 bg-rose-50 text-rose-800" : "border-emerald-200 bg-emerald-50 text-emerald-800"}`}>
+              {flagged ? "需要重点核对" : lowConfidence ? "低置信" : "报告已生成"}
+            </span>
+            <button className="cv-btn" onClick={onExport} title="导出目前最新完成版本"><Download size={14} /> 导出最新版</button>
           </div>
-          <div className="flex shrink-0 gap-1.5">
-            <span className="council-badge border-border/60 bg-secondary/60 text-muted-foreground">置信度 {rec.confidence || "未标注"}</span>
-            <button className="cv-btn" onClick={onExport}><Download className="h-3 w-3" /> 导出</button>
-          </div>
         </div>
-        <p className="cv-sub">{rec.summary}</p>
-
-        {/* 双镜鉴复议后的最终建议：用户的第一屏必须看到统一结论 */}
-        {lens?.final_recommendation && (
-          <div className="mt-2 border-t border-border/60 pt-2">
-            <p className="cv-h mb-0.5">双镜鉴复议后的最终建议</p>
-            <p className="whitespace-pre-wrap text-[11.5px] leading-relaxed">{lens.final_recommendation}</p>
-            {lens.changed === false && lens.keep_reason && (
-              <p className="mt-1 text-[10.5px] leading-relaxed text-muted-foreground">维持原方案：{lens.keep_reason}</p>
-            )}
-            {lens.changed === true && (
-              <p className="mt-1 text-[10.5px] leading-relaxed text-muted-foreground">
-                与原专家方案有实质修改，原方案保留在本报告下方与前一版本中。
-              </p>
-            )}
-          </div>
-        )}
-
-        <div className="mt-3 grid grid-cols-6 gap-1.5 border-t border-border/60 pt-2.5">
-          {checklist.map(item => (
-            <div key={item.label} className={`rounded-md border px-1.5 py-1 text-[9.5px] leading-tight ${item.ok ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
-              {item.ok ? "✓" : "!"} {item.label}
-            </div>
-          ))}
+        <div className="cv-report-lead"><span>建议怎么做</span><p>{primarySummary}</p></div>
+        {lens?.changed === false && lens.keep_reason && <p className="cv-report-context">双镜鉴复议后维持原方案：{lens.keep_reason}</p>}
+        {lens?.changed === true && <p className="cv-report-context">双镜鉴复议后已调整专家方案，原方案保留在前一版本中。</p>}
+        <div className="cv-report-first-grid">
+          <div><span>为什么这样建议</span><p>{rec.why_this || "本轮未给出明确理由，请结合证据清单和讨论记录核对。"}</p></div>
+          <div><span>最主要的风险</span><p>{String(firstRisk)}</p></div>
         </div>
+      </section>
+
+      <div className="cv-report-first-grid cv-report-conditions">
+        <div><span>什么时候需要改变决定</span><p>{Array.isArray(rec.warning_thresholds) && rec.warning_thresholds.length ? rec.warning_thresholds.join("；") : (payload.failure_conditions || []).join("；") || "本版报告未列出明确触发条件。"}</p></div>
+        <div><span>尚未核实的事实</span><p>{Array.isArray(payload.unverified) && payload.unverified.length ? payload.unverified.join("；") : "本版报告未单列待核实事实，请结合证据页查看。"}</p></div>
       </div>
 
-      {detailed && (<>
-      <div className="cv-grid2">
-        <div className="cv-card">
-          <p className="cv-h">执行步骤</p>
-          {steps.length === 0 ? <p className="cv-sub cv-muted">未给出步骤</p> : (
-            <ol className="ml-4 list-decimal space-y-1">
-              {steps.map((step, index) => (
-                <li key={index} className="text-[11.5px] leading-relaxed">
-                  {step.action}
-                  <span className="text-muted-foreground">（{step.owner || "—"}；完成判据：{step.checkpoint || "—"}）</span>
-                </li>
-              ))}
-            </ol>
-          )}
-        </div>
-        <div className="cv-card">
-          <p className="cv-h">前提与失效边界</p>
-          <ListBlock title="前提" items={rec.conditions} />
-          <ListBlock title="预警阈值" items={rec.warning_thresholds} />
-          <ListBlock title="失效条件" items={payload.failure_conditions} />
-        </div>
-      </div>
+      <ActionRoadmap payload={payload} />
 
-      <div className="cv-card">
-        <p className="cv-h"><Gavel className="h-3 w-3" /> 最强反对意见</p>
-        {payload.dissent?.text ? (
-          <div className="cv-quote">
-            {payload.dissent.text}
-            <div className="mt-1 text-[10.5px] text-muted-foreground">
-              —— {payload.dissent.held_by || "未标注"}{payload.dissent.valid_when ? `；成立条件：${payload.dissent.valid_when}` : ""}
-            </div>
-          </div>
-        ) : <p className="cv-sub cv-muted">本轮未保留实质反对意见。</p>}
-      </div>
-
-      <div className="cv-card">
-        <p className="cv-h">证据清单（{evidenceItems.length}）</p>
-        <p className="mb-1.5 text-[10px] leading-relaxed text-muted-foreground">
-          {payload.evidence?.summary?.note || "本模块未配置联网检索。"}
-        </p>
-        <table className="cv-table">
-          <thead><tr><th style={{ width: 74 }}>编号</th><th>内容</th><th style={{ width: 88 }}>状态</th><th style={{ width: 120 }}>来源</th></tr></thead>
-          <tbody>
-            {evidenceItems.map(item => (
-              <tr key={item.id}>
-                <td className="cv-mono">{item.id}</td>
-                <td>{item.title}</td>
-                <td><span className={`council-badge ${STATUS_TONE[item.status] || ""}`}>{STATUS_TEXT[item.status] || item.status}</span></td>
-                <td className="cv-muted">{item.source || "未标注"}</td>
-              </tr>
-            ))}
-            {evidenceItems.length === 0 && <tr><td colSpan={4} className="cv-muted">本场没有登记证据，结论应视为假设</td></tr>}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="cv-grid2">
-        <div className="cv-card">
-          <p className="cv-h">候选方案与修订</p>
-          {plans.length === 0 && <p className="cv-sub cv-muted">无</p>}
-          {plans.map(plan => (
-            <div key={`${plan.plan_key}`} className="border-b border-dashed border-border/50 py-1.5 last:border-0">
-              <p className="text-[11.5px] font-medium">{plan.plan_key} · {plan.title} <span className="cv-chip">v{plan.version}</span></p>
-              <p className="text-[10.5px] leading-relaxed text-muted-foreground">{plan.summary}</p>
-              {plan.change_reason && <p className="mt-0.5 text-[10px] leading-relaxed text-muted-foreground/80">修订：{String(plan.change_reason).replace(/\n/g, "；")}</p>}
-            </div>
-          ))}
+      <section className="cv-report-followup" aria-label="继续开会">
+        <div><p className="cv-eyebrow">同一议题 · 下一轮</p><h3>继续把问题讨论清楚</h3>
+          <p>新一轮完成后会生成新版本；原报告和发言会保留。</p></div>
+        {!selectedIsLatest && <p className="cv-report-running">当前正在查看历史版本。切回最新版后再发起新一轮讨论。</p>}
+        <textarea className="cv-input" rows={2} value={followup} onChange={event => setFollowup(event.target.value)}
+          placeholder="补充新情况、提出质疑，或写下这轮最想弄清的问题" aria-label="新一轮讨论要求" />
+        <div className="cv-report-followup-actions">
+          <button className="cv-btn cv-btn-primary" disabled={Boolean(activeRun) || !selectedIsLatest} onClick={() => onStartDiscussion("EXPERT_CONTINUE", followup.trim(), 1)}>继续专家讨论</button>
+          <button className="cv-btn" onClick={() => setMoreActions(value => !value)} aria-expanded={moreActions}>更多讨论方式</button>
         </div>
-        <div className="cv-card">
-          <p className="cv-h">争议与裁决</p>
-          {disputes.length === 0 && <p className="cv-sub cv-muted">无</p>}
-          {disputes.map((dispute, index) => (
-            <div key={index} className="border-b border-dashed border-border/50 py-1.5 last:border-0">
-              <p className="text-[11.5px] font-medium">{dispute.topic}</p>
-              <p className="text-[10px] text-muted-foreground">状态：{dispute.status}</p>
-              {dispute.resolution && <p className="text-[10.5px] leading-relaxed text-muted-foreground">{dispute.resolution}</p>}
-            </div>
-          ))}
-        </div>
-      </div>
+        {moreActions && <div className="cv-report-followup-more">
+          <button className="cv-btn" disabled={Boolean(activeRun) || !selectedIsLatest} onClick={() => onStartDiscussion("LENS_HANDOFF", followup.trim(), 1)}>移交双镜鉴复议</button>
+          <label>群聊轮数 <select className="cv-input" value={rounds} onChange={event => setRounds(Number(event.target.value))}>
+            {[1,2,3].map(n => <option key={n} value={n}>{n} 轮</option>)}
+          </select></label>
+          <button className="cv-btn" disabled={Boolean(activeRun) || !selectedIsLatest} onClick={() => onStartDiscussion("JOINT_GROUP", followup.trim(), rounds)}>邀请双镜鉴加入群聊</button>
+        </div>}
+      </section>
 
-      {lens && (
-        <div className="cv-card">
-          <p className="cv-h">双镜鉴复议过程（{lens.mode === "DUAL_LENS_ONLY" ? "双镜鉴独立决策" : lens.mode === "EXPERT_PLUS_DUAL_REVIEW" ? "专家 + 双镜鉴复议" : lens.mode}）</p>
-          {lens.partial && (
-            <p className="mb-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10.5px] leading-relaxed text-amber-900">
-              本次有辅助环节没跑完，以下是部分完成的结果；已拿到的部分照常可用，未跑完的在下面如实列出。
-            </p>
-          )}
-          <LensSkillList lens={lens} role="practice_strategy_advisor" label="毛选方法论视角本次用到的方法" />
-          <LensSkillList lens={lens} role="historical_decision_researcher" label="历史抉择视角本次用到的方法" />
-          <LensRoundsTable lens={lens} />
-          {Array.isArray(lens.failures) && lens.failures.length > 0 && (
-            <div className="mt-2">
-              <p className="text-[10px] text-muted-foreground">未跑完的环节</p>
-              <ul className="space-y-0.5">
-                {lens.failures.map((f: string, i: number) => <li key={i} className="text-[11px] leading-relaxed text-muted-foreground">· {f}</li>)}
-              </ul>
-            </div>
-          )}
-        </div>
-      )}
-      </>)}
+      <section className="cv-report-next">
+        <div className="cv-report-section-head"><span>01</span><div><h3>接下来怎么做</h3><p>先看前三步，完整执行计划在下方。</p></div></div>
+        {firstSteps.length > 0 ? <ol className="cv-report-step-list">{firstSteps.map((step, index) =>
+          <li key={index}><b>{String(index + 1).padStart(2, "0")}</b><div><strong>{step.action || "未说明动作"}</strong><p>{step.owner ? `责任：${step.owner}` : ""}{step.checkpoint ? ` · 完成判据：${step.checkpoint}` : ""}</p></div></li>,
+        )}</ol> : <p className="cv-report-empty-step">{payload.most_worth_verifying?.fact ? `先核实：${payload.most_worth_verifying.fact}` : "本轮未形成可执行步骤，请先补证或发起复议。"}</p>}
+      </section>
 
-      {full && (<>
-      <div className="cv-card">
-        <p className="cv-h">审查与复核记录（{reviews.length}）</p>
-        {reviews.length === 0 && <p className="cv-sub cv-muted">本轮没有审查记录 —— 缺少交叉质询，可靠性应打折。</p>}
-        {reviews.map((review, index) => (
-          <div key={index} className="border-b border-dashed border-border/50 py-1.5 last:border-0">
-            <p className="text-[11px]">
-              <span className="font-medium">{review.reviewer_name || review.reviewer_id}</span>
-              <span className="cv-chip ml-1.5">{review.verdict}</span>
-              {review.severity && <span className="cv-chip ml-1">{review.severity}</span>}
-              <span className="ml-1.5 text-[10px] text-muted-foreground">针对 {review.target_id || review.target_type}</span>
-            </p>
-            <p className="mt-0.5 whitespace-pre-wrap text-[10.5px] leading-relaxed text-muted-foreground">{review.content}</p>
-          </div>
-        ))}
-      </div>
+      <details className="cv-report-checks"><summary>报告检查 <strong>{checksPassed}/{checklist.length} 项</strong></summary>
+        <div>{checklist.map(item => <span key={item.label} className={item.ok ? "is-ok" : "is-missing"}>{item.ok ? "✓" : "!"} {item.label}</span>)}</div>
+      </details>
 
-      {approvals.length > 0 && (
-        <div className="cv-card">
-          <p className="cv-h">审批痕迹</p>
-          {approvals.map((approval, index) => (
-            <p key={index} className="text-[11px] leading-relaxed">
-              · {new Date(approval.created_at * 1000).toLocaleString("zh-CN")} — <b>{approval.action}</b>
-              {approval.comment ? `：${approval.comment}` : ""}
-            </p>
-          ))}
-        </div>
-      )}
-
-      {showRaw && (
-        <div className="cv-card">
-          <p className="cv-h">Markdown 原文（导出内容）</p>
-          <pre className="cv-mono max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-secondary/40 p-2.5 leading-relaxed">
-            {report.markdown}
-          </pre>
-        </div>
-      )}
-      <button className="cv-btn cv-btn-ghost" onClick={() => setShowRaw(value => !value)}>
-        {showRaw ? "收起 Markdown 原文" : "查看 Markdown 原文"}
-      </button>
-      </>)}
+      {level !== 'brief' && <ReportDepth bundle={bundle} report={report} full={level === 'full'} />}
 
       {/* 裁决记录区（V6.8 第十一章：报告已自动发布，这里只是留痕，不再阻塞使用） */}
-      <div className="cv-card is-focus">
-        <p className="cv-h"><Gavel className="h-3 w-3" /> 记录你的裁决（可选）</p>
+      {report.version === bundle.report?.version && <details className="cv-card cv-report-decision">
+        <summary><Gavel className="h-3 w-3" /> 记录你的裁决（可选）<span>报告已自动生成</span></summary>
+        <div className="cv-report-decision-body">
         {decided ? (
           <p className="cv-sub">
             本场已裁决为「{status}」。如需新的结论，请发起定向复议并重新裁决；旧报告与审批痕迹会保留。
@@ -310,6 +204,11 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
             <p className="cv-sub cv-muted">
               报告已经自动生成并可以直接使用。这里只是把你的判断留痕，不记录也不影响查看和执行。
             </p>
+            {(rec.confidence || "").toUpperCase() === "LOW" && (
+              <p className="cv-sub" style={{ color: "var(--destructive)" }}>
+                注意：本报告置信度偏低（已按证据状态校正）。建议先「要求补证」或「先试点」，不要直接批准。
+              </p>
+            )}
             <div className="mt-2 flex flex-wrap gap-1.5">
               {ACTIONS.map(action => {
                 const Icon = action.icon
@@ -374,78 +273,8 @@ export function ReportView({ bundle, onApprove, onExport, notify }: Props) {
             />
           </>
         )}
-      </div>
+        </div>
+      </details>}
     </div>
-  )
-}
-
-function ListBlock({ title, items }: { title: string; items?: any }) {
-  const list: string[] = Array.isArray(items) ? items : []
-  if (list.length === 0) return null
-  return (
-    <div className="mt-1">
-      <p className="text-[10px] text-muted-foreground">{title}</p>
-      <ul className="space-y-0.5">
-        {list.map((item, index) => <li key={index} className="text-[11px] leading-relaxed">· {item}</li>)}
-      </ul>
-    </div>
-  )
-}
-
-const ROLE_LABEL: Record<string, string> = {
-  practice_strategy_advisor: "毛选方法论",
-  historical_decision_researcher: "历史抉择",
-}
-
-const PARSE_STATE_LABEL: Record<string, string> = {
-  STRUCTURED: "结构化成功",
-  REPAIRED: "整理后可用",
-  PROSE_KEPT: "保留原文（非 JSON）",
-  FAILED: "失败",
-}
-
-/// 双镜鉴某一方「本次真正用到的开源方法」。只列用到的，不罗列全部 25 个。
-function LensSkillList({ lens, role, label }: { lens: any; role: string; label: string }) {
-  const rounds: any[] = Array.isArray(lens.rounds) ? lens.rounds : []
-  const skills = [...new Set(
-    rounds
-      .filter((r: any) => r.role === role)
-      .flatMap((r: any) => Array.isArray(r.skills) ? r.skills : []),
-  )] as string[]
-  if (skills.length === 0) return null
-  return (
-    <div className="mt-1.5">
-      <p className="text-[10px] text-muted-foreground">{label}</p>
-      <div className="flex flex-wrap gap-1">
-        {skills.map(s => (
-          <span key={s} className="cv-chip">{s}</span>
-        ))}
-      </div>
-    </div>
-  )
-}
-
-/// 各轮次执行情况：如实标出结构化 / 整理 / 保留原文 / 失败，不粉饰。
-function LensRoundsTable({ lens }: { lens: any }) {
-  const rounds: any[] = Array.isArray(lens.rounds) ? lens.rounds : []
-  if (rounds.length === 0) return null
-  return (
-    <table className="cv-table mt-2">
-      <thead><tr><th style={{ width: 90 }}>角色</th><th>轮次</th><th style={{ width: 130 }}>解析状态</th><th style={{ width: 70 }}>方法路由</th></tr></thead>
-      <tbody>
-        {rounds.map((r: any, i: number) => (
-          <tr key={i}>
-            <td>{ROLE_LABEL[r.role] || r.role}</td>
-            <td>{r.round}</td>
-            <td>
-              {r.error
-                ? <span className="council-badge border-rose-200 bg-rose-50 text-rose-800" title={r.error}>{PARSE_STATE_LABEL[r.parse_state] || r.parse_state}</span>
-                : <span className="council-badge border-border/60 bg-secondary/60 text-muted-foreground">{PARSE_STATE_LABEL[r.parse_state] || r.parse_state}</span>}
-            </td>
-            <td className="cv-muted">{r.routed_by_model ? "模型选择" : "本地规则"}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
   )
 }

@@ -17,6 +17,7 @@ pub mod quality_gate;
 pub mod render;
 pub mod roles;
 pub mod dual_lens;
+pub mod discussion;
 pub mod lenient;
 pub mod skill_adapter;
 pub mod store;
@@ -150,6 +151,16 @@ pub fn dc_save_role(payload: Value) -> Result<(), String> {
                 rusqlite::params![if text.is_empty() { None } else { Some(text) }, id],
             )
             .map_err(|e| format!("更新角色模型失败：{e}"))?;
+        }
+        if let Some(mode) = payload.get("dispatch_mode").and_then(|v| v.as_str()) {
+            if !matches!(mode, "AUTO" | "MANUAL") {
+                return Err("角色调用方式只能是 AUTO（智能调度）或 MANUAL（仅手动邀请）".into());
+            }
+            conn.execute(
+                "UPDATE dc_roles SET dispatch_mode=?1 WHERE id=?2",
+                rusqlite::params![mode, id],
+            )
+            .map_err(|e| format!("更新角色调用方式失败：{e}"))?;
         }
         return Ok(());
     }
@@ -420,6 +431,15 @@ fn has_consent(conn: &rusqlite::Connection, session_id: &str) -> bool {
 pub fn dc_get_session(session_id: String) -> Result<Value, String> {
     let conn = store::open()?;
     roles::seed(&conn)?;
+    // A desktop process cannot resume an in-flight network call after exit.
+    // Preserve its messages, mark that run interrupted, and keep the last
+    // completed report available for a fresh user-initiated run.
+    if !engine::runtime(&session_id).running.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = conn.execute(
+            "UPDATE dc_discussion_runs SET status='INTERRUPTED',error='应用关闭时本轮未完成',finished_at=?2 WHERE session_id=?1 AND status='RUNNING'",
+            rusqlite::params![session_id,store::now()],
+        );
+    }
     let session = store::one(&conn, "SELECT * FROM dc_sessions WHERE id=?1", &[&session_id])
         .ok_or_else(|| "会话不存在".to_string())?;
     let contract = store::one(
@@ -450,6 +470,18 @@ pub fn dc_get_session(session_id: String) -> Result<Value, String> {
         "SELECT * FROM dc_reports WHERE session_id=?1 ORDER BY version DESC LIMIT 1",
         &[&session_id],
     );
+    let reports = store::query_json(&conn,
+        "SELECT * FROM dc_reports WHERE session_id=?1 ORDER BY version",
+        &[&session_id])?;
+    let discussion_runs = store::query_json(&conn,
+        "SELECT * FROM dc_discussion_runs WHERE session_id=?1 ORDER BY started_at,id",
+        &[&session_id])?;
+    let discussion_participants = store::query_json(&conn,
+        "SELECT * FROM dc_discussion_participants WHERE session_id=?1 ORDER BY joined_at,role_id",
+        &[&session_id])?;
+    let discussion_run_participants = store::query_json(&conn,
+        "SELECT p.* FROM dc_discussion_run_participants p JOIN dc_discussion_runs r ON r.id=p.run_id WHERE r.session_id=?1 ORDER BY r.started_at,p.role_id",
+        &[&session_id])?;
     let approvals = store::query_json(&conn, "SELECT * FROM dc_approvals WHERE session_id=?1 ORDER BY created_at", &[&session_id])?;
     let calls = store::query_json(
         &conn,
@@ -471,6 +503,10 @@ pub fn dc_get_session(session_id: String) -> Result<Value, String> {
         "disputes": disputes,
         "reviews": reviews,
         "report": report,
+        "reports": reports,
+        "discussion_runs": discussion_runs,
+        "discussion_participants": discussion_participants,
+        "discussion_run_participants": discussion_run_participants,
         "approvals": approvals,
         "api_calls": calls,
         "role_snapshot": snapshot,
@@ -531,6 +567,27 @@ pub fn dc_start(app: tauri::AppHandle, session_id: String) -> Result<(), String>
     Ok(())
 }
 
+#[tauri::command]
+pub fn dc_start_discussion(app: tauri::AppHandle, session_id: String, kind: String,
+                           focus: String, rounds: i64) -> Result<String, String> {
+    discussion::start(app, session_id, kind, focus, rounds)
+}
+
+#[tauri::command]
+pub fn dc_remove_discussion_lens(session_id: String, role_id: String) -> Result<(), String> {
+    discussion::remove_participant(session_id, role_id)
+}
+
+#[tauri::command]
+pub fn dc_invite_discussion_role(session_id: String, role_id: String) -> Result<(), String> {
+    discussion::invite_role(session_id, role_id)
+}
+
+#[tauri::command]
+pub fn dc_cancel_discussion(session_id: String) -> Result<(), String> {
+    discussion::cancel(session_id)
+}
+
 /// 设置某会话的决策模式。非法值会被归一化成默认模式，不报错。
 #[tauri::command]
 pub fn dc_set_decision_mode(session_id: String, mode: String) -> Result<String, String> {
@@ -544,7 +601,9 @@ pub fn dc_set_decision_mode(session_id: String, mode: String) -> Result<String, 
             |r| r.get(0),
         )
         .map_err(|_| "会话不存在".to_string())?;
-    if status == "RUNNING" {
+    if status == "RUNNING" || status == "PAUSED"
+        || engine::runtime(&session_id).running.load(std::sync::atomic::Ordering::SeqCst)
+    {
         return Err("本轮正在运行，不能中途切换决策模式；等本轮结束后再切换".into());
     }
     let normalized = crate::decision_council::dual_lens::modes::normalize(&mode);
@@ -578,8 +637,8 @@ pub fn dc_list_lens_runs(session_id: String) -> Result<Value, String> {
     let conn = store::open()?;
     let rows = store::query_json(
         &conn,
-        "SELECT id, mode, round, role_id, skill_ids, parse_state, raw_reply, routed_by_model, created_at
-         FROM dc_lens_run WHERE session_id=?1 ORDER BY created_at",
+        "SELECT id, mode, round, role_id, skill_ids, parse_state, raw_reply, parsed, prompt_snapshot, routed_by_model, error, created_at
+         FROM dc_lens_run WHERE session_id=?1 ORDER BY created_at, rowid",
         &[&session_id],
     )?;
     Ok(json!({"total": rows.len(), "runs": rows}))
@@ -673,6 +732,9 @@ pub fn dc_cancel(session_id: String) -> Result<(), String> {
 #[tauri::command]
 pub fn dc_delete_session(session_id: String) -> Result<(), String> {
     let conn = store::open()?;
+    if engine::runtime(&session_id).running.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("议题仍在讨论，请先停止本轮再删除".into());
+    }
     // 先删通过二级关联的表，避免留下孤儿行（V6.1 数据卫生）。
     let _ = conn.execute(
         "DELETE FROM dc_claim_evidence WHERE claim_id IN (SELECT id FROM dc_claims WHERE session_id=?1)",
@@ -683,6 +745,7 @@ pub fn dc_delete_session(session_id: String) -> Result<(), String> {
         "DELETE FROM dc_claim_evidence_detail WHERE claim_id IN (SELECT id FROM dc_claims WHERE session_id=?1)",
         [&session_id],
     );
+    let _ = conn.execute("DELETE FROM dc_discussion_run_participants WHERE run_id IN (SELECT id FROM dc_discussion_runs WHERE session_id=?1)", [&session_id]);
     // V6.1 P1：外发预览与质量闸门都按 session_id 直接挂靠，同样要清。
     // 删除顺序：**被外键引用的表必须先删**。
     // dc_approvals.report_id → dc_reports.id、dc_quality_gates.report_id → dc_reports.id，
@@ -695,7 +758,7 @@ pub fn dc_delete_session(session_id: String) -> Result<(), String> {
         "dc_role_snapshots", "dc_outbound_previews",
         // 下面三个必须排在 dc_reports 之前
         "dc_approvals", "dc_quality_gates",
-        "dc_reports",
+        "dc_reports", "dc_discussion_runs", "dc_discussion_participants",
     ] {
         let _ = conn.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), [&session_id]);
     }
@@ -708,6 +771,9 @@ pub fn dc_delete_session(session_id: String) -> Result<(), String> {
 #[tauri::command]
 pub fn dc_user_message(session_id: String, text: String) -> Result<(), String> {
     let conn = store::open()?;
+    let pending: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dc_discussion_runs WHERE session_id=?1 AND status='RUNNING'",
+        [&session_id], |row| row.get(0)).unwrap_or(0);
     let seq: i64 = conn
         .query_row(
             "SELECT COALESCE(MAX(seq),0)+1 FROM dc_messages WHERE session_id=?1",
@@ -717,8 +783,9 @@ pub fn dc_user_message(session_id: String, text: String) -> Result<(), String> {
         .unwrap_or(1);
     conn.execute(
         "INSERT INTO dc_messages(id,session_id,seq,role_id,role_name,phase,kind,content,model,meta,created_at)
-         VALUES(?1,?2,?3,'user','你','','user_message',?4,NULL,'{}',?5)",
-        rusqlite::params![store::uid("msg"), session_id, seq, text, store::now()],
+         VALUES(?1,?2,?3,'user','你','','user_message',?4,NULL,?5,?6)",
+        rusqlite::params![store::uid("msg"), session_id, seq, text,
+            json!({"next_run_only":pending > 0}).to_string(), store::now()],
     )
     .map_err(|e| format!("写入消息失败：{e}"))?;
     Ok(())
@@ -1083,9 +1150,9 @@ pub async fn dc_probe_models(refresh: bool) -> Result<Value, String> {
         "assigned": assignment.assigned,
         "from_cache": assignment.from_cache,
         "probes": assignment.probes.iter().map(|p| json!({
-            "model": p.model, "ok": p.ok, "detail": p.detail
+            "model": p.model, "ok": p.ok, "detail": p.detail, "latency_ms": p.latency_ms
         })).collect::<Vec<_>>(),
-        "note": "只有实测返回 200 且正文非空的端点才会进入委员会队列；两个独立策论人会被分配到不同模型。",
+        "note": "只有实测返回 200 且正文非空的端点才会进入委员会队列；成功端点按本次延迟优先，两个独立角色会优先使用不同模型。",
     }))
 }
 
@@ -1132,6 +1199,9 @@ pub fn stage_recheck_request(session_id: &str, focus: &str) -> Result<String, St
     if status == "RUNNING" {
         return Err("本轮仍在运行，请等待或先暂停".into());
     }
+    if engine::runtime(session_id).running.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("当前议题已有讨论在进行，请等这一轮结束后再复议".into());
+    }
     let msg_id = store::uid("msg");
     conn.execute(
         "INSERT INTO dc_messages(id,session_id,seq,role_id,role_name,phase,kind,content,model,meta,created_at)
@@ -1171,6 +1241,10 @@ pub fn dc_submit_approval(payload: Value) -> Result<(), String> {
         return Err("驳回必须写明原因".into());
     }
     let conn = store::open()?;
+    let active_run: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM dc_discussion_runs WHERE session_id=?1 AND status='RUNNING'",
+        [&session_id], |row| row.get(0)).unwrap_or(0);
+    if active_run > 0 { return Err("新一轮讨论进行中，请等新版报告完成后再记录你的决定".into()); }
     let report = store::one(
         &conn,
         "SELECT * FROM dc_reports WHERE session_id=?1 ORDER BY version DESC LIMIT 1",
