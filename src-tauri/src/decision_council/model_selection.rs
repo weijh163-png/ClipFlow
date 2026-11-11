@@ -33,6 +33,10 @@ pub fn preferred(role: &str) -> Option<String> {
     let config = crate::deepseek_client::load_ai_config();
     selected(&config)?["roles"][role].as_str().map(str::to_string)
 }
+/// 正式会议复用扫描时确认的非必需推理开关，避免测速快、开会慢的配置漂移。
+pub fn disable_reasoning(config:&crate::deepseek_client::AIConfig,model:&str)->bool{
+    selected(config).and_then(|plan|plan["model_options"][model]["disable_reasoning"].as_bool()).unwrap_or(false)
+}
 pub fn status() -> Value {
     let config = crate::deepseek_client::load_ai_config();
     json!({"running":RUNNING.load(Ordering::SeqCst),"report":read(REPORT).filter(|v|v["account"].as_str()==Some(account(&config).as_str())),"selected":selected(&config)})
@@ -88,7 +92,7 @@ pub async fn scan(app: tauri::AppHandle) -> Result<Value, String> {
                     },
                     Ok(Err(e)) => (false,e.message), Err(_) => (false,"测试超过35秒，未判定为可用".into())
                 };
-                json!({"model":id,"name":model["name"],"ok":ok,"detail":detail,"latency_ms":start.elapsed().as_millis() as u64,"context_length":model["context_length"],"expiration_date":model["expiration_date"],"parameters":model["supported_parameters"]})
+                json!({"model":id,"name":model["name"],"ok":ok,"detail":detail,"latency_ms":start.elapsed().as_millis() as u64,"context_length":model["context_length"],"expiration_date":model["expiration_date"],"parameters":model["supported_parameters"],"disable_reasoning":supports("reasoning")&&!mandatory})
             });
         }
         if jobs.is_empty() { report["complete"]=json!(true); break; }
@@ -121,13 +125,14 @@ fn recommend(report:&Value,role_list:&[Value],config:&crate::deepseek_client::AI
     usable.sort_by_key(|m|(m["latency_ms"].as_u64().unwrap_or(u64::MAX),m["model"].as_str().unwrap_or("").to_string()));
     if usable.is_empty() {return Err("没有通过测试的模型，不应用空方案".into());}
     let verified:Vec<String>=usable.iter().filter_map(|m|m["model"].as_str().map(str::to_string)).collect();
+    let model_options:serde_json::Map<String,Value>=usable.iter().filter_map(|m|Some((m["model"].as_str()?.to_string(),json!({"disable_reasoning":m["disable_reasoning"].as_bool().unwrap_or(false)})))).collect();
     let mut roles=serde_json::Map::new();
     for (i,role) in role_list.iter().enumerate() {
         let Some(id)=role["id"].as_str() else {continue};
         let chosen=if strategy=="speed" {0} else {i%verified.len()};
         roles.insert(id.into(),json!(verified[chosen]));
     }
-    Ok(json!({"id":store::uid("plan"),"scan_id":report["id"],"account":account(config),"strategy":strategy,"applied_at":store::now(),"roles":roles,"verified":verified,"note":"小样本可用性与格式检查，非生产质量排名；运行失败按本方案候补，首选不被临时回退覆盖。"}))
+    Ok(json!({"id":store::uid("plan"),"scan_id":report["id"],"account":account(config),"strategy":strategy,"applied_at":store::now(),"roles":roles,"verified":verified,"model_options":model_options,"note":"小样本可用性与格式检查，非生产质量排名；运行失败按本方案候补，首选不被临时回退覆盖。"}))
 }
 
 #[cfg(test)] mod tests {

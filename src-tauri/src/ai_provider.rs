@@ -1,6 +1,7 @@
 //! Shared cost/model policy for every AI entry point. Never falls back to paid service.
 use crate::deepseek_client::AIConfig;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 pub const DEFAULT_FREE_MODEL:&str="nvidia/nemotron-3-ultra-550b-a55b:free";
@@ -221,6 +222,36 @@ pub struct CallFailure {
     pub status: Option<u16>,
     pub retry_after: Option<u64>,
 }
+/// 免费模型公开限制为 20 RPM；正式会议只使用 85%（17 次/60 秒）。
+/// 这是按 API key 的进程内准入，不会把等待准入当作会议结束条件。
+const FREE_REQUESTS_PER_WINDOW: usize = 17;
+const FREE_WINDOW: Duration = Duration::from_secs(60);
+#[derive(Default)] struct FreeRequestPacer { starts: VecDeque<Instant>, retry_after_until: Option<Instant> }
+fn free_request_pacers() -> &'static Mutex<std::collections::HashMap<u64, FreeRequestPacer>> {
+    static PACERS: OnceLock<Mutex<std::collections::HashMap<u64, FreeRequestPacer>>> = OnceLock::new();
+    PACERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+fn production_openrouter(config:&AIConfig)->bool {config.provider=="openrouter"&&!config.base_url.contains("127.0.0.1")&&!config.base_url.contains("localhost")}
+async fn pace_free_request(config:&AIConfig,progress:Option<&(dyn Fn(&str)+Sync)>){
+    if !production_openrouter(config){return;}
+    loop {
+        let wait={
+            let now=Instant::now();let mut all=match free_request_pacers().lock(){Ok(v)=>v,Err(_)=>return};
+            let pacer=all.entry(account(config)).or_default();
+            while pacer.starts.front().is_some_and(|at|now.duration_since(*at)>=FREE_WINDOW){pacer.starts.pop_front();}
+            let retry=pacer.retry_after_until.and_then(|until|until.checked_duration_since(now));
+            let slot=if pacer.starts.len()>=FREE_REQUESTS_PER_WINDOW {pacer.starts.front().and_then(|at|(*at+FREE_WINDOW).checked_duration_since(now))} else {None};
+            match (retry,slot) {(Some(a),Some(b))=>Some(a.max(b)),(Some(a),None)|(None,Some(a))=>Some(a),(None,None)=>{pacer.starts.push_back(now);None}}
+        };
+        let Some(wait)=wait else{return};
+        if let Some(notice)=progress {notice(&format!("免费模型请求正在按安全频率排队，约 {} 秒后继续",wait.as_secs().max(1)));}
+        tokio::time::sleep(wait).await;
+    }
+}
+fn note_free_retry_after(config:&AIConfig,retry_after:Option<u64>){
+    if !production_openrouter(config){return;} let Some(secs)=retry_after else{return;};
+    if let Ok(mut all)=free_request_pacers().lock(){let pacer=all.entry(account(config)).or_default();let until=Instant::now()+Duration::from_secs(secs.min(300));if pacer.retry_after_until.is_none_or(|old|old<until){pacer.retry_after_until=Some(until);}}
+}
 impl CallFailure {
     pub fn new(message: impl Into<String>) -> Self {
         Self { message: message.into(), status: None, retry_after: None }
@@ -249,6 +280,7 @@ pub async fn chat_single(config:&AIConfig,model:&str,mut body:Value,timeout:u64)
     body["stream"]=json!(false);
     let base=config.base_url.trim_end_matches('/');
     let url=if base.ends_with("/v1"){format!("{base}/chat/completions")}else{format!("{base}/v1/chat/completions")};
+    pace_free_request(config,None).await;
     let started=Instant::now();
     let response=client.post(&url).bearer_auth(&config.api_key).json(&body)
         .timeout(Duration::from_secs(timeout)).send().await
@@ -261,6 +293,7 @@ pub async fn chat_single(config:&AIConfig,model:&str,mut body:Value,timeout:u64)
             .and_then(|v|v.to_str().ok()).and_then(|v|v.trim().parse::<u64>().ok());
         let detail=response.json::<Value>().await.unwrap_or(Value::Null);
         let detail=detail["error"]["message"].as_str().unwrap_or("").replace(&config.api_key,"[redacted]");
+        note_free_retry_after(config,retry_after);
         return Err(CallFailure::with_status(format!("HTTP {code}：{}",detail.chars().take(200).collect::<String>()),code,retry_after));
     }
     let value=response.json::<Value>().await.map_err(|_|CallFailure::new("响应不是有效JSON"))?;
@@ -538,38 +571,40 @@ pub const COUNCIL_TOTAL_SECS:u64=240;
 fn council_remaining(first:bool,since:Duration)->Duration {
     Duration::from_secs(if first {COUNCIL_IDLE_SECS}else{COUNCIL_FIRST_PACKET_SECS}).saturating_sub(since)
 }
-pub async fn council_chat_auto(config:&AIConfig,body:Value,progress:&(dyn Fn(&str)+Sync))->Result<Value,String>{
-    let mut errors=Vec::new();
+pub async fn council_chat_auto(config:&AIConfig,body:Value,progress:&(dyn Fn(&str)+Sync))->Result<Value,CallFailure>{
+    let mut errors=Vec::new();let mut last=None;
     for model in plan_models(config){
         match council_chat_single(config,&model,body.clone(),progress).await {
-            Ok(value)=>return Ok(value),Err(e)=>{errors.push(format!("{model}: {e}"));progress("本端点暂不可用，正在尝试下一免费端点");}
+            Ok(value)=>return Ok(value),Err(e)=>{errors.push(format!("{model}: {}",e.message));last=Some(e);progress("本端点暂不可用，正在尝试下一免费端点");}
         }
     }
-    Err(errors.join("；"))
+    let mut failure=last.unwrap_or_else(||CallFailure::new("没有可用的免费模型端点"));failure.message=errors.join("；");Err(failure)
 }
 /// Committee text generation: first useful packet 35s, useful-packet idle 45s, total 240s.
-pub async fn council_chat_single(config: &AIConfig, model: &str, mut body: Value, progress: &(dyn Fn(&str)+Sync)) -> Result<Value,String> {
-    validate(config)?;
-    if config.provider!="openrouter" || config.api_key.is_empty() {return Err("委员会需要 OpenRouter 密钥".into());}
+pub async fn council_chat_single(config: &AIConfig, model: &str, mut body: Value, progress: &(dyn Fn(&str)+Sync)) -> Result<Value,CallFailure> {
+    validate(config).map_err(CallFailure::new)?;
+    if config.provider!="openrouter" || config.api_key.is_empty() {return Err(CallFailure::new("委员会需要 OpenRouter 密钥"));}
     body["model"]=json!(model); body["stream"]=json!(true);body["provider"]=zero_price_provider();
     let started=Instant::now();
     let url=format!("{}/chat/completions",config.base_url.trim_end_matches('/'));
-    let mut response=tokio::time::timeout(Duration::from_secs(COUNCIL_FIRST_PACKET_SECS),client(config)?.post(url).bearer_auth(&config.api_key).json(&body).timeout(Duration::from_secs(COUNCIL_TOTAL_SECS)).send()).await
-        .map_err(|_|"模型35秒内未返回响应头".to_string())?.map_err(|e|format!("模型连接失败：{e}"))?;
-    if !response.status().is_success() {return Err(format!("HTTP {}",response.status().as_u16()));}
+    pace_free_request(config,Some(progress)).await;
+    let client=client(config).map_err(CallFailure::new)?;
+    let mut response=tokio::time::timeout(Duration::from_secs(COUNCIL_FIRST_PACKET_SECS),client.post(url).bearer_auth(&config.api_key).json(&body).timeout(Duration::from_secs(COUNCIL_TOTAL_SECS)).send()).await
+        .map_err(|_|CallFailure::new("模型35秒内未返回响应头"))?.map_err(|_|CallFailure::new("模型连接失败"))?;
+    if !response.status().is_success(){let status=response.status().as_u16();let retry_after=response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v|v.to_str().ok()).and_then(|v|v.trim().parse::<u64>().ok());let detail=response.json::<Value>().await.unwrap_or(Value::Null);let error_type=detail["error"]["metadata"]["error_type"].as_str().or_else(||detail["error"]["error_type"].as_str()).unwrap_or("");let message=detail["error"]["message"].as_str().unwrap_or("请求未完成").replace(&config.api_key,"[redacted]");note_free_retry_after(config,retry_after);return Err(CallFailure::with_status(format!("HTTP {status}{}：{}",if error_type.is_empty(){String::new()}else{format!(" ({error_type})")},message.chars().take(260).collect::<String>()),status,retry_after));}
     let mut pending=SseLines::default(); let mut text=String::new(); let mut finish=Value::Null;let mut usage=Value::Null;
     let mut useful=started;let mut first=false;let mut done=false;let mut last_notice=started;
     loop {
         let remaining=council_remaining(first,useful.elapsed());
-        if remaining.is_zero() {return Err(if first {"模型输出停滞超过45秒"}else{"模型35秒内无有效首包"}.into());}
-        let chunk=tokio::time::timeout(remaining,response.chunk()).await.map_err(|_|"模型输出超时或停滞".to_string())?.map_err(|_|"模型流式连接中断".to_string())?;
+        if remaining.is_zero() {return Err(CallFailure::new(if first {"模型输出停滞超过45秒"}else{"模型35秒内无有效首包"}));}
+        let chunk=tokio::time::timeout(remaining,response.chunk()).await.map_err(|_|CallFailure::new("模型输出超时或停滞"))?.map_err(|_|CallFailure::new("模型流式连接中断"))?;
         let eof=chunk.is_none();
-        for line in pending.push(chunk.as_deref().unwrap_or_default(),eof).map_err(|e|e.message)? {
+        for line in pending.push(chunk.as_deref().unwrap_or_default(),eof)? {
             let Some(data)=line.trim().strip_prefix("data:").map(str::trim) else {continue};
             if data=="[DONE]" {done=true;break;}
             if data.is_empty(){continue;}
-            let event:Value=serde_json::from_str(data).map_err(|_|"模型流式JSON损坏")?;
-            if event.get("error").is_some(){return Err("模型流式服务返回错误".into());}
+            let event:Value=serde_json::from_str(data).map_err(|_|CallFailure::new("模型流式JSON损坏"))?;
+            if event.get("error").is_some(){return Err(CallFailure::new(format!("模型流式服务返回错误：{}",event["error"].to_string().chars().take(200).collect::<String>())));}
             let choice=&event["choices"][0];let delta=&choice["delta"];
             if delta["content"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning_details"].as_array().is_some_and(|a|!a.is_empty()) {
                 useful=Instant::now();first=true;
@@ -581,7 +616,7 @@ pub async fn council_chat_single(config: &AIConfig, model: &str, mut body: Value
         }
         if done || eof {break;}
     }
-    if !done || finish.is_null(){return Err("模型流式响应未完整结束".into());}
+    if !done || finish.is_null(){return Err(CallFailure::new("模型流式响应未完整结束"));}
     Ok(json!({"routed_model":model,"model":model,"usage":usage,"choices":[{"message":{"content":text,"role":"assistant"},"finish_reason":finish}]}))
 }
 
@@ -749,6 +784,15 @@ mod tests {
         assert_eq!(request["provider"]["max_price"],zero_price_provider()["max_price"]);
         assert_eq!(request["stream"],true);
         assert_eq!(request["model"],"vendor/temporary-trial");
+    }
+    #[tokio::test]
+    #[ignore = "消耗一次免费额度：验证正式委员会流式链路"]
+    async fn live_council_stream_returns_a_complete_reply(){
+        let config=crate::deepseek_client::load_ai_config();let model=config.model.clone();
+        let result=council_chat_single(&config,&model,json!({"messages":[{"role":"system","content":"你是财务决策助手。"},{"role":"user","content":"只用一句中文回答：已收到。"}],"max_tokens":128,"temperature":0}),&|_|{}).await.expect("正式委员会流式调用失败");
+        assert_eq!(result["choices"][0]["finish_reason"],"stop");
+        assert!(!result["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().is_empty());
+        println!("正式委员会流式模型：{}",result["routed_model"]);println!("usage：{}",result["usage"]);
     }
     #[test] fn council_useful_packet_timers_distinguish_initial_and_active_output(){
         assert_eq!(council_remaining(false,Duration::from_secs(34)),Duration::from_secs(1));

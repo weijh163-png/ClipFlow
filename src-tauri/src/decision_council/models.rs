@@ -180,6 +180,16 @@ pub fn candidates_for(session_id: &str, role_id: &str) -> Vec<String> {
     for offset in 0..assignment.verified.len() {
         out.push(assignment.verified[(start + offset) % assignment.verified.len()].clone());
     }
+    // 短探针通过不代表能稳定完成几千 token 的长方案。若本场已证实某端点
+    // 多次被长度截断，后续角色仍可把它当候补，但优先尝试未截断的实测端点，
+    // 不能让每位专家各自重复等待同一个慢端点的两次预算重试。
+    let degraded: std::collections::HashSet<String> = super::store::open().ok()
+        .map(|conn| super::store::query_json(&conn,
+            "SELECT DISTINCT actual_model FROM dc_api_calls WHERE session_id=?1 AND status IN ('TRUNCATED','BAD_JSON')",
+            &[&session_id]).unwrap_or_default().into_iter()
+            .filter_map(|row| row["actual_model"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    out.sort_by_key(|model| degraded.contains(model));
     out
 }
 
@@ -192,9 +202,10 @@ pub fn candidates_for(session_id: &str, role_id: &str) -> Vec<String> {
 /// 1. 每个角色先拿一个**预留**端点（按角色在阶段内的次序），彼此不重叠；
 /// 2. 名单里多出来的端点作为**后备池**，按次序轮转发，让不同角色优先
 ///    用不同的后备；
-/// 3. 后备端点允许同时出现在多个角色的候选里——真正防"两人共用一个模型"
-///    的是运行时的 `exclude_used` 过滤（谁真的用掉了，这个角色就不再拿它）。
-///    端点稀缺时，共享后备池比让某个角色直接失败更有价值。
+/// 3. 其他角色的预留端点也追加到候选队尾。当前发言专家若自己的端点
+///    截断或超时，必须能立刻换到任一已实测可用模型，而不是困在一个
+///    波动的免费端点上反复退避。首选仍互不相同；运行时会优先剔除已经
+///    实际被用掉的端点，若只能复用则由调用方明确标注非独立验证。
 ///
 /// 返回 `角色 → 候选端点列表`（首选在前）。
 pub fn stage_candidates(
@@ -238,6 +249,14 @@ pub fn stage_candidates(
             }
             candidates.push(model.clone());
             picked.push(model.clone());
+        }
+        // 端点数量恰好等于角色数时，`spare` 为空。旧实现使每个角色只有
+        // 自己的首选，一旦它暂时超时便没有任何候补可切换；因此把其余已
+        // 实测端点补在队尾。它们只会在本角色首选失败后才被使用。
+        for model in verified {
+            if !candidates.contains(model) && !claimed_fallbacks.contains(model) {
+                candidates.push(model.clone());
+            }
         }
         out.push((role_id.clone(), candidates));
     }
@@ -601,6 +620,22 @@ mod tests {
             first.contains(&"c:free".to_string()) || second.contains(&"c:free".to_string()),
             "后备端点 c:free 必须出现在某个候选列表里：{first:?} / {second:?}"
         );
+    }
+
+    /// 只有两个实测端点时，也必须把对方的预留端点作为候补；否则当前
+    /// 专家一旦首选空截断，就会在同一端点上退避而无法完成本轮回答。
+    #[test]
+    fn peer_reservation_is_offered_as_last_resort_fallback() {
+        let assignment = Assignment {
+            verified: vec!["a:free".into(), "b:free".into()],
+            assigned: vec!["a:free".into(), "b:free".into()],
+            probes: Vec::new(),
+            from_cache: false,
+        };
+        let roles = vec!["planner_a".to_string(), "planner_b".to_string()];
+        let allocated = stage_candidates(&assignment, &roles, &[]);
+        assert_eq!(allocated[0].1, vec!["a:free", "b:free"]);
+        assert_eq!(allocated[1].1, vec!["b:free", "a:free"]);
     }
 
     /// 运行时独立性过滤：别的角色实际用掉的端点必须被剔除。

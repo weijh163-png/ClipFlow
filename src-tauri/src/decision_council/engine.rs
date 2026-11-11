@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri::Emitter;
 
-use super::{chatmsg, evidence, models, prompt, quality_gate, render, roles, store};
+use super::{chatmsg, evidence, model_selection, models, prompt, quality_gate, render, roles, store};
 
 // ── 事件出口（真实应用 / 测试静默）─────────────────────────────────
 //
@@ -490,30 +490,39 @@ async fn ask_pinned(
     if candidates.is_empty() {
         return ask_inner(sink, config, session_id, phase, role_id, system, user, max_tokens, None, PinnedKind::Assigned, require_json).await;
     }
-    let mut last_error = String::new();
-    let deadline=tokio::time::Instant::now()+Duration::from_secs(360);
-    for (index, model) in candidates.iter().enumerate() {
-        if runtime(session_id).cancelled.load(Ordering::SeqCst) {return Err("CANCELLED".into());}
-        match tokio::time::timeout_at(deadline,ask_inner(
-            sink, config, session_id, phase, role_id, system, user, max_tokens, Some(model), PinnedKind::Assigned, require_json,
-        )).await.unwrap_or_else(|_|Err("本角色候补总等待达到6分钟，已停止本角色调用".into()))
-        {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                // 最后一个候选失败时不再往下试，把真实原因带出去。
-                if index + 1 == candidates.len() {
-                    return Err(error);
+    let mut last_error=String::new();let mut retry_round=0u32;
+    // 群聊是串行的：本次被主持人选中的专家独占模型调用权。该专家首选失败时，
+    // 只在其已测试候补中切换和退避；成功落库后才会进入下一位专家。
+    loop {
+        let mut temporary=false;let mut retry_after=0u64;
+        for (index,model) in candidates.iter().enumerate(){
+            if runtime(session_id).cancelled.load(Ordering::SeqCst){return Err("CANCELLED".into());}
+            match ask_inner(sink,config,session_id,phase,role_id,system,user,max_tokens,Some(model),PinnedKind::Assigned,require_json).await {
+                Ok(value)=>return Ok(value),Err(error)=>{
+                    temporary|=retryable_failure(&error);retry_after=retry_after.max(retry_after_failure(&error).unwrap_or(0));last_error=visible_failure(&error);
+                    if index+1<candidates.len(){publish(sink,session_id,json!({"session_id":session_id,"phase":phase,"status":"RUNNING","message":format!("{role_id} 在 {model} 上暂未成功，正在换下一个已测试可用模型")}));}
                 }
-                last_error = error;
-                publish(sink, session_id, json!({
-                    "session_id": session_id, "phase": phase, "status": "RUNNING",
-                    "message": format!("{role_id} 在 {model} 上未成功，正在换下一个实测可用模型")
-                }));
             }
         }
+        if !temporary{return Err(last_error);}
+        retry_round=retry_round.saturating_add(1);let wait=retry_after.max((3u64.saturating_mul(1u64<<retry_round.min(4))).min(45));
+        publish(sink,session_id,json!({"session_id":session_id,"phase":phase,"status":"RUNNING","message":format!("{role_id} 的已测试免费模型均暂时忙碌，{} 秒后自动继续，不会跳过本专家",wait)}));
+        tokio::select!{_ = tokio::time::sleep(Duration::from_secs(wait))=>{},_ = async {while !runtime(session_id).cancelled.load(Ordering::SeqCst){tokio::time::sleep(Duration::from_millis(100)).await;}}=>return Err("CANCELLED".into()),}
     }
-    Err(last_error)
 }
+fn retryable_failure(error:&str)->bool{
+    error.contains("[retryable=true]")
+        || crate::ai_provider::transient_error(error)
+        // 流式免费端点偶发在首个 token 前停滞，或连接建立阶段直接断开。
+        // 这不是角色答案无效，更不是配置永久错误；当前专家应先在同一批
+        // 已测候补中重试，不能把一次短暂网络/路由波动升级为整场会议失败。
+        || error.contains("模型输出超时或停滞")
+        || error.contains("模型连接失败")
+        || error.contains("请求挂起")
+        || error.contains("连接超时")
+}
+fn retry_after_failure(error:&str)->Option<u64>{error.split("[retry_after=").nth(1)?.split(']').next()?.parse().ok()}
+fn visible_failure(error:&str)->String{error.split(" [retryable=").next().unwrap_or(error).trim().to_string()}
 
 /// 读取本场角色快照里的模型覆盖（冻结配置，避免会话中途改角色影响可复现性）。
 fn ordered_candidates(mut available:Vec<String>,preferred:Option<String>,fixed:bool)->Vec<String>{
@@ -621,6 +630,26 @@ async fn with_watchdog_secs<T>(
     }
 }
 
+/// 免费模型的 `max_tokens` 同时会被推理与正文消耗。长 JSON 若只靠服务端
+/// 截止，容易在最后一个数组或括号处断开；按阶段给出可完成的正文上限，
+/// 并明确“先闭合 JSON”，能显著减少无效重试。
+fn output_budget_instruction(phase: &str) -> String {
+    let (limit, shape) = match phase {
+        "DISCUSSION_SELECT" => (180, "只给一个角色、一个原因；不要复述上下文。"),
+        "TRIAGE" | "CONTRACT" => (800, "每个数组最多 3 项；每项最多一句。"),
+        "INDEPENDENT_PROPOSALS" | "RECHECK_REVISION" => (1100, "steps 与 claims 各最多 4 项，risks 与 conditions 各最多 2 项；每个字符串最多约 60 字。"),
+        "REVISE" => (900, "只保留修订后必需的 steps/claims（各最多 3 项）与 changes（最多 2 项）；不得逐段复写上一版方案。"),
+        "AUDIT" | "CHALLENGE" => (700, "reviews/responses 最多 3 项，争议与失效条件各最多 2 项；每项只写一个可核验要点。"),
+        "SYNTHESIZE" | "REPORT" => (1100, "steps 最多 4 项，备选/不选理由/前提/预警各最多 2 项；流程图节点最多 4 个、边最多 3 条，且不得重复步骤内容。"),
+        "REPORT_REVIEW" => (360, "issues 最多 3 项；notes 只写一句结论。"),
+        "DISCUSSION" => (500, "只回应当前问题；最多 3 个要点。"),
+        _ => (700, "数组最多 3 项，每项最多一句。"),
+    };
+    format!(
+        "【输出长度纪律】本次 JSON 的说明性中文总量控制在约 {limit} 字以内；先给关键结论和必要字段，再补充理由。{shape} 必须在 token 上限前输出完整、可解析的 JSON（包括所有右括号）；宁可删去次要展开，也不能输出半截 JSON。"
+    )
+}
+
 async fn ask_inner(
     sink: &Sink,
     config: &AIConfig,
@@ -646,10 +675,10 @@ async fn ask_inner(
     // 最终兜底：无论 system 从哪条路径来（角色提示词、阶段内联提示词、
     // 模型探针），都保证带上全局表达规则。`with_plain_language_rule` 是
     // 幂等的，已经带过的不会重复追加。
-    let system = prompt::with_plain_language_rule(system);
+    let system = format!("{}\n{}", prompt::with_plain_language_rule(system), output_budget_instruction(phase));
     for attempt in 0..3 {
         if runtime(session_id).cancelled.load(Ordering::SeqCst) {return Err("CANCELLED".into());}
-        let body = json!({
+        let mut body = json!({
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": &user}
@@ -657,6 +686,8 @@ async fn ask_inner(
             "max_tokens": budget,
             "temperature": 0.35
         });
+        let planned_model=pinned.as_deref().unwrap_or(&config.model);
+        if model_selection::disable_reasoning(config,planned_model){body["reasoning"]=json!({"enabled":false});}
         let started = Instant::now();
         let progress_sink = sink.clone();
         let progress_sid = session_id.to_string();
@@ -712,41 +743,43 @@ async fn ask_inner(
                     // 服务端挂起不返回、代理层吞掉连接重置时都可能失效。
                     // 这里在**最外层**用 `tokio::time::timeout` 兜一个硬上限，
                     // 超时即视为该端点本轮失败，走换端点路径，不让会议卡死。
-                    match with_watchdog_secs(245, async {
+                    // 已通过短探针的免费模型不应让一个无首字的半开连接占用数分钟；
+                    // 流内仍有首包/空闲监测，120 秒仅兜住完全挂死的外层调用。
+                    match with_watchdog_secs(120, async {
                         crate::ai_provider::council_chat_single(config, model, body.clone(), &progress).await
-                            .map(|value|(value,0u64)).map_err(crate::ai_provider::CallFailure::new)
+                            .map(|value|(value,0u64))
                     })
                     .await
                     {
                         Watchdog::Finished(Ok((value, _ms))) => break Ok(value),
-                        Watchdog::Finished(Err(failure)) => break Err(failure.message),
+                        Watchdog::Finished(Err(failure)) => break Err(failure),
                         Watchdog::TimedOut => {
                             // 看门狗超时：如实判该端点本轮不可用，交由调用方换端点。
                             let message = format!(
                                 "{model} 在 {} 秒内未返回（请求挂起），本轮判定该端点不可用",
-                                245
+                                120
                             );
                             publish(sink, session_id, json!({
                                 "session_id": session_id, "phase": phase, "status": "RUNNING",
-                                "message": format!("{model} 请求总时长超过245秒，正在换端点重试")
+                                "message": format!("{model} 请求总时长超过120秒，正在换端点重试")
                             }));
-                            break Err(message);
+                            break Err(crate::ai_provider::CallFailure::new(message));
                         }
                     }
                 }
             }
             // 非定点路径同样需要看门狗（缺陷 Q）：流式进度接口更容易半开挂起。
             None => match tokio::time::timeout(
-                Duration::from_secs(245),
+                Duration::from_secs(120),
                 crate::ai_provider::council_chat_auto(config, body, &progress),
             )
             .await
             {
                 Ok(result) => result,
-                Err(_elapsed) => Err(format!(
+                Err(_elapsed) => Err(crate::ai_provider::CallFailure::new(format!(
                     "请求挂起超过 {} 秒，本轮判定该端点不可用",
-                    245
-                )),
+                    120
+                ))),
             },
         }};
         let cancelled=async {loop {if runtime(session_id).cancelled.load(Ordering::SeqCst){break;}tokio::time::sleep(Duration::from_millis(100)).await;}};
@@ -789,7 +822,10 @@ async fn ask_inner(
                             if truncated { "TRUNCATED" } else { "BAD_JSON" },
                             Some(&format!("{error}；finish_reason={finish}；原始开头：{}", content.chars().take(200).collect::<String>())),
                         );
-                        if truncated && attempt < 2 && budget < 8000 {
+                        // 同一端点只允许一次加预算自救；第二次仍截断说明它不适合
+                        // 当前长方案，立刻释放给 ask_pinned 的实测候补，不能连续
+                        // 消耗三次 60+ 秒请求。
+                        if truncated && attempt == 0 && budget < 8000 {
                             budget = (budget * 3 / 2).min(8000);
                             publish(sink, session_id, json!({
                                 "session_id": session_id, "phase": phase, "status": "RUNNING",
@@ -816,12 +852,13 @@ async fn ask_inner(
                 }
             }
             Err(error) => {
-                let safe = error.replace(&config.api_key, "[redacted]");
+                let safe = error.message.replace(&config.api_key, "[redacted]");
+                let retry_tag=format!(" [retryable={}]{}",error.retryable(),error.retry_after.map(|seconds|format!(" [retry_after={seconds}]")).unwrap_or_default());
                 if let Some(model) = pinned.clone() {
                     if kind == PinnedKind::Assigned {
                         // 自动分配的实测模型失败：交给调用方换下一个实测可用模型。
                         record_call(session_id, phase, role_id, &model, &model, latency, Value::Null, "ASSIGNED_UNAVAILABLE", Some(&safe));
-                        return Err(format!("实测可用模型 {model} 本轮不可用（{safe}）"));
+                        return Err(format!("实测可用模型 {model} 本轮不可用（{safe}）{retry_tag}"));
                     }
                     // 定点模型失败：按用户设置的回退策略处理，绝不无提示换模型。
                     record_call(session_id, phase, role_id, &model, &model, latency, Value::Null, "OVERRIDE_UNAVAILABLE", Some(&safe));
@@ -841,7 +878,8 @@ async fn ask_inner(
                 // 失败时也必须留下"实际打到哪个端点"，
                 // 否则事后无法判断该换端点还是该加预算。
                 let actual = attempted_models(&safe);
-                if truncated && attempt < 2 && budget < 8000 {
+                // 自动队列也只对截断做一次加预算重试，避免慢端点拖住整场会议。
+                if truncated && attempt == 0 && budget < 8000 {
                     record_call(session_id, phase, role_id, &config.model, &actual, latency, Value::Null, "TRUNCATED", Some(&safe));
                     budget = (budget * 3 / 2).min(8000);
                     publish(sink, session_id, json!({
@@ -1441,7 +1479,16 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             .unwrap_or_default();
         // 运行时独立性过滤（V6.1 P0-2）：别的策论人**实际用过**的端点，
         // 这个策论人不再拿。静态分配只能保证首选不同，回退路径必须靠这里拦。
-        let candidates: Vec<String> = models::exclude_used(&assigned, &planner_used_models);
+        let mut candidates: Vec<String> = models::exclude_used(&assigned, &planner_used_models);
+        // 同模型只能作为最后候补：先给本角色保留的独立端点机会；一旦它
+        // 截断、超时或临时限流，立刻尝试已被上一位策论人用过的实测端点。
+        // 不能把这个候补留给 ask_pinned 的所有退避轮之后，否则一个波动的
+        // 免费端点会无限占住当前专家，永远轮不到真正可用的模型。
+        for used in &planner_used_models {
+            if !candidates.contains(used) {
+                candidates.push(used.clone());
+            }
+        }
         emit(sink, session_id, STAGE_PROPOSALS, STATUS_RUNNING, &format!("{name} 正在独立提案"));
         let thinking_contract = if roles::is_thinking_role(&role) {
             "\n【思维专家共用结构】除候选方案必要字段外，尽量在 JSON 中保留 summary、facts、assumptions、key_insights、options、objections、recommendation、risks、action_items、decision_triggers、evidence_refs；没有可靠内容可省略，不能为填字段编造。第一性原理可补 hidden_assumptions/reconstructed_options；钢人辩论可补 strongest_cases/decisive_variables；最小实验可补 hypothesis/experiment_plan/success_criteria；跨领域可补 source_domain/transfer_mechanism/analogy_limitations。"
@@ -1460,19 +1507,22 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             &candidates, true,
         ).await;
         // 第二轮（V6.1 P0-1 实测修正）：第一轮全部候选失败时，
-        // 用本场**实测可用、且没被别的策论人用过**的端点再试一次。
+        // 用本场其余实测可用端点再试一次。
         //
         // 2026-10-25 实测：只有 2 个端点可用时，planner_b 的首选端点连续截断，
         // 而 `exclude_used` 把另一个策论人用过的端点也剔了 → 候选列表为空 →
         // 角色直接失败，整场会议卡在提案阶段。
-        // 这里允许在**不与别人重复**的前提下，把本场实测名单里剩下的端点也试一遍；
-        // 若确实一个都不剩，就如实失败（不假装成功）。
+        // 过去这里把已由另一位策论人成功使用的端点永久排除。实际账户往往只
+        // 有两个免费端点：乙的 Lightning 多次因 reasoning 耗尽而空截断时，
+        // 明明可用的 Ultra 却不允许作为候补，整场会议被单一端点拖死。
+        //
+        // 现在仍优先保持端点互斥；但在本专家自己的候选已全部失败之后，允许
+        // 复用另一个已实测可用端点作为**最后候补**。这符合“当前专家必须先
+        // 回答完，失败才换模型”的会话语义。成功后下方会明确写入
+        // model_independence=false，绝不把同模型的两条角色答案冒充双模型验证。
         if outcome.is_err() && frozen_role_models(session_id).is_none() {
-            let leftovers: Vec<String> = models::exclude_used(
-                &assignment.verified,
-                &planner_used_models,
-            );
-            let extra: Vec<String> = leftovers
+            let extra: Vec<String> = assignment
+                .verified
                 .iter()
                 .filter(|m| !candidates.contains(m))
                 .cloned()
@@ -1480,7 +1530,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             if !extra.is_empty() {
                 publish(sink, session_id, json!({
                     "session_id": session_id, "phase": STAGE_PROPOSALS, "status": STATUS_RUNNING,
-                    "message": format!("{name} 的首选端点未成功，正在改用本场另一个实测可用端点重试")
+                    "message": format!("{name} 的独立候选端点未成功，正在改用本场另一个实测可用端点完成本次回答；模型独立性将如实标注")
                 }));
                 outcome = ask_pinned(
                     sink, &config, session_id, STAGE_PROPOSALS, &role,
@@ -1608,7 +1658,14 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             .find(|(id, _)| id == &role_id)
             .map(|(_, list)| list.clone())
             .unwrap_or_default();
-        let audit_candidates: Vec<String> = models::exclude_used(&assigned, &reviewer_used_models);
+        let mut audit_candidates: Vec<String> = models::exclude_used(&assigned, &reviewer_used_models);
+        // 与独立提案相同：已用端点是保留给本审查者的最后候补，而不是
+        // 让当前端点耗尽所有退避轮后才考虑。模型复用会在成功落库时留痕。
+        for used in &reviewer_used_models {
+            if !audit_candidates.contains(used) {
+                audit_candidates.push(used.clone());
+            }
+        }
         let audit_user = role_prompt(&ctx, &role_id);
         let audit_prompt_text = prompt::audit_prompt(&brief, &plans_text, &name, &focus);
         let mut audit_outcome = ask_pinned(
@@ -1622,12 +1679,12 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             &audit_candidates, true,
         ).await;
         // 换端点再试一次（与提案阶段同因）：端点少时首选一失败就只剩空候选。
+        // 先保留审查者端点互斥；当前审查者自己的候选都失败后，才允许
+        // 借用已经被另一审查者用过的实测端点，确保本轮审查不会因为一台
+        // 免费模型空截断而直接消失。复用会在下方留痕为非独立审查。
         if audit_outcome.is_err() && frozen_role_models(session_id).is_none() {
-            let leftovers: Vec<String> = models::exclude_used(
-                &reviewer_assignment.verified,
-                &reviewer_used_models,
-            );
-            let extra: Vec<String> = leftovers
+            let extra: Vec<String> = reviewer_assignment
+                .verified
                 .iter()
                 .filter(|m| !audit_candidates.contains(m))
                 .cloned()
@@ -1635,7 +1692,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             if !extra.is_empty() {
                 publish(sink, session_id, json!({
                     "session_id": session_id, "phase": STAGE_AUDIT, "status": STATUS_RUNNING,
-                    "message": format!("{name} 的首选端点未成功，正在改用本场另一个实测可用端点重试")
+                    "message": format!("{name} 的独立候选端点未成功，正在改用本场另一个实测可用端点完成审查；模型独立性将如实标注")
                 }));
                 audit_outcome = ask_pinned(
                     sink, &config, session_id, STAGE_AUDIT, &role_id,
@@ -2740,6 +2797,20 @@ mod tests {
         assert_eq!(super::ordered_candidates(models.clone(),Some("backup:free".into()),true),vec!["backup:free","fast:free"]);
         assert_eq!(super::ordered_candidates(models.clone(),Some("trial".into()),true),vec!["trial","fast:free","backup:free"]);
         assert_eq!(super::ordered_candidates(models,Some("other:free".into()),false),vec!["fast:free","backup:free"]);
+    }
+    #[test] fn temporary_failure_keeps_the_same_expert_task_retryable(){
+        let error="实测可用模型 fast:free 本轮不可用（HTTP 429） [retryable=true] [retry_after=12]";
+        assert!(super::retryable_failure(error));assert_eq!(super::retry_after_failure(error),Some(12));
+        assert_eq!(super::visible_failure(error),"实测可用模型 fast:free 本轮不可用（HTTP 429）");
+        assert!(super::retryable_failure("ultra:free: 模型输出超时或停滞；lightning:free: 模型连接失败"));
+        assert!(!super::retryable_failure("HTTP 401：密钥无效"));
+    }
+    #[test] fn long_structured_phases_receive_a_completion_first_output_limit(){
+        let proposal=super::output_budget_instruction("INDEPENDENT_PROPOSALS");
+        let selector=super::output_budget_instruction("DISCUSSION_SELECT");
+        assert!(proposal.contains("1100") && proposal.contains("steps 与 claims 各最多 4 项") && proposal.contains("完整、可解析的 JSON"));
+        assert!(selector.contains("180"));
+        assert_ne!(proposal,selector);
     }
     use super::*;
 

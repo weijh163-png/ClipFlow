@@ -196,6 +196,22 @@ fn discussion_context(conn: &Connection, session_id: &str, role: &str,
 async fn choose_speaker(sink: &engine::Sink, config: &AIConfig, conn: &Connection,
                         session_id: &str, run_id: &str, roster: &[String], inherited: &Value,
                         turn: usize, previous_id: Option<&str>, spoken: &[String]) -> Result<Option<SpeakerChoice>, String> {
+    // 本轮新补充优先交给被明确追问的专家，当前专家任务完成前不再选下一位。
+    if let Some(message)=run_messages(conn,session_id,run_id).into_iter().rev().find(|row|row["role_id"].as_str()==Some("user")&&row["meta"]["handling_status"].as_str()==Some("PENDING_IN_RUN")){
+        let message_id=message["id"].as_str().map(str::to_string);let content=message["content"].as_str().unwrap_or("");
+        let targeted=message["meta"]["target_role_id"].as_str().filter(|role|roster.iter().any(|known|known==role)).map(str::to_string).or_else(||local_direct_target(conn,content,roster));
+        if let (Some(role),Some(reply_to))=(targeted,message_id){return Ok(Some(SpeakerChoice{role,reply_to:Some(reply_to),reason:"用户在本轮讨论中追加了明确追问".into()}));}
+    }
+    // 当前专家已经完整落库后，若他明确向另一角色追问，就本地直接交棒，
+    // 不再为“该由谁回答”额外消耗一次免费模型请求。这里绝不猜测：没有
+    // 明确问句或没有角色归属，仍交由主持模型判断。
+    if let Some(previous)=previous_id {
+        if let Some(message)=store::one(conn,"SELECT content FROM dc_messages WHERE session_id=?1 AND id=?2",&[&session_id,&previous]) {
+            if let Some(role)=local_direct_target(conn,message["content"].as_str().unwrap_or(""),roster) {
+                return Ok(Some(SpeakerChoice{role,reply_to:Some(previous.to_string()),reason:"上一位专家明确追问该角色，本地直接交棒".into()}));
+            }
+        }
+    }
     if turn == 0 {
         if let Some(role) = inherited["target_role"]["id"].as_str().filter(|id| roster.iter().any(|item| item == id)) {
             let reply_to = inherited["reply_to_message"]["id"].as_str().map(str::to_string).or_else(||
@@ -219,23 +235,25 @@ async fn choose_speaker(sink: &engine::Sink, config: &AIConfig, conn: &Connectio
             row["name"].as_str().unwrap_or(""), row["duty"].as_str().unwrap_or(""),
             row["capability"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n");
     let saved_messages = run_messages(conn, session_id, run_id);
+    let pending_user=saved_messages.iter().any(|row|row["role_id"].as_str()==Some("user")&&row["meta"]["handling_status"].as_str()==Some("PENDING_IN_RUN"));
     let transcript = saved_messages.iter().rev().take(14).rev()
         .map(|row| format!("[{}] {}：{}", row["id"].as_str().unwrap_or(""),
             row["role_name"].as_str().unwrap_or(""), row["content"].as_str().unwrap_or("")))
         .collect::<Vec<_>>().join("\n\n");
-    let user = format!("【原议题】\n{}\n\n【本轮用户要求】\n{}\n\n【可选发言人】\n{}\n\n【本轮已保存发言】\n{}\n\n【已经发言的角色】{}\n\n选择下一位真正能减少决策不确定性的专家。明确追问优先；可以让已发言者再次回答。若剩余内容只能由用户/客户确认，或继续发言不会改变建议，decision 写 FINISH。不要为了轮流表态而选人。只输出 JSON：{{\"decision\":\"SPEAK|FINISH\",\"role_id\":\"\",\"reply_to_message_id\":\"\",\"reason\":\"\"}}。reply_to_message_id 必须来自上述记录。",
+    let user = format!("【原议题】\n{}\n\n【本轮用户要求】\n{}\n\n【可选发言人】\n{}\n\n【本轮已保存发言】\n{}\n\n【已经发言的角色】{}\n\n选择下一位真正能减少决策不确定性的专家。明确追问优先；可以让已发言者再次回答。{}若剩余内容只能由用户/客户确认，或继续发言不会改变建议，decision 写 FINISH。不要为了轮流表态而选人。只输出 JSON：{{\"decision\":\"SPEAK|FINISH\",\"role_id\":\"\",\"reply_to_message_id\":\"\",\"reason\":\"\"}}。reply_to_message_id 必须来自上述记录。",
         inherited["original_issue"].as_str().unwrap_or(""), inherited["user_request_this_run"].as_str().unwrap_or(""),
-        roles_text, transcript, spoken.join("、"));
+        roles_text, transcript, spoken.join("、"),if pending_user{"本轮有尚未回应的用户补充，必须先选择能回应它的专家，不得 FINISH。"}else{""});
     let selector_system = "你是会议主持人，只负责判断下一位应该回答谁的问题，不替专家作答。提到某人不等于向他发问；以疑问和职责是否匹配为准。";
     let (parsed, _, _) = engine::ask_for_lens(sink, config, session_id, "DISCUSSION_SELECT", "orchestrator",
         selector_system, &user, 420).await?;
-    if parsed["decision"].as_str() == Some("FINISH") && turn > 0 { return Ok(None); }
+    if parsed["decision"].as_str() == Some("FINISH") && turn > 0 && !pending_user { return Ok(None); }
     let role = parsed["role_id"].as_str().filter(|id| roster.iter().any(|item| item == id))
         .map(str::to_string).or_else(|| roster.iter().find(|id| !spoken.contains(id)).cloned())
         .or_else(|| roster.first().cloned()).ok_or_else(|| "本轮没有可用专家".to_string())?;
+    let pending_id=saved_messages.iter().rev().find(|row|row["role_id"].as_str()==Some("user")&&row["meta"]["handling_status"].as_str()==Some("PENDING_IN_RUN")).and_then(|row|row["id"].as_str()).map(str::to_string);
     let reply_to = parsed["reply_to_message_id"].as_str().filter(|id| store::one(conn,
         "SELECT id FROM dc_messages WHERE session_id=?1 AND id=?2", &[&session_id,id]).is_some())
-        .map(str::to_string).or_else(|| previous_id.map(str::to_string));
+        .map(str::to_string).or_else(||pending_id).or_else(|| previous_id.map(str::to_string));
     Ok(Some(SpeakerChoice { role, reply_to,
         reason: parsed["reason"].as_str().unwrap_or("主持人根据当前未决问题选择").to_string() }))
 }
@@ -408,6 +426,11 @@ fn participant_status(conn: &Connection, run_id: &str, role: &str, status: &str,
     let _ = conn.execute("UPDATE dc_discussion_run_participants SET status=?3,last_error=?4,updated_at=?5 WHERE run_id=?1 AND role_id=?2",
         params![run_id,role,status,error,store::now()]);
 }
+fn mark_user_message_applied(conn:&Connection,message_id:&str,run_id:&str){
+    let Some(row)=store::one(conn,"SELECT role_id,meta FROM dc_messages WHERE id=?1",&[&message_id]) else{return};
+    if row["role_id"].as_str()!=Some("user")||row["meta"]["run_id"].as_str()!=Some(run_id){return;}
+    let mut meta=row["meta"].clone();meta["handling_status"]=json!("APPLIED");let _=conn.execute("UPDATE dc_messages SET meta=?2 WHERE id=?1",params![message_id,meta.to_string()]);
+}
 
 fn apply_followup_answer(content: &mut Value, answer: &Value, summary: &str, keep: bool) {
     if keep { return; }
@@ -475,7 +498,9 @@ async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, ro
         synthesis = output.synthesis;
         response = output.rounds.last().map(|r| r.parsed.clone()).unwrap_or(Value::Null);
     } else {
-        let max_turns = (rounds as usize * 3).clamp(2, 8);
+        // rounds 表示讨论深度；正常结束由主持人 FINISH 决定。此保护只限制成功
+        // 发言的无意义重复，单个专家的候补/退避不消耗它。
+        let max_turns = (rounds as usize * 8).clamp(8, 24);
         let mut previous_id = context["reply_to_message"]["id"].as_str().map(str::to_string);
         let mut spoken = Vec::<String>::new();
         let mut turn_ids = Vec::<String>::new();
@@ -523,6 +548,7 @@ async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, ro
                     previous_id = Some(id.clone());
                     turn_ids.push(id);
                     spoken.push(role.clone());
+                    if let Some(reply_to)=choice.reply_to.as_deref(){mark_user_message_applied(&conn,reply_to,run_id);}
                     participant_status(&conn, run_id, &role, "SPOKE", None);
                     event(app, session_id, &format!("{name} 已回应当前问题"), "RUNNING");
                 }
@@ -620,7 +646,8 @@ async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, ro
         params![run_id,store::now()]).map_err(|e| e.to_string())?;
     let user_messages = store::query_json(&tx,
         "SELECT id,meta FROM dc_messages WHERE session_id=?1 AND role_id='user' ORDER BY seq", &[&session_id])?;
-    for row in user_messages.into_iter().filter(|row| row["meta"]["run_id"].as_str() == Some(run_id)) {
+    for row in user_messages.into_iter().filter(|row| row["meta"]["run_id"].as_str() == Some(run_id)
+        && row["meta"]["handling_status"].as_str()==Some("PROCESSING")) {
         let mut meta = row["meta"].clone();
         meta["handling_status"] = json!("APPLIED");
         tx.execute("UPDATE dc_messages SET meta=?2 WHERE id=?1",

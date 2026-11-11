@@ -787,9 +787,9 @@ pub fn dc_user_message_with_target(session_id: String, text: String,
     let target_role = target_role_id.filter(|id| conn.query_row(
         "SELECT COUNT(*) FROM dc_roles WHERE id=?1 AND enabled=1", [id], |row| row.get::<_, i64>(0),
     ).unwrap_or(0) == 1);
-    let pending: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM dc_discussion_runs WHERE session_id=?1 AND status='RUNNING'",
-        [&session_id], |row| row.get(0)).unwrap_or(0);
+    let active_run: Option<String> = conn.query_row(
+        "SELECT id FROM dc_discussion_runs WHERE session_id=?1 AND status='RUNNING' ORDER BY started_at DESC LIMIT 1",
+        [&session_id], |row| row.get(0)).ok();
     let seq: i64 = conn
         .query_row(
             "SELECT COALESCE(MAX(seq),0)+1 FROM dc_messages WHERE session_id=?1",
@@ -801,9 +801,9 @@ pub fn dc_user_message_with_target(session_id: String, text: String,
         "INSERT INTO dc_messages(id,session_id,seq,role_id,role_name,phase,kind,content,model,meta,created_at)
          VALUES(?1,?2,?3,'user','你','','user_message',?4,NULL,?5,?6)",
         rusqlite::params![store::uid("msg"), session_id, seq, text.trim(),
-            json!({"next_run_only":pending > 0,"reply_to_message_id":reply_to,
+            json!({"run_id":active_run,"reply_to_message_id":reply_to,
                 "target_role_id":target_role,
-                "handling_status":if pending > 0 { "NEXT_RUN" } else { "RECORDED" }}).to_string(), store::now()],
+                "handling_status":if active_run.is_some() { "PENDING_IN_RUN" } else { "RECORDED" }}).to_string(), store::now()],
     )
     .map_err(|e| format!("写入消息失败：{e}"))?;
     Ok(())

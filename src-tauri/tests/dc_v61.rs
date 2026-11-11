@@ -194,7 +194,6 @@ fn assert_report_invariants(session_id: &str, data: &Value) {
     for (field, why) in [
         ("steps", "可执行步骤"),
         ("conditions", "触发条件"),
-        ("why_this", "首选理由"),
         ("why_not_others", "为何不选其他（取舍逻辑）"),
         ("warning_thresholds", "失败回退/预警阈值"),
     ] {
@@ -203,6 +202,13 @@ fn assert_report_invariants(session_id: &str, data: &Value) {
             "首选方案缺少「{why}」（contract: recommendation.{field}）"
         );
     }
+    // `why_this` 的产品契约是“连贯理由段落”（见 synthesize_prompt 与
+    // render::markdown），不是数组。此前把它和 steps 等列表混检，会把
+    // 已正确渲染的真实报告误判为缺字段。
+    assert!(
+        rec["why_this"].as_str().is_some_and(|v| !v.trim().is_empty()),
+        "首选方案缺少「首选理由」（contract: recommendation.why_this）"
+    );
     // 备选方案必须存在且带标题。
     let alts = content["alternatives"].as_array().cloned().unwrap_or_default();
     assert!(!alts.is_empty(), "报告必须给出备选方案");
