@@ -39,6 +39,7 @@ export default function CouncilApp() {
   const [evalOpen, setEvalOpen] = useState(false)
   const [modelOpen, setModelOpen] = useState(false)
   const [live, setLive] = useState<string>("")
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [toast, setToast] = useState<{ tone: "info" | "error" | "ok"; text: string } | null>(null)
   const [loading, setLoading] = useState(false)
   const [traceMessageId, setTraceMessageId] = useState("")
@@ -95,6 +96,14 @@ export default function CouncilApp() {
         return
       }
       if (payload.message) setLive(String(payload.message))
+      if (payload.status === "STREAMING" && payload.role_id && payload.delta) {
+        const role = String(payload.role_id); const delta = String(payload.delta)
+        setDrafts(current => ({ ...current, [role]: `${current[role] || ""}${delta}`.slice(-6000) }))
+      }
+      if ((payload.status === "STREAM_COMPLETE" || payload.status === "STREAM_FAILED") && payload.role_id) {
+        const role = String(payload.role_id)
+        setDrafts(current => { const next = { ...current }; delete next[role]; return next })
+      }
       if (payload.status === "FAILED" && payload.message) notify(String(payload.message), "error")
       void loadSessions()
       if (currentIdRef.current) void loadBundle(currentIdRef.current)
@@ -120,6 +129,7 @@ export default function CouncilApp() {
   useEffect(() => {
     if (!currentId) { setBundle(null); return }
     setLive("")
+    setDrafts({})
     setTraceMessageId("")
     void loadBundle(currentId)
   }, [currentId, loadBundle])
@@ -348,6 +358,7 @@ export default function CouncilApp() {
               {tab === "chat" && (
                 <ChatView
                   bundle={bundle}
+                  liveDrafts={drafts}
                   focusMessageId={traceMessageId}
                   onStartDiscussion={startDiscussion}
                   onInviteRole={roleId => run("邀请专家", () => api.inviteDiscussionRole(bundle.session.id, roleId))}
@@ -435,20 +446,38 @@ function triageLabel(triage: string): string {
   return map[triage] || triage
 }
 
+const READING_STAGES = ["理解议题", "专家提案", "交叉讨论", "修订方案", "主席定稿"]
+function readerStage(bundle: Bundle, stageIndex: number) {
+  if (stageIndex >= STAGES.length) return 5
+  const stage = bundle.session.stage
+  if (["CREATED", "TRIAGE", "EVIDENCE_PREP"].includes(stage)) return 0
+  if (stage === "INDEPENDENT_PROPOSALS") return 1
+  if (["AUDIT", "TARGETED_CHALLENGE", "DISCUSSION"].includes(stage) || bundle.discussion_runs?.some(run => run.status === "RUNNING")) return 2
+  if (stage === "REVISE") return 3
+  if (["SYNTHESIZE", "REPORT_REVIEW", "AWAIT_HUMAN", "DONE"].includes(stage)) return 4
+  return Math.max(0, Math.min(4, Math.floor(stageIndex / 2)))
+}
 function StageBar({ bundle, stageIndex }: { bundle: Bundle; stageIndex: number }) {
+  const current = readerStage(bundle, stageIndex)
+  const proposalCount = bundle.plans?.length || 0
+  const turnCount = bundle.messages.filter(message => message.kind === "discussion_turn").length
+  const activeDetail = current === 0 ? `${bundle.evidence.length} 条证据待核对`
+    : current === 1 ? `已形成 ${proposalCount} 份候选方案`
+      : current === 2 ? `已保存 ${turnCount} 条专家发言`
+        : current === 3 ? `${bundle.reviews.length} 条审查记录参与修订`
+          : bundle.report ? `已生成第 ${bundle.report.version} 版结论` : "正在汇总真实发言"
   return (
-    <div className="council-stagebar">
-      {STAGES.map((stage, index) => {
-        const done = stageIndex >= 0 && index < stageIndex
-        const active = index === stageIndex
-        return (
-          <div key={stage.key} className={`council-stage ${done ? "is-done" : ""} ${active ? "is-active" : ""}`}>
-            <span className="council-stage-dot">{done ? "✓" : index + 1}</span>
-            <span className="council-stage-label">{stage.label}</span>
-            {index < STAGES.length - 1 && <ChevronRight className="council-stage-arrow" />}
-          </div>
-        )
-      })}
+    <div className="council-stagebar council-reader-stagebar" aria-label={`会议进度：${READING_STAGES[Math.min(current, 4)]}，${activeDetail}`}>
+      <div className="council-reader-stage-track" aria-hidden="true"><span style={{ width: `${Math.min(100, (current / (READING_STAGES.length - 1)) * 100)}%` }} /></div>
+      <div className="council-reader-stage-list">{READING_STAGES.map((label, index) => {
+        const done = index < current || current >= READING_STAGES.length
+        const active = index === Math.min(current, READING_STAGES.length - 1)
+        return <div key={label} className={`council-stage ${done ? "is-done" : ""} ${active ? "is-active" : ""}`}>
+          <span className="council-stage-dot">{done ? "✓" : index + 1}</span><span className="council-stage-label">{label}</span>
+          {index < READING_STAGES.length - 1 && <ChevronRight className="council-stage-arrow" />}
+        </div>
+      })}</div>
+      <p className="council-reader-stage-detail" aria-live="polite">{activeDetail}</p>
       {bundle.session.status === "AWAIT_HUMAN" && <span className="council-stage-gate">旧版议题等待裁决</span>}
     </div>
   )

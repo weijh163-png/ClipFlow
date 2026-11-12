@@ -700,6 +700,16 @@ async fn ask_inner(
                 "status": "RUNNING"
             }));
         };
+        // 草稿只用于让用户看见当前专家正在形成哪一句话；没有完整结束标记
+        // 就绝不写入消息、也绝不传给主席，避免把截断半句当成会议事实。
+        let stream_sink = sink.clone();
+        let stream_sid = session_id.to_string();
+        let stream_phase = phase.to_string();
+        let stream_role = role_id.to_string();
+        let delta = move |part: &str| publish(&stream_sink, &stream_sid, json!({
+            "session_id": stream_sid, "phase": stream_phase, "role_id": stream_role,
+            "status": "STREAMING", "delta": part
+        }));
         // 外发留痕（V6.1 P1）：每次真正把文本交给服务商前，记录实际外发量与
         // 脱敏情况。密钥永远不写库（config.api_key 只在内存里替换）。
         //
@@ -746,7 +756,7 @@ async fn ask_inner(
                     // 已通过短探针的免费模型不应让一个无首字的半开连接占用数分钟；
                     // 流内仍有首包/空闲监测，120 秒仅兜住完全挂死的外层调用。
                     match with_watchdog_secs(120, async {
-                        crate::ai_provider::council_chat_single(config, model, body.clone(), &progress).await
+                        crate::ai_provider::council_chat_single_with_delta(config, model, body.clone(), &progress, &delta).await
                             .map(|value|(value,0u64))
                     })
                     .await
@@ -786,6 +796,10 @@ async fn ask_inner(
         let response=tokio::select! {result=request=>result,_=cancelled=>return Err("CANCELLED".into())};
         let latency = started.elapsed().as_millis() as i64;
         let requested = pinned.clone().unwrap_or_else(|| config.model.clone());
+        publish(sink, session_id, json!({
+            "session_id": session_id, "phase": phase, "role_id": role_id,
+            "status": if response.is_ok() {"STREAM_COMPLETE"} else {"STREAM_FAILED"}
+        }));
 
         match response {
             Ok(value) => {
@@ -2556,7 +2570,8 @@ async fn run_recheck(
 fn plans_digest(conn: &rusqlite::Connection, session_id: &str) -> Result<String, String> {
     let plans = store::query_json(
         conn,
-        "SELECT p.* FROM dc_plans p WHERE p.session_id=?1 AND p.version=(
+        "SELECT p.*,COALESCE(r.name,p.role_id,'专家') AS role_name FROM dc_plans p
+         LEFT JOIN dc_roles r ON r.id=p.role_id WHERE p.session_id=?1 AND p.version=(
             SELECT MAX(x.version) FROM dc_plans x WHERE x.session_id=p.session_id AND x.plan_key=p.plan_key
          ) ORDER BY p.plan_key",
         &[&session_id],
@@ -2568,10 +2583,11 @@ fn plans_digest(conn: &rusqlite::Connection, session_id: &str) -> Result<String,
         let body = p["body"].as_object().cloned().unwrap_or_default();
         let body_value = Value::Object(body);
         format!(
-            "【{}】v{}｜{}{}\n摘要：{}\n步骤：{}\n成立条件：{}\n论断：{}\n预算/成本：{}",
+            "【{}的《{}》】（内部编号 {}，v{}）{}\n摘要：{}\n步骤：{}\n成立条件：{}\n论断：{}\n预算/成本：{}",
+            p["role_name"].as_str().unwrap_or("专家"),
+            p["title"].as_str().unwrap_or("未命名"),
             p["plan_key"].as_str().unwrap_or("?"),
             p["version"],
-            p["title"].as_str().unwrap_or("未命名"),
             if p["version"].as_i64().unwrap_or(1) > 1 { "（已修订）" } else { "" },
             p["summary"].as_str().unwrap_or(""),
             prompt::arr(&body_value, "steps").iter()

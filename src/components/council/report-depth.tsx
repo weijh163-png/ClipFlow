@@ -27,6 +27,16 @@ export function ReportDepth({ bundle, report, full }: Props) {
   const versions = bundle.reports || []
   const messages = bundle.messages.filter(message => message.created_at <= report.created_at)
   const speakers = [...new Set(messages.filter(message => message.role_id && !["system","user"].includes(message.role_id)).map(message => message.role_id!))]
+  const planName = (plan: any) => {
+    const saved = bundle.plans.find(item => item.plan_key === plan.plan_key && (!plan.version || item.version === plan.version))
+    const role = saved?.role_id || plan.role_id
+    const expert = messages.find(message => message.role_id === role)?.role_name || role || "专家"
+    return `${expert}的《${plan.title || saved?.title || "未命名方案"}》`
+  }
+  const planLabels = new Map(bundle.plans.map(plan => [plan.plan_key, planName(plan)]))
+  // P1/P2 are database keys. Keep the untouched raw report available below,
+  // but never make a reader translate an internal key while reviewing a view.
+  const readerText = (text: string) => text.replace(/\bP\d+\b/g, key => planLabels.get(key) || key)
 
   return <div className="cv-report-depth">
     {versions.length > 1 && <section className="cv-depth-section cv-depth-timeline">
@@ -42,11 +52,11 @@ export function ReportDepth({ bundle, report, full }: Props) {
         <strong>{payload.recommendation?.title || "当前建议"}</strong><p>{payload.recommendation?.summary || "本版未提供摘要"}</p></div>}
       <div className="cv-depth-plans">{plans.map(plan => <button key={plan.plan_key} className={`cv-depth-plan ${selectedPlan?.plan_key === plan.plan_key ? "is-selected" : ""}`}
         onClick={() => setActivePlan(plan.plan_key)} aria-pressed={selectedPlan?.plan_key === plan.plan_key}>
-        <span>{plan.plan_key} · V{plan.version}</span><strong>{plan.title || "未命名方案"}</strong>
+        <span>候选方案 · V{plan.version}</span><strong>{planName(plan)}</strong>
         <p>{plan.summary || "本版未提供简短摘要，展开完整论证查看。"}</p>
       </button>)}</div>
       {plans.length > 1 && <div className="cv-depth-compare" role="table" aria-label="候选方案对照">
-        <div className="cv-depth-compare-row is-head" role="row" style={{gridTemplateColumns:`125px repeat(${plans.length},minmax(170px,1fr))`}}><span>对照维度</span>{plans.map(plan => <strong key={plan.plan_key}>{plan.plan_key} · {plan.title || "方案"}</strong>)}</div>
+        <div className="cv-depth-compare-row is-head" role="row" style={{gridTemplateColumns:`125px repeat(${plans.length},minmax(170px,1fr))`}}><span>对照维度</span>{plans.map(plan => <strong key={plan.plan_key}>{planName(plan)}</strong>)}</div>
         {[
           {label:"核心思路",read:(plan:any)=>str(plan.summary)},
           {label:"分析角度",read:(plan:any)=>str(plan.angle)},
@@ -56,7 +66,7 @@ export function ReportDepth({ bundle, report, full }: Props) {
           {label:"关键前提",read:(plan:any)=>str(asList(plan.body?.conditions)[0])},
         ].map(dim => plans.some(dim.read) && <div className="cv-depth-compare-row" role="row" key={dim.label} style={{gridTemplateColumns:`125px repeat(${plans.length},minmax(170px,1fr))`}}>
           <span>{dim.label}</span>{plans.map(plan => <p key={plan.plan_key}>{dim.read(plan) || "报告未记录"}</p>)}</div>)}</div>}
-      {selectedPlan?.change_reason && <details className="cv-depth-inline"><summary>{selectedPlan.plan_key} 的修订理由</summary><p>{selectedPlan.change_reason}</p></details>}
+      {selectedPlan?.change_reason && <details className="cv-depth-inline"><summary>{planName(selectedPlan)}的修订理由</summary><p>{selectedPlan.change_reason}</p></details>}
       {asList(payload.alternatives).length > 0 && <details className="cv-depth-inline"><summary>其他备选建议</summary><pre>{readable(payload.alternatives)}</pre></details>}
     </section>}
 
@@ -96,9 +106,9 @@ export function ReportDepth({ bundle, report, full }: Props) {
         {["全部方案与修订","专家观点与争议","风险与关键假设","证据来源","审查与镜鉴","报告原文"].map((label,index) =>
           <a key={label} href={`#report-detail-${index}`}>{label}</a>)}</nav>
       <details id="report-detail-0"><summary>全部方案与修订</summary>
-        {plans.map((plan,index) => <article key={index}><h4>{plan.plan_key} · {plan.title} · V{plan.version}</h4><p>{plan.summary}</p>{plan.change_reason && <p>修订：{plan.change_reason}</p>}</article>)}
+        {plans.map((plan,index) => <article key={index}><h4>{planName(plan)} · V{plan.version}</h4><p>{plan.summary}</p>{plan.change_reason && <p>修订：{plan.change_reason}</p>}</article>)}
         {bundle.plans?.length > 0 && <details className="cv-depth-inline"><summary>查看完整方案版本记录</summary>
-          {bundle.plans.map(plan => <article key={plan.id}><h4>{plan.plan_key} · V{plan.version} · {plan.title}</h4><pre>{readable(plan.body)}</pre>{plan.change_reason && <p>{plan.change_reason}</p>}</article>)}</details>}
+          {bundle.plans.map(plan => <article key={plan.id}><h4>{planName(plan)} · V{plan.version}</h4><pre>{readable(plan.body)}</pre>{plan.change_reason && <p>{plan.change_reason}</p>}</article>)}</details>}
       </details>
       <details id="report-detail-1"><summary>专家观点与全部争议</summary>
         {disputes.map((item,index) => <article key={index}><h4>{item.topic}</h4><p>状态：{item.status}</p>{item.offense && <p>质疑：{item.offense}</p>}{item.resolution && <p>裁决：{item.resolution}</p>}</article>)}
@@ -107,7 +117,7 @@ export function ReportDepth({ bundle, report, full }: Props) {
         </select></label>
         {messages.filter(message => !roleFilter || message.role_id === roleFilter).map(message => <article key={message.id}>
           <h4>{message.role_name || message.role_id || "系统"} · {message.kind}</h4>
-          <p className="cv-depth-message-text">{message.content}</p>
+          <p className="cv-depth-message-text">{readerText(message.content)}</p>
         </article>)}</details>
       <details id="report-detail-2"><summary>风险、失效条件与关键假设</summary>
         <pre>{readable({risks:payload.risks,failure_conditions:payload.failure_conditions,unverified:payload.unverified,open_questions:payload.open_questions})}</pre></details>

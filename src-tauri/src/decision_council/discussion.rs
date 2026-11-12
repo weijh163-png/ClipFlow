@@ -30,7 +30,7 @@ fn inherited_context(conn: &Connection, session_id: &str, report: &Value, focus:
         .ok_or_else(|| "议题不存在".to_string())?;
     let contract = store::one(conn, "SELECT * FROM dc_contracts WHERE session_id=?1 ORDER BY version DESC LIMIT 1", &[&session_id]);
     let evidence = store::query_json(conn,
-        "SELECT id,kind,title,substr(content,1,1200) AS content_excerpt,source,source_date,status,limitations,created_by,created_at FROM dc_evidence WHERE session_id=?1 ORDER BY created_at",
+        "SELECT id,kind,title,substr(content,1,900) AS content_excerpt,source,source_date,status,limitations,created_by,created_at FROM dc_evidence WHERE session_id=?1 ORDER BY created_at DESC LIMIT 12",
         &[&session_id])?;
     let disputes = store::query_json(conn, "SELECT topic,offense,defense,status,resolution FROM dc_disputes WHERE session_id=?1 ORDER BY created_at", &[&session_id])?;
     let messages = store::query_json(conn,
@@ -172,11 +172,11 @@ fn run_messages(conn: &Connection, session_id: &str, run_id: &str) -> Vec<Value>
 fn discussion_context(conn: &Connection, session_id: &str, role: &str,
                       reply_to: Option<&str>, inherited: &Value) -> Value {
     let recent = store::query_json(conn,
-        "SELECT id,role_id,role_name,kind,substr(content,1,1800) AS content,meta FROM dc_messages
-         WHERE session_id=?1 AND role_id!='system' ORDER BY seq DESC LIMIT 24", &[&session_id]).unwrap_or_default();
+        "SELECT id,role_id,role_name,kind,substr(content,1,900) AS content,meta FROM dc_messages
+         WHERE session_id=?1 AND role_id!='system' ORDER BY seq DESC LIMIT 12", &[&session_id]).unwrap_or_default();
     let own = store::query_json(conn,
-        "SELECT id,kind,substr(content,1,1800) AS content,meta FROM dc_messages
-         WHERE session_id=?1 AND role_id=?2 ORDER BY seq DESC LIMIT 5", &[&session_id,&role]).unwrap_or_default();
+        "SELECT id,kind,substr(content,1,900) AS content,meta FROM dc_messages
+         WHERE session_id=?1 AND role_id=?2 ORDER BY seq DESC LIMIT 3", &[&session_id,&role]).unwrap_or_default();
     let source = reply_to.and_then(|id| store::one(conn,
         "SELECT id,role_id,role_name,kind,content,meta FROM dc_messages WHERE session_id=?1 AND id=?2",
         &[&session_id,&id])).unwrap_or(Value::Null);
@@ -532,7 +532,7 @@ async fn execute(app: &AppHandle, session_id: &str, run_id: &str, kind: &str, ro
                 prompt::with_plain_language_rule(&format!("{base}\n你的职责：{duty}\n你擅长判断：{capability}\n超出边界的问题明确留待其他人或用户确认。"))
             };
             let speaker_context = discussion_context(&conn, session_id, &role, choice.reply_to.as_deref(), context);
-            let user = format!("【本次只给你的一份上下文】\n{}\n\n请只生成你这一位专家的一条发言。有人问你，先直接回答那件事；可以赞成、追问、坚持或修改判断，把理由说清楚即可。不要复述所有背景，不要寒暄，不必每次总结或以问题结尾。未知的客户意愿、报价、账期、金额等事实明确写为待确认，不能由别的专家替用户补齐。\n\n可返回 JSON：{{\"text\":\"自然中文发言\",\"evidence_refs\":[],\"revision_status\":\"INITIAL|RESPONDED|REVISED|MAINTAINED\",\"unresolved\":[]}}；解析失败时保留可读正文。证据 ID 只能使用上下文已有 ID。", speaker_context);
+            let user = format!("【本次只给你的一份上下文】\n{}\n\n请只生成你这一位专家的一条发言。有人问你，先直接回答那件事；可以赞成、追问、坚持或修改判断，把理由说清楚即可。不要复述所有背景，不要寒暄，不必每次总结或以问题结尾。引用方案时必须写“专家名的《方案标题》”，不要写 P1、P2、编号或内部代号。未知的客户意愿、报价、账期、金额等事实明确写为待确认，不能由别的专家替用户补齐。\n\n可返回 JSON：{{\"text\":\"自然中文发言\",\"evidence_refs\":[],\"revision_status\":\"INITIAL|RESPONDED|REVISED|MAINTAINED\",\"unresolved\":[]}}；解析失败时保留可读正文。证据 ID 只能使用上下文已有 ID。", speaker_context);
             match engine::ask_for_lens(&sink, &config, session_id, "DISCUSSION", &role, &system, &user, 1800).await {
                 Ok((parsed, model, raw)) if !raw.trim().is_empty() => {
                     let display = lenient::parse_lenient(&raw).display_text();

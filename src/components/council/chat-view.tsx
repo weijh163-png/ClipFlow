@@ -8,6 +8,7 @@ import { KIND_LABEL, ROLE_TONE, clock, type Bundle, type Message } from "./api"
 type DiscussionOptions = { replyToMessageId?: string; targetRoleId?: string }
 type Props = {
   bundle: Bundle
+  liveDrafts?: Record<string, string>
   onSay: (text: string, options?: DiscussionOptions) => void
   onRecheck: (focus: string, roleId: string) => void
   onStartDiscussion: (kind: "EXPERT_CONTINUE" | "LENS_HANDOFF" | "JOINT_GROUP", focus: string, rounds: number, options?: DiscussionOptions) => void
@@ -63,8 +64,13 @@ function compactText(value: unknown): string {
   if (value && typeof value === "object") return readableValue(value)
   return String(value || "")
 }
+function withPlanNames(text: string, labels: Map<string, string>): string {
+  // P1/P2 are storage keys, never an explanation for a reader. Only replace
+  // keys that are present in this session's plan map; old/unknown strings stay intact.
+  return text.replace(/\bP\d+\b/g, key => labels.get(key) || key)
+}
 
-export function ChatView({ bundle, onSay, onRecheck, onStartDiscussion, onInviteRole, focusMessageId, notify }: Props) {
+export function ChatView({ bundle, liveDrafts = {}, onSay, onRecheck, onStartDiscussion, onInviteRole, focusMessageId, notify }: Props) {
   const [text, setText] = useState("")
   const [search, setSearch] = useState("")
   const [focus, setFocus] = useState("")
@@ -80,12 +86,26 @@ export function ChatView({ bundle, onSay, onRecheck, onStartDiscussion, onInvite
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const scroller = useRef<HTMLDivElement | null>(null)
   const followLatest = useRef(scrollPositions.get(bundle.session.id)?.follow ?? true)
+  const planLabels = useMemo(() => {
+    const newest = new Map<string, (typeof bundle.plans)[number]>()
+    for (const plan of bundle.plans || []) {
+      const known = newest.get(plan.plan_key)
+      if (!known || plan.version >= known.version) newest.set(plan.plan_key, plan)
+    }
+    const labels = new Map<string, string>()
+    for (const plan of newest.values()) {
+      const expert = ROLE_LABEL[plan.role_id || ""] || plan.role_id || "专家"
+      labels.set(plan.plan_key, `${expert}的《${plan.title || "未命名方案"}》`)
+    }
+    return labels
+  }, [bundle.plans])
+  const shownText = (message: Message) => withPlanNames(messageText(message), planLabels)
   const normalizedSearch = search.trim().toLocaleLowerCase()
   const messages = useMemo(() => bundle.messages.filter(message => {
     if (keyOnly && !KEY_KINDS.has(message.kind)) return false
     if (!normalizedSearch) return true
-    return `${message.role_name || ""}\n${message.role_id || ""}\n${message.kind}\n${messageText(message)}`.toLocaleLowerCase().includes(normalizedSearch)
-  }), [bundle.messages, keyOnly, normalizedSearch])
+    return `${message.role_name || ""}\n${message.role_id || ""}\n${message.kind}\n${shownText(message)}`.toLocaleLowerCase().includes(normalizedSearch)
+  }), [bundle.messages, keyOnly, normalizedSearch, planLabels])
   const discussing = bundle.discussion_runs?.some(item => item.status === "RUNNING") || bundle.session.status === "RUNNING"
   const latestRun = bundle.discussion_runs?.at(-1)
   const latestParticipants = bundle.discussion_run_participants?.filter(item => item.run_id === latestRun?.id) || []
@@ -185,7 +205,7 @@ export function ChatView({ bundle, onSay, onRecheck, onStartDiscussion, onInvite
                   {group.items.map(message => {
                     const user = message.role_id === "user"
                     const system = message.role_id === "system" || SYSTEM_KINDS.has(message.kind)
-                    const content = messageText(message)
+                    const content = shownText(message)
                     const long = content.length > 520 || content.split("\n").length > 10
                     const quoted = message.meta?.reply_to_message_id ? bundle.messages.find(item => item.id === message.meta.reply_to_message_id) : null
                     if (system) return <div id={`dc-message-${message.id}`} key={message.id} className={`cv-chat-event ${message.kind === "error" ? "is-error" : ""} ${highlightedId === message.id ? "is-highlighted" : ""}`}>
@@ -198,11 +218,11 @@ export function ChatView({ bundle, onSay, onRecheck, onStartDiscussion, onInvite
                           {message.meta?.selection_reason && <span title={message.meta.selection_reason}>选人依据：{String(message.meta.selection_reason).slice(0, 26)}</span>}
                           {message.meta?.handling_status && <span className={`is-status is-${String(message.meta.handling_status).toLowerCase()}`}>{HANDLING_STATUS[message.meta.handling_status] || message.meta.handling_status}</span>}
                           {message.meta?.discussion_turn && <span>本轮第 {message.meta.discussion_turn} 位</span>}
-                          {message.meta?.plan_key && <span>{message.meta.plan_key}</span>}
+                          {message.meta?.plan_key && <span>{planLabels.get(String(message.meta.plan_key)) || String(message.meta.plan_key)}</span>}
                           {message.meta?.verdict && <span>{VERDICT_TEXT[String(message.meta.verdict)] || String(message.meta.verdict)}</span>}
                           <time>{clock(message.created_at)}</time>
                         </div>
-                        {quoted && <button className="cv-chat-quote" onClick={() => scrollToMessage(quoted.id)} title="跳到被回应的原话"><Quote size={13} /><span><b>{quoted.role_name || "原发言"}</b>{messageText(quoted).slice(0, 150)}</span></button>}
+                        {quoted && <button className="cv-chat-quote" onClick={() => scrollToMessage(quoted.id)} title="跳到被回应的原话"><Quote size={13} /><span><b>{quoted.role_name || "原发言"}</b>{shownText(quoted).slice(0, 150)}</span></button>}
                         <div className={`cv-chat-content ${long && !expanded.has(message.id) ? "is-collapsed" : ""}`}>{content}</div>
                         {long && <button className="cv-chat-expand" onClick={() => toggleExpanded(message.id)} aria-expanded={expanded.has(message.id)}>{expanded.has(message.id) ? "收起" : "展开完整发言"}<ChevronDown className={expanded.has(message.id) ? "rotate-180" : ""} size={13} /></button>}
                         <div className="cv-chat-message-actions"><button onClick={() => replyTo(message)}><Quote size={12} /> 引用回复</button>
@@ -214,12 +234,16 @@ export function ChatView({ bundle, onSay, onRecheck, onStartDiscussion, onInvite
                   })}
                 </section>
               ))}
+              {Object.entries(liveDrafts).filter(([, draft]) => draft.trim()).map(([roleId, draft]) => <article key={`draft-${roleId}`} className="cv-chat-message is-draft" aria-label={`${ROLE_LABEL[roleId] || roleId} 正在组织发言`}>
+                <span className={`cv-chat-avatar ${ROLE_TONE[roleId] || "bg-stone-500"}`} aria-hidden="true">{(ROLE_LABEL[roleId] || "专").slice(0, 1)}</span>
+                <div className="cv-chat-bubble"><div className="cv-chat-speaker"><strong>{ROLE_LABEL[roleId] || roleId}</strong><span className="is-processing">正在组织发言</span></div><div className="cv-chat-content">{draft}<span className="cv-stream-caret" aria-hidden="true" /></div><p className="cv-draft-note">这是实时草稿；只有本次回复完整结束后才会写入会议记录和交给议长。</p></div>
+              </article>)}
             </div>
             {!atBottom && !search && <button className="cv-chat-jump" onClick={jumpToLatest}><ArrowDown size={14} /> 回到最新</button>}
           </div>
 
           <div className="cv-chat-composer cv-workbench-composer">
-            {(replyingTo || targetRoleId) && <div className="cv-composer-context">{replyingTo && <span><Quote size={12} /> 回复 {replyingTo.role_name || "这条发言"}：{messageText(replyingTo).slice(0, 90)}</span>}{targetRoleId && <span><MessageSquareReply size={12} /> 指定 {ROLE_LABEL[targetRoleId] || targetRoleId} 回答</span>}<button onClick={clearComposerContext} aria-label="清除引用和指定专家"><X size={13} /></button></div>}
+            {(replyingTo || targetRoleId) && <div className="cv-composer-context">{replyingTo && <span><Quote size={12} /> 回复 {replyingTo.role_name || "这条发言"}：{shownText(replyingTo).slice(0, 90)}</span>}{targetRoleId && <span><MessageSquareReply size={12} /> 指定 {ROLE_LABEL[targetRoleId] || targetRoleId} 回答</span>}<button onClick={clearComposerContext} aria-label="清除引用和指定专家"><X size={13} /></button></div>}
             <div className="cv-chat-compose-row">
               <textarea value={text} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && event.ctrlKey && !event.nativeEvent.isComposing) { event.preventDefault(); bundle.report ? process() : record() } }} placeholder="补充事实、提出异议，或直接问某位专家……（Ctrl+Enter 提交）" aria-label="你的发言" rows={3} />
               <div className="cv-composer-actions"><select value={targetRoleId} onChange={event => setTargetRoleId(event.target.value)} aria-label="指定回答专家"><option value="">自动选择回答专家</option>{roleOptions.map(role => <option value={role.id} key={role.id}>{role.name}</option>)}</select>

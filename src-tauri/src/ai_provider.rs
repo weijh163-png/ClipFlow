@@ -168,6 +168,14 @@ fn catalog_cache()-> &'static Mutex<std::collections::HashMap<u64,(Instant,Value
     static C:OnceLock<Mutex<std::collections::HashMap<u64,(Instant,Value)>>>=OnceLock::new();
     C.get_or_init(||Mutex::new(std::collections::HashMap::new()))
 }
+/// 决策委员会的“发现”目录与日常调用目录必须分开：日常功能继续尊重
+/// 账户的可见性/隐私筛选；委员会的模型连接面板则需要枚举 OpenRouter
+/// 公开目录中所有当前零价文本端点（含没有 `:free` 后缀的限时体验模型）。
+/// 结果仅用于后续逐个资格测试，不能据此绕过零价和单模型直连校验。
+fn public_catalog_cache() -> &'static Mutex<std::collections::HashMap<u64,(Instant,Value)>> {
+    static C:OnceLock<Mutex<std::collections::HashMap<u64,(Instant,Value)>>> = OnceLock::new();
+    C.get_or_init(||Mutex::new(std::collections::HashMap::new()))
+}
 async fn catalog(client: &reqwest::Client,config:&AIConfig) -> Result<Value,String> {
     let cache=catalog_cache();
     let key=account(config);
@@ -208,8 +216,28 @@ pub async fn catalog_snapshot(config:&AIConfig)->Result<Value,String>{
     let client=client(config)?;
     catalog(&client,config).await
 }
+/// 仅供 AI 决策委员会扫描公开免费候选。不要替换 `catalog_snapshot`：后者
+/// 被对账和普通 AI 功能复用，保持账户范围才能避免改变原有路由行为。
+pub async fn public_catalog_snapshot(config:&AIConfig)->Result<Value,String>{
+    let key=account(config);
+    let cache=public_catalog_cache();
+    if let Some((at,v))=cache.lock().map_err(|_|"公开模型缓存不可用")?.get(&key) {
+        if at.elapsed()<Duration::from_secs(300) { return Ok(v.clone()); }
+    }
+    let client=client(config)?;
+    let url=format!("{}models",catalog_base());
+    let response=client.get(url).bearer_auth(&config.api_key).timeout(Duration::from_secs(25)).send().await
+        .map_err(|_|"无法读取 OpenRouter 公开模型目录，请检查网络后重试")?;
+    if !response.status().is_success() { return Err(format!("读取 OpenRouter 公开模型目录失败（HTTP {}）",response.status())); }
+    let value=response.json::<Value>().await.map_err(|_|"公开模型目录格式无效")?;
+    cache.lock().map_err(|_|"公开模型缓存不可用")?.insert(key,(Instant::now(),value.clone()));
+    Ok(value)
+}
 pub fn invalidate_catalog(config: &AIConfig) {
     if let Ok(mut cache) = catalog_cache().lock() { cache.remove(&account(config)); }
+}
+pub fn invalidate_public_catalog(config: &AIConfig) {
+    if let Ok(mut cache) = public_catalog_cache().lock() { cache.remove(&account(config)); }
 }
 
 /// 单模型直连：只用于候选资格测试（L1 探针 / L2 合成盲测）。
@@ -581,7 +609,12 @@ pub async fn council_chat_auto(config:&AIConfig,body:Value,progress:&(dyn Fn(&st
     let mut failure=last.unwrap_or_else(||CallFailure::new("没有可用的免费模型端点"));failure.message=errors.join("；");Err(failure)
 }
 /// Committee text generation: first useful packet 35s, useful-packet idle 45s, total 240s.
-pub async fn council_chat_single(config: &AIConfig, model: &str, mut body: Value, progress: &(dyn Fn(&str)+Sync)) -> Result<Value,CallFailure> {
+pub async fn council_chat_single(config: &AIConfig, model: &str, body: Value, progress: &(dyn Fn(&str)+Sync)) -> Result<Value,CallFailure> {
+    council_chat_single_with_delta(config,model,body,progress,&|_|{}).await
+}
+/// 与 `council_chat_single` 相同的严格流式路径，但把已确认的正文增量交给
+/// 上层。它只用于界面草稿；最终落库、主席阅读和报告仍只取完整结束的正文。
+pub async fn council_chat_single_with_delta(config: &AIConfig, model: &str, mut body: Value, progress: &(dyn Fn(&str)+Sync), delta_sink: &(dyn Fn(&str)+Sync)) -> Result<Value,CallFailure> {
     validate(config).map_err(CallFailure::new)?;
     if config.provider!="openrouter" || config.api_key.is_empty() {return Err(CallFailure::new("委员会需要 OpenRouter 密钥"));}
     body["model"]=json!(model); body["stream"]=json!(true);body["provider"]=zero_price_provider();
@@ -610,7 +643,7 @@ pub async fn council_chat_single(config: &AIConfig, model: &str, mut body: Value
                 useful=Instant::now();first=true;
                 if last_notice.elapsed()>=Duration::from_secs(10){progress("模型持续输出中，正在生成本角色意见");last_notice=Instant::now();}
             }
-            if let Some(part)=delta["content"].as_str(){text.push_str(part);}
+            if let Some(part)=delta["content"].as_str(){text.push_str(part);delta_sink(part);}
             if !choice["finish_reason"].is_null(){finish=choice["finish_reason"].clone();}
             if !event["usage"].is_null(){usage=event["usage"].clone();}
         }
@@ -778,8 +811,10 @@ mod tests {
     }
     #[tokio::test] async fn council_synthetic_stream_accepts_temporary_free_id_and_preserves_policy(){
         let (config,server)=synthetic_stream_server();
-        let result=council_chat_single(&config,"vendor/temporary-trial",json!({"messages":[{"role":"user","content":"固定响应"}],"max_tokens":100}),&|_|{}).await.unwrap();
+        let deltas=std::sync::Mutex::new(Vec::new());
+        let result=council_chat_single_with_delta(&config,"vendor/temporary-trial",json!({"messages":[{"role":"user","content":"固定响应"}],"max_tokens":100}),&|_|{},&|part|deltas.lock().unwrap().push(part.to_string())).await.unwrap();
         assert_eq!(result["choices"][0]["message"]["content"],"财务助手已收到");
+        assert_eq!(deltas.lock().unwrap().join(""),"财务助手已收到");
         let request=server.join().unwrap();
         assert_eq!(request["provider"]["max_price"],zero_price_provider()["max_price"]);
         assert_eq!(request["stream"],true);

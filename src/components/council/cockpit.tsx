@@ -122,6 +122,10 @@ export function Cockpit({ bundle, stageIndex, onGoto, onRecheck, notify }: Props
     }
     return [...map.values()].sort((a, b) => a.plan_key.localeCompare(b.plan_key))
   }, [bundle.plans])
+  const planBy = (plan: any) => {
+    const name = bundle.messages.find(message => message.role_id === plan.role_id)?.role_name || plan.role_id || "专家"
+    return `${name}的《${plan.title || "未命名方案"}》`
+  }
 
   const blockingReviewCount = bundle.reviews.filter(r => r.target_type === "plan" && r.verdict === "BLOCK").length
   const unresolvedDisputes = bundle.disputes.filter(d => d.status !== "已通过证据解决").length
@@ -169,8 +173,8 @@ export function Cockpit({ bundle, stageIndex, onGoto, onRecheck, notify }: Props
               {latestPlans.map(plan => (
                 <div key={plan.id} className="rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-2">
                   <div className="flex items-center gap-1.5">
-                    <span className="cv-chip">{plan.plan_key}</span>
-                    <span className="text-[11.5px] font-medium">{plan.title || "未命名方案"}</span>
+                    <span className="cv-chip">候选方案</span>
+                    <span className="text-[11.5px] font-medium">{planBy(plan)}</span>
                     {plan.version > 1 && <span className="cv-chip">修订 v{plan.version}</span>}
                   </div>
                   <p className="cv-sub mt-1">{plan.summary}</p>

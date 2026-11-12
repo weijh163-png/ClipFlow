@@ -169,6 +169,18 @@ pub fn candidates_for(session_id: &str, role_id: &str) -> Vec<String> {
     if assignment.verified.is_empty() {
         return Vec::new();
     }
+    let role_plan = super::store::open().ok().and_then(|conn| super::store::one(
+        &conn, "SELECT model_roster FROM dc_sessions WHERE id=?1", &[&session_id]))
+        .map(|row| row["model_roster"].clone()).unwrap_or(Value::Null);
+    // 应用方案保存的是“该角色的候补顺序”，而非一份公共候补表。优先
+    // 恢复这份顺序；旧会话没有该字段时仍保持稳定散列的兼容行为。
+    let mut planned: Vec<String> = role_plan["role_models"][role_id].as_str().into_iter()
+        .chain(role_plan["role_options"][role_id]["candidates"].as_array().into_iter().flatten().filter_map(Value::as_str))
+        .map(str::to_string).filter(|model| assignment.verified.contains(model))
+        .collect();
+    // `role_models` is also the first item of `role_options.candidates`. Keep
+    // the primary first, but never spend a second failed request retrying it.
+    planned.dedup();
     // 角色名 → 稳定散列 → 首选端点下标。同一个角色每场会议首选一致，
     // 不同角色尽量错开（名单只有 1 个时无法错开，这是事实，不掩饰）。
     let mut hash: usize = 0;
@@ -176,10 +188,11 @@ pub fn candidates_for(session_id: &str, role_id: &str) -> Vec<String> {
         hash = hash.wrapping_mul(31).wrapping_add(*byte as usize);
     }
     let start = hash % assignment.verified.len();
-    let mut out = Vec::with_capacity(assignment.verified.len());
-    for offset in 0..assignment.verified.len() {
+    let mut out = if planned.is_empty() { Vec::with_capacity(assignment.verified.len()) } else { planned };
+    if out.is_empty() { for offset in 0..assignment.verified.len() {
         out.push(assignment.verified[(start + offset) % assignment.verified.len()].clone());
-    }
+    }}
+    for model in &assignment.verified { if !out.contains(model) { out.push(model.clone()); } }
     // 短探针通过不代表能稳定完成几千 token 的长方案。若本场已证实某端点
     // 多次被长度截断，后续角色仍可把它当候补，但优先尝试未截断的实测端点，
     // 不能让每位专家各自重复等待同一个慢端点的两次预算重试。
