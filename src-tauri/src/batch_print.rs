@@ -229,8 +229,25 @@ try {
   if (-not $document.PrinterSettings.IsValid) { throw "找不到所选打印机：$($env:XIAO_BATCH_PRINTER)" }
   $document.PrinterSettings.Copies = [int16]$env:XIAO_BATCH_COPIES
   $mode = $env:XIAO_BATCH_SCALE
+  if ($mode -eq 'fit') {
+    $document.DefaultPageSettings = $document.PrinterSettings.DefaultPageSettings
+    $document.DefaultPageSettings.Landscape = $image.Width -gt $image.Height
+  }
   $document.add_PrintPage({
     param($sender, $event)
+    $event.HasMorePages = $false
+    if ($mode -eq 'fit') {
+      # The live graphics bounds already account for landscape and hard margins.
+      $area = $event.Graphics.VisibleClipBounds
+      if ($area.Width -le 0 -or $area.Height -le 0) { throw '打印机未返回有效的可打印区域' }
+      $ratio = [Math]::Min($area.Width / $image.Width, $area.Height / $image.Height)
+      $width = $image.Width * $ratio
+      $height = $image.Height * $ratio
+      $left = $area.Left + ($area.Width - $width) / 2
+      $top = $area.Top + ($area.Height - $height) / 2
+      $event.Graphics.DrawImage($image, [System.Drawing.RectangleF]::new($left, $top, $width, $height))
+      return
+    }
     $area = $event.MarginBounds
     $dpiX = if ($image.HorizontalResolution -gt 0) { $image.HorizontalResolution } else { 96 }
     $dpiY = if ($image.VerticalResolution -gt 0) { $image.VerticalResolution } else { 96 }
@@ -244,7 +261,6 @@ try {
     $left = $area.Left + [Math]::Round(($area.Width - $width) / 2)
     $top = $area.Top + [Math]::Round(($area.Height - $height) / 2)
     $event.Graphics.DrawImage($image, [System.Drawing.Rectangle]::new($left, $top, $width, $height))
-    $event.HasMorePages = $false
   })
   $document.Print()
 } finally {
@@ -514,48 +530,41 @@ fn shell_directory() -> Result<PathBuf, String> {
 
 #[cfg(windows)]
 fn shell_cache_directory() -> Result<PathBuf, String> {
-    let program_data = std::env::var_os("PROGRAMDATA").ok_or("无法定位 Windows 公共数据目录")?;
-    Ok(PathBuf::from(program_data)
+    let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or("无法定位当前用户数据目录")?;
+    Ok(PathBuf::from(local_app_data)
         .join("CaiWuXiaoMiShu")
-        .join("BatchPrintShell-v6"))
+        .join("BatchPrintShell-v7"))
 }
 
 #[cfg(windows)]
-fn prepare_shell_cache(source: &Path, target: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(target.join("shell-extension")).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(target.join("Assets")).map_err(|e| e.to_string())?;
-    for name in [
-        "BatchPrintShell.msix",
-        "BatchPrintShell.cer",
-        "BatchPrintCommand.dll",
-        "enable.ps1",
-        "disable.ps1",
-    ] {
-        let destination = target.join("shell-extension").join(name);
-        if !destination.is_file() {
-            std::fs::copy(source.join("shell-extension").join(name), destination)
-                .map_err(|e| format!("准备右键扩展 {name} 失败：{e}"))?;
-        }
-    }
-    for name in [
-        "StoreLogo.png",
-        "Square150x150Logo.png",
-        "Square44x44Logo.png",
-    ] {
-        let destination = target.join("Assets").join(name);
-        if !destination.is_file() {
-            std::fs::copy(source.join("Assets").join(name), destination)
-                .map_err(|e| format!("准备右键扩展图标 {name} 失败：{e}"))?;
-        }
-    }
-    if !target.join("财务小秘书.exe").is_file() {
-        std::fs::copy(
-            std::env::current_exe().map_err(|e| e.to_string())?,
-            target.join("财务小秘书.exe"),
-        )
-        .map_err(|e| format!("准备右键扩展程序失败：{e}"))?;
-    }
-    Ok(())
+fn shell_source_complete(source: &Path) -> bool {
+    [
+        source.join("finance-assistant.exe"),
+        source.join("shell-extension").join("BatchPrintShell.msix"),
+        source.join("shell-extension").join("BatchPrintShell.cer"),
+        source.join("shell-extension").join("BatchPrintCommand.dll"),
+        source.join("shell-extension").join("enable.ps1"),
+        source.join("shell-extension").join("disable.ps1"),
+        source.join("Assets").join("StoreLogo.png"),
+        source.join("Assets").join("Square150x150Logo.png"),
+        source.join("Assets").join("Square44x44Logo.png"),
+    ]
+    .iter()
+    .all(|path| path.is_file())
+}
+
+#[cfg(windows)]
+fn shell_cache_complete(directory: &Path) -> bool {
+    [
+        directory.join("finance-assistant.exe"),
+        directory.join("shell-extension").join("BatchPrintShell.msix"),
+        directory.join("shell-extension").join("BatchPrintCommand.dll"),
+        directory.join("Assets").join("StoreLogo.png"),
+        directory.join("Assets").join("Square150x150Logo.png"),
+        directory.join("Assets").join("Square44x44Logo.png"),
+    ]
+    .iter()
+    .all(|path| path.is_file())
 }
 
 #[cfg(windows)]
@@ -582,46 +591,55 @@ pub fn repair_shell_target() {
 #[cfg(windows)]
 fn shell_status() -> Result<bool, String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let source = shell_directory()?;
+    let cache = shell_cache_directory()?;
+    if !shell_source_complete(&source) || !shell_cache_complete(&cache) {
+        return Ok(false);
+    }
     let output = hidden_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command",
-            "$p=Get-AppxPackage -Name 'YunDan.CaiWuXiaoMiShu.BatchPrint'; $r=(Get-ItemProperty -Path 'HKCU:\\Software\\Xiaomishu\\BatchPrint' -Name Executable -ErrorAction SilentlyContinue).Executable; if($p -and $r -eq $env:XIAO_BATCH_EXE){'enabled'}"])
+            "$p=Get-AppxPackage -Name 'YunDan.CaiWuXiaoMiShu.BatchPrint'; $r=(Get-ItemProperty -Path 'HKCU:\\Software\\Xiaomishu\\BatchPrint' -Name Executable -ErrorAction SilentlyContinue).Executable; if($p -and [version]$p.Version -ge [version]'1.0.0.7' -and $r -eq $env:XIAO_BATCH_EXE){'enabled'}"])
         .env("XIAO_BATCH_EXE", executable)
         .output().map_err(|e| format!("读取右键扩展状态失败：{e}"))?;
     Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "enabled")
 }
 
 #[cfg(windows)]
+fn shell_readiness() -> Result<String, String> {
+    let source = shell_directory()?;
+    if !shell_source_complete(&source) {
+        return Ok("当前是单 EXE 版本，未附带右键扩展。请从完整便携包文件夹运行程序。".into());
+    }
+    let cache = shell_cache_directory()?;
+    if shell_status()? {
+        return Ok("右键菜单已启用，启动一次程序后会自动更新它打开的便携版路径。".into());
+    }
+    if cache.exists() && !shell_cache_complete(&cache) {
+        return Ok("检测到旧版或不完整右键扩展缓存；点击“启用右键菜单”会完整重建并重新安装。".into());
+    }
+    Ok("完整便携包已就绪。点击“启用右键菜单”即可安装或更新支持前台打开的扩展，Windows 将请求管理员确认。".into())
+}
+
+#[cfg(windows)]
 fn change_shell(enable: bool) -> Result<String, String> {
     let source = shell_directory()?;
     let directory = shell_cache_directory()?;
-    if enable
-        && source
-            .join("shell-extension")
-            .join("BatchPrintShell.msix")
-            .is_file()
-    {
-        prepare_shell_cache(&source, &directory)?;
+    if enable && !shell_source_complete(&source) {
+        return Err("当前是单 EXE 便携版，未包含资源管理器右键扩展。请使用完整便携包（含 shell-extension 与 Assets 文件夹）后再启用。".into());
     }
     let script =
-        directory
+        source
             .join("shell-extension")
             .join(if enable { "enable.ps1" } else { "disable.ps1" });
     if !script.is_file() {
-        return Err("右键扩展组件不存在；请从完整便携包启动一次并启用右键菜单".into());
+        return Err("右键扩展组件不存在；请使用完整便携包后再启用右键菜单".into());
     }
-    if enable
-        && !directory
-            .join("shell-extension")
-            .join("BatchPrintCommand.dll")
-            .is_file()
-    {
-        return Err("便携版缺少右键菜单组件，请重新解压完整压缩包".into());
-    }
-    let command = "$args='-NoProfile -ExecutionPolicy Bypass -File \"'+$env:XIAO_BATCH_SCRIPT+'\" -AppDir \"'+$env:XIAO_BATCH_DIR+'\"'; $p=Start-Process -FilePath powershell.exe -Verb RunAs -ArgumentList $args -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode";
+    let command = "$args='-NoProfile -ExecutionPolicy Bypass -File \"'+$env:XIAO_BATCH_SCRIPT+'\" -AppDir \"'+$env:XIAO_BATCH_DIR+'\" -SourceDir \"'+$env:XIAO_BATCH_SOURCE+'\"'; $p=Start-Process -FilePath powershell.exe -Verb RunAs -ArgumentList $args -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode";
     let result = hidden_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", command])
         .env("XIAO_BATCH_SCRIPT", script)
         .env("XIAO_BATCH_DIR", &directory)
+        .env("XIAO_BATCH_SOURCE", &source)
         .output()
         .map_err(|e| format!("启动 Windows 管理员确认失败：{e}"))?;
     if !result.status.success() {
@@ -629,22 +647,6 @@ fn change_shell(enable: bool) -> Result<String, String> {
             "右键扩展{}失败；请确认 Windows 管理员提示，并检查安装日志。{}",
             if enable { "启用" } else { "关闭" },
             String::from_utf8_lossy(&result.stderr).trim()
-        ));
-    }
-    let appx_command = if enable {
-        "$old=Get-AppxPackage -Name 'YunDan.CaiWuXiaoMiShu.BatchPrint'; if($old){$old | Remove-AppxPackage -ErrorAction Stop}; Add-AppxPackage -Path ($env:XIAO_BATCH_DIR+'\\shell-extension\\BatchPrintShell.msix') -ExternalLocation $env:XIAO_BATCH_DIR -ErrorAction Stop; if(-not (Get-AppxPackage -Name 'YunDan.CaiWuXiaoMiShu.BatchPrint')){exit 1}"
-    } else {
-        "$old=Get-AppxPackage -Name 'YunDan.CaiWuXiaoMiShu.BatchPrint'; if($old){$old | Remove-AppxPackage -ErrorAction Stop}"
-    };
-    let appx = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", appx_command])
-        .env("XIAO_BATCH_DIR", &directory)
-        .output()
-        .map_err(|e| format!("安装右键扩展失败：{e}"))?;
-    if !appx.status.success() {
-        return Err(format!(
-            "Windows 右键扩展安装失败：{}",
-            String::from_utf8_lossy(&appx.stderr).trim()
         ));
     }
     if enable {
@@ -658,7 +660,7 @@ fn change_shell(enable: bool) -> Result<String, String> {
         let _ = windows_registry::CURRENT_USER.remove_tree("Software\\Xiaomishu\\BatchPrint");
     }
     if enable && !shell_status()? {
-        return Err("右键扩展已安装，但尚未在当前账户生效；请重启资源管理器后再检查".into());
+        return Err("右键扩展安装未通过完整性检查；请重新点击启用。若仍失败，请重启资源管理器后再检查。".into());
     }
     Ok(if enable {
         "已启用 Windows 11 第一层右键菜单；如暂未出现，请重启资源管理器"
@@ -679,6 +681,20 @@ pub async fn batch_print_shell_status() -> Result<bool, String> {
     #[cfg(not(windows))]
     {
         Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn batch_print_shell_readiness() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(shell_readiness)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        Ok("资源管理器右键菜单仅支持 Windows 11。".into())
     }
 }
 
@@ -734,4 +750,41 @@ mod tests {
             Sha256::digest(include_bytes!("../../third_party/sumatra/SumatraPDF.exe"))
         );
     }
+}
+#[cfg(windows)]
+pub(crate) fn print_listener_pid(port: u16) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetTcpTable2, MIB_TCPROW2, MIB_TCPTABLE2, MIB_TCP_STATE_LISTEN};
+
+    // Get the PID from Windows, never from an unverified IPC message. All
+    // fields of this IPv4 table are DWORD-aligned. The row count can change
+    // between the size query and the read.
+    let mut words = Vec::<u32>::new();
+    let mut bytes = 0;
+    for _ in 0..4 {
+        let table = if words.is_empty() { std::ptr::null_mut() } else { words.as_mut_ptr().cast::<MIB_TCPTABLE2>() };
+        match unsafe { GetTcpTable2(table, &mut bytes, 0) } {
+            ERROR_INSUFFICIENT_BUFFER => words.resize((bytes as usize).div_ceil(4), 0),
+            NO_ERROR if !table.is_null() => {
+                let count = words[0] as usize;
+                let row_bytes = count.checked_mul(std::mem::size_of::<MIB_TCPROW2>())?;
+                if row_bytes > (words.len() - 1) * 4 { return None; }
+                let rows = unsafe { std::slice::from_raw_parts(words[1..].as_ptr().cast::<MIB_TCPROW2>(), count) };
+                return rows.iter().find(|row| {
+                    row.dwState == MIB_TCP_STATE_LISTEN as u32
+                        && row.dwLocalAddr.to_ne_bytes() == [127, 0, 0, 1]
+                        && u16::from_be(row.dwLocalPort as u16) == port
+                }).map(|row| row.dwOwningPid);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn print_foreground_grant_targets_the_real_loopback_listener() {
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    assert_eq!(print_listener_pid(socket.local_addr().unwrap().port()), Some(std::process::id()));
 }

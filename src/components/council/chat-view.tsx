@@ -53,10 +53,27 @@ function readableValue(value: unknown, nested = false): string {
   return ""
 }
 
+function recordValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function displayText(value: unknown): string {
+  if (value == null) return ""
+  if (typeof value === "string") return value
+  if (["number", "boolean"].includes(typeof value)) return String(value)
+  return readableValue(value) || "[此记录没有可展示的文字内容]"
+}
+
+function messageMeta(message: Message): Record<string, unknown> {
+  return recordValue(message.meta)
+}
+
 function messageText(message: Message): string {
-  if (!message.meta?.lens_run_id && !message.meta?.run_id) return message.content
-  try { return readableValue(JSON.parse(message.content)) || message.content }
-  catch { return message.content }
+  const content = displayText(message.content)
+  const meta = messageMeta(message)
+  if (!meta.lens_run_id && !meta.run_id) return content
+  try { return readableValue(JSON.parse(content)) || content }
+  catch { return content }
 }
 
 function compactText(value: unknown): string {
@@ -207,7 +224,9 @@ export function ChatView({ bundle, liveDrafts = {}, onSay, onRecheck, onStartDis
                     const system = message.role_id === "system" || SYSTEM_KINDS.has(message.kind)
                     const content = shownText(message)
                     const long = content.length > 520 || content.split("\n").length > 10
-                    const quoted = message.meta?.reply_to_message_id ? bundle.messages.find(item => item.id === message.meta.reply_to_message_id) : null
+                    const meta = messageMeta(message)
+                    const replyToMessageId = typeof meta.reply_to_message_id === "string" ? meta.reply_to_message_id : ""
+                    const quoted = replyToMessageId ? bundle.messages.find(item => item.id === replyToMessageId) : null
                     if (system) return <div id={`dc-message-${message.id}`} key={message.id} className={`cv-chat-event ${message.kind === "error" ? "is-error" : ""} ${highlightedId === message.id ? "is-highlighted" : ""}`}>
                       <span>{KIND_LABEL[message.kind] || "系统"}</span><p>{content}</p><time>{clock(message.created_at)}</time>
                     </div>
@@ -215,11 +234,11 @@ export function ChatView({ bundle, liveDrafts = {}, onSay, onRecheck, onStartDis
                       <span className={`cv-chat-avatar ${ROLE_TONE[message.role_id || "system"] || "bg-stone-500"}`} aria-hidden="true">{(message.role_name || "专").slice(0, 1)}</span>
                       <div className="cv-chat-bubble">
                         <div className="cv-chat-speaker"><strong>{message.role_name || "专家"}</strong><span>{KIND_LABEL[message.kind] || message.kind}</span>
-                          {message.meta?.selection_reason && <span title={message.meta.selection_reason}>选人依据：{String(message.meta.selection_reason).slice(0, 26)}</span>}
-                          {message.meta?.handling_status && <span className={`is-status is-${String(message.meta.handling_status).toLowerCase()}`}>{HANDLING_STATUS[message.meta.handling_status] || message.meta.handling_status}</span>}
-                          {message.meta?.discussion_turn && <span>本轮第 {message.meta.discussion_turn} 位</span>}
-                          {message.meta?.plan_key && <span>{planLabels.get(String(message.meta.plan_key)) || String(message.meta.plan_key)}</span>}
-                          {message.meta?.verdict && <span>{VERDICT_TEXT[String(message.meta.verdict)] || String(message.meta.verdict)}</span>}
+                          {meta.selection_reason && <span title={String(meta.selection_reason)}>选人依据：{String(meta.selection_reason).slice(0, 26)}</span>}
+                          {meta.handling_status && <span className={`is-status is-${String(meta.handling_status).toLowerCase()}`}>{HANDLING_STATUS[String(meta.handling_status)] || String(meta.handling_status)}</span>}
+                          {meta.discussion_turn && <span>本轮第 {String(meta.discussion_turn)} 位</span>}
+                          {meta.plan_key && <span>{planLabels.get(String(meta.plan_key)) || String(meta.plan_key)}</span>}
+                          {meta.verdict && <span>{VERDICT_TEXT[String(meta.verdict)] || String(meta.verdict)}</span>}
                           <time>{clock(message.created_at)}</time>
                         </div>
                         {quoted && <button className="cv-chat-quote" onClick={() => scrollToMessage(quoted.id)} title="跳到被回应的原话"><Quote size={13} /><span><b>{quoted.role_name || "原发言"}</b>{shownText(quoted).slice(0, 150)}</span></button>}

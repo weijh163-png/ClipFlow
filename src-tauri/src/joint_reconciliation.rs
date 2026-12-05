@@ -10,7 +10,14 @@ pub(crate) mod ai;
 mod local_rules;
 #[path = "joint_learning.rs"]
 mod learning;
+#[path = "joint_assignment.rs"]
+pub(crate) mod assignment;
 static STORE: Mutex<()> = Mutex::new(());
+const MANUAL_AMOUNT_OVERRIDE: &str = "manual_amount_override";
+
+fn is_manual_amount_override(origin: &str) -> bool {
+    matches!(origin, MANUAL_AMOUNT_OVERRIDE | "manual_cent_adjustment")
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -500,6 +507,13 @@ pub(super) fn prepare(
     income: Vec<String>,
     tax: Vec<String>,
 ) -> Result<Review, String> {
+    let mut s = prepare_input(invoice, income, tax)?;
+    s.learned_rules = learning::active_rules(&conn()?, &s)?;
+    local_rules::apply(&mut s);
+    Ok(s)
+}
+
+fn prepare_input(invoice: String, income: Vec<String>, tax: Vec<String>) -> Result<Review, String> {
     if income.is_empty() && tax.is_empty() {
         return Err("至少选择一份收入或销项税额明细".into());
     }
@@ -569,13 +583,16 @@ pub(super) fn prepare(
             ));
         }
     }
-    s.learned_rules=learning::active_rules(&conn()?,&s)?;
-    local_rules::apply(&mut s);
     Ok(s)
 }
 pub(super) fn check(s: &Review, g: &Group) -> Result<(), String> {
     if matches!(g.origin.as_str(),"invoice_offset"|"invoice_netting") {return local_rules::check_offset(s,g);}
     if g.origin=="ledger_offset" {return local_rules::check_ledger_offset(s,g);}
+    let sums = checked_group_totals(s, g)?;
+    check_group_amounts(g, sums)
+}
+
+fn checked_group_totals(s: &Review, g: &Group) -> Result<[i64; 2], String> {
     if !matches!(g.dimension.as_str(), "income" | "tax")
         || g.invoice_ids.is_empty()
         || g.ledger_ids.is_empty()
@@ -629,9 +646,26 @@ pub(super) fn check(s: &Review, g: &Group) -> Result<(), String> {
             }
         }
     }
-    if sums[0] != sums[1] {
-        return Err(format!("金额不等：发票{}分，账套{}分", sums[0], sums[1]));
+    Ok(sums)
+}
+
+fn check_group_amounts(g: &Group, [invoice, ledger]: [i64; 2]) -> Result<(), String> {
+    if invoice != ledger && !((is_manual_amount_override(&g.origin) || g.origin == "manual_assignment") && g.status == "confirmed") {
+        return Err(format!("金额不等：发票{invoice}分，账套{ledger}分"));
     }
+    Ok(())
+}
+
+fn add_manual_group(s: &mut Review, mut group: Group) -> Result<(), String> {
+    let [invoice, ledger] = checked_group_totals(s, &group)?;
+    if invoice != ledger {
+        group.origin = MANUAL_AMOUNT_OVERRIDE.into();
+        let difference = i128::from(ledger) - i128::from(invoice);
+        group.reason = format!(
+            "人工确认账票对应。导入原值：发票合计 {invoice} 分，账套合计 {ledger} 分，账套减发票 {difference:+} 分。"
+        );
+    }
+    s.groups.push(group);
     Ok(())
 }
 fn conn() -> Result<Connection, String> {
@@ -724,6 +758,9 @@ pub fn joint_review_decide(id: String, group_id: String, action: String) -> Resu
             s.groups[i].status = "confirmed".into();
         }
         "reject" => s.groups[i].status = "rejected".into(),
+        "undo" if is_manual_amount_override(&s.groups[i].origin) || s.groups[i].origin == "manual_assignment" => {
+            s.groups[i].status = "rejected".into();
+        }
         "undo" => s.groups[i].status = "suggested".into(),
         _ => return Err("未知操作".into()),
     };
@@ -740,8 +777,9 @@ pub fn joint_review_manual(
     reason: String,
 ) -> Result<Review, String> {
     let _guard = STORE.lock().map_err(|e| e.to_string())?;
-    let c = conn()?;
-    let mut s = load(&c, &id)?;
+    let mut c = conn()?;
+    let tx = c.transaction().map_err(|e| e.to_string())?;
+    let mut s = load(&tx, &id)?;
     let g = Group {
         id: uuid::Uuid::new_v4().to_string(),
         dimension,
@@ -751,10 +789,10 @@ pub fn joint_review_manual(
         status: "confirmed".into(),
         origin: "manual".into(),
     };
-    check(&s, &g)?;
-    s.groups.push(g);
-    save(&c, &s)?;
-    learning::replay(&c)?;
+    add_manual_group(&mut s, g)?;
+    save(&tx, &s)?;
+    learning::replay(&tx)?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(s)
 }
 

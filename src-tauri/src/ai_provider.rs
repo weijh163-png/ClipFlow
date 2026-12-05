@@ -13,6 +13,9 @@ const FREE_AUTO_ROUTER:&str="openrouter/free";
 /// 只有精确的默认免费模型可作为持久化选择；旧的 "free-flash-auto"（已收费）会在
 /// 加载配置时自动迁移回默认免费模型，不会被静默当成可用端点。
 pub fn valid_selection(model:&str)->bool { model==DEFAULT_FREE_MODEL }
+/// DeepSeek 是用户显式选择的收费服务。Flash 为默认项；Pro 只能由用户在
+/// 设置中主动切换，绝不作为 Flash 的自动回退或委员会的隐式候补。
+pub fn valid_deepseek_selection(model:&str)->bool {matches!(model,"deepseek-flash"|"deepseek-v4-pro")}
 pub fn routes(config:&AIConfig)->Vec<String>{
     #[cfg(test)] if config.provider=="mock" {return config.model.split(',').map(str::to_string).collect();}
     // DeepSeek 只会在用户显式选择该服务商时出现，绝不进入免费队列或失败接管路径。
@@ -42,8 +45,8 @@ pub fn validate(config: &AIConfig) -> Result<(), String> {
     #[cfg(test)]
     if config.provider == "deepseek" && config.base_url.starts_with("http://127.0.0.1:") { return Ok(()); }
     let expected = preset(&config.provider)?;
-    if config.base_url.trim_end_matches('/') != expected.base_url || (config.provider=="openrouter" && !valid_selection(&config.model) || config.provider!="openrouter" && config.model != expected.model) {
-        return Err("AI配置不符合费用限制：OpenRouter仅允许免费优先队列或Flash小数据模式，DeepSeek仅deepseek-flash，地址不可替换".into());
+    if config.base_url.trim_end_matches('/') != expected.base_url || (config.provider=="openrouter" && !valid_selection(&config.model) || config.provider=="deepseek" && !valid_deepseek_selection(&config.model)) {
+        return Err("AI配置不符合费用限制：OpenRouter仅允许免费优先队列；DeepSeek 仅允许用户明确选择 Flash 或 Pro，地址不可替换".into());
     }
     Ok(())
 }
@@ -176,6 +179,12 @@ fn public_catalog_cache() -> &'static Mutex<std::collections::HashMap<u64,(Insta
     static C:OnceLock<Mutex<std::collections::HashMap<u64,(Instant,Value)>>> = OnceLock::new();
     C.get_or_init(||Mutex::new(std::collections::HashMap::new()))
 }
+/// DeepSeek 官方目录独立缓存。委员会可用它列出用户主动选择的收费服务的
+/// 全部官方模型；绝不和 OpenRouter 免费目录或日常路由混用。
+fn deepseek_catalog_cache() -> &'static Mutex<std::collections::HashMap<u64,(Instant,Value)>> {
+    static C:OnceLock<Mutex<std::collections::HashMap<u64,(Instant,Value)>>> = OnceLock::new();
+    C.get_or_init(||Mutex::new(std::collections::HashMap::new()))
+}
 async fn catalog(client: &reqwest::Client,config:&AIConfig) -> Result<Value,String> {
     let cache=catalog_cache();
     let key=account(config);
@@ -233,11 +242,41 @@ pub async fn public_catalog_snapshot(config:&AIConfig)->Result<Value,String>{
     cache.lock().map_err(|_|"公开模型缓存不可用")?.insert(key,(Instant::now(),value.clone()));
     Ok(value)
 }
+/// 决策委员会选择 DeepSeek 官方 API 后读取的实时模型目录。读取目录不计模型
+/// token；真正的收费资格测试仍必须由用户在界面主动点击发起。
+pub async fn deepseek_catalog_snapshot(config:&AIConfig)->Result<Value,String>{
+    if config.provider!="deepseek" {return Err("当前不是 DeepSeek 官方 API 配置".into());}
+    if config.api_key.trim().is_empty(){return Err("请先配置 DeepSeek 官方 API Key".into());}
+    let key=account(config);
+    let cache=deepseek_catalog_cache();
+    if let Some((at,v))=cache.lock().map_err(|_|"DeepSeek 模型缓存不可用")?.get(&key) {
+        if at.elapsed()<Duration::from_secs(300) { return Ok(v.clone()); }
+    }
+    let client=client(config)?;
+    let url=format!("{}/models",config.base_url.trim_end_matches('/'));
+    let response=client.get(url).bearer_auth(&config.api_key).timeout(Duration::from_secs(25)).send().await
+        .map_err(|_|"无法读取 DeepSeek 官方模型目录，请检查网络后重试")?;
+    if !response.status().is_success(){return Err(format!("读取 DeepSeek 官方模型目录失败（HTTP {}）",response.status()));}
+    let value=response.json::<Value>().await.map_err(|_|"DeepSeek 官方模型目录格式无效")?;
+    cache.lock().map_err(|_|"DeepSeek 模型缓存不可用")?.insert(key,(Instant::now(),value.clone()));
+    Ok(value)
+}
+/// 委员会专用目录入口。普通 AI 和对账模块继续使用各自既有的账户范围目录。
+pub async fn council_catalog_snapshot(config:&AIConfig)->Result<Value,String>{
+    match config.provider.as_str(){
+        "openrouter"=>public_catalog_snapshot(config).await,
+        "deepseek"=>deepseek_catalog_snapshot(config).await,
+        _=>Err("委员会仅支持 OpenRouter 免费模型或 DeepSeek 官方 API".into()),
+    }
+}
 pub fn invalidate_catalog(config: &AIConfig) {
     if let Ok(mut cache) = catalog_cache().lock() { cache.remove(&account(config)); }
 }
 pub fn invalidate_public_catalog(config: &AIConfig) {
     if let Ok(mut cache) = public_catalog_cache().lock() { cache.remove(&account(config)); }
+}
+pub fn invalidate_deepseek_catalog(config: &AIConfig) {
+    if let Ok(mut cache) = deepseek_catalog_cache().lock() { cache.remove(&account(config)); }
 }
 
 /// 单模型直连：只用于候选资格测试（L1 探针 / L2 合成盲测）。
@@ -299,16 +338,23 @@ impl CallFailure {
 
 pub async fn chat_single(config:&AIConfig,model:&str,mut body:Value,timeout:u64)->Result<(Value,u64),CallFailure>{
     validate(config).map_err(CallFailure::new)?;
-    if config.provider!="openrouter"{return Err(CallFailure::new("候选资格测试仅用于 OpenRouter 免费端点"));}
-    if config.api_key.trim().is_empty(){return Err(CallFailure::new("请先配置 OpenRouter API Key"));}
+    if !matches!(config.provider.as_str(),"openrouter"|"deepseek"){return Err(CallFailure::new("候选资格测试仅支持 OpenRouter 或 DeepSeek"));}
+    if config.api_key.trim().is_empty(){return Err(CallFailure::new("请先配置所选服务的 API Key"));}
     let client=client(config).map_err(CallFailure::new)?;
     body.as_object_mut().ok_or_else(||CallFailure::new("请求体必须是对象"))?.remove("strict_free_pool");
     body["model"]=json!(model);
-    body["provider"]=zero_price_provider();
+    if config.provider=="openrouter" {
+        // OpenRouter 单模型资格测试也必须由服务端强制封顶为零价格。
+        body["provider"]=zero_price_provider();
+        pace_free_request(config,None).await;
+    } else {
+        // DeepSeek 测试是用户显式授权的付费短题；关闭思考以稳定测试时长与成本。
+        body.as_object_mut().unwrap().remove("provider");
+        body["thinking"]=json!({"type":"disabled"});
+    }
     body["stream"]=json!(false);
     let base=config.base_url.trim_end_matches('/');
     let url=if base.ends_with("/v1"){format!("{base}/chat/completions")}else{format!("{base}/v1/chat/completions")};
-    pace_free_request(config,None).await;
     let started=Instant::now();
     let response=client.post(&url).bearer_auth(&config.api_key).json(&body)
         .timeout(Duration::from_secs(timeout)).send().await
@@ -603,10 +649,10 @@ pub async fn council_chat_auto(config:&AIConfig,body:Value,progress:&(dyn Fn(&st
     let mut errors=Vec::new();let mut last=None;
     for model in plan_models(config){
         match council_chat_single(config,&model,body.clone(),progress).await {
-            Ok(value)=>return Ok(value),Err(e)=>{errors.push(format!("{model}: {}",e.message));last=Some(e);progress("本端点暂不可用，正在尝试下一免费端点");}
+            Ok(value)=>return Ok(value),Err(e)=>{errors.push(format!("{model}: {}",e.message));last=Some(e);progress("本端点暂不可用，正在尝试同一方案中的下一候补端点");}
         }
     }
-    let mut failure=last.unwrap_or_else(||CallFailure::new("没有可用的免费模型端点"));failure.message=errors.join("；");Err(failure)
+    let mut failure=last.unwrap_or_else(||CallFailure::new("没有可用的委员会模型端点"));failure.message=errors.join("；");Err(failure)
 }
 /// Committee text generation: first useful packet 35s, useful-packet idle 45s, total 240s.
 pub async fn council_chat_single(config: &AIConfig, model: &str, body: Value, progress: &(dyn Fn(&str)+Sync)) -> Result<Value,CallFailure> {
@@ -616,11 +662,21 @@ pub async fn council_chat_single(config: &AIConfig, model: &str, body: Value, pr
 /// 上层。它只用于界面草稿；最终落库、主席阅读和报告仍只取完整结束的正文。
 pub async fn council_chat_single_with_delta(config: &AIConfig, model: &str, mut body: Value, progress: &(dyn Fn(&str)+Sync), delta_sink: &(dyn Fn(&str)+Sync)) -> Result<Value,CallFailure> {
     validate(config).map_err(CallFailure::new)?;
-    if config.provider!="openrouter" || config.api_key.is_empty() {return Err(CallFailure::new("委员会需要 OpenRouter 密钥"));}
-    body["model"]=json!(model); body["stream"]=json!(true);body["provider"]=zero_price_provider();
+    if !matches!(config.provider.as_str(),"openrouter"|"deepseek") || config.api_key.is_empty() {return Err(CallFailure::new("委员会需要所选服务商的 API Key"));}
+    if config.provider=="deepseek" && model!=config.model {return Err(CallFailure::new("DeepSeek 委员会只使用 AI 设置中明确选择的模型，不会自动切换到其他收费模型"));}
+    body["model"]=json!(model); body["stream"]=json!(true);
+    if config.provider=="openrouter" {
+        body["provider"]=zero_price_provider();
+        pace_free_request(config,Some(progress)).await;
+    } else {
+        // DeepSeek 只有在用户明确切换并应用了官方模型方案时才会到达这里。
+        // 默认关闭推理，避免一条普通群聊意见被隐藏思考拉长；需要推理的角色
+        // 仍由分配方案选择能力更强的官方模型。
+        body.as_object_mut().unwrap().remove("provider");
+        body["thinking"]=json!({"type":"disabled"});
+    }
     let started=Instant::now();
     let url=format!("{}/chat/completions",config.base_url.trim_end_matches('/'));
-    pace_free_request(config,Some(progress)).await;
     let client=client(config).map_err(CallFailure::new)?;
     let mut response=tokio::time::timeout(Duration::from_secs(COUNCIL_FIRST_PACKET_SECS),client.post(url).bearer_auth(&config.api_key).json(&body).timeout(Duration::from_secs(COUNCIL_TOTAL_SECS)).send()).await
         .map_err(|_|CallFailure::new("模型35秒内未返回响应头"))?.map_err(|_|CallFailure::new("模型连接失败"))?;
@@ -639,7 +695,7 @@ pub async fn council_chat_single_with_delta(config: &AIConfig, model: &str, mut 
             let event:Value=serde_json::from_str(data).map_err(|_|CallFailure::new("模型流式JSON损坏"))?;
             if event.get("error").is_some(){return Err(CallFailure::new(format!("模型流式服务返回错误：{}",event["error"].to_string().chars().take(200).collect::<String>())));}
             let choice=&event["choices"][0];let delta=&choice["delta"];
-            if delta["content"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning_details"].as_array().is_some_and(|a|!a.is_empty()) {
+            if delta["content"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning_content"].as_str().is_some_and(|s|!s.is_empty()) || delta["reasoning_details"].as_array().is_some_and(|a|!a.is_empty()) {
                 useful=Instant::now();first=true;
                 if last_notice.elapsed()>=Duration::from_secs(10){progress("模型持续输出中，正在生成本角色意见");last_notice=Instant::now();}
             }
@@ -820,6 +876,21 @@ mod tests {
         assert_eq!(request["stream"],true);
         assert_eq!(request["model"],"vendor/temporary-trial");
     }
+    #[tokio::test] async fn council_synthetic_explicit_deepseek_pro_stream_uses_the_official_path_without_free_router(){
+        let (mut config,server)=synthetic_stream_server();
+        config.provider="deepseek".into();config.model="deepseek-v4-pro".into();
+        let result=council_chat_single(&config,"deepseek-v4-pro",json!({"messages":[{"role":"user","content":"固定响应"}],"max_tokens":100}),&|_|{}).await.unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"],"财务助手已收到");
+        let request=server.join().unwrap();
+        assert!(request.get("provider").is_none());
+        assert_eq!(request["thinking"]["type"],"disabled");
+        assert_eq!(request["model"],"deepseek-v4-pro");
+    }
+    #[tokio::test] async fn deepseek_flash_council_never_implicitly_requests_pro(){
+        let mut config=preset("deepseek").unwrap();config.api_key="synthetic-key".into();
+        let error=council_chat_single(&config,"deepseek-v4-pro",json!({"messages":[]}),&|_|{}).await.unwrap_err();
+        assert!(error.message.contains("明确选择"));
+    }
     #[tokio::test]
     #[ignore = "消耗一次免费额度：验证正式委员会流式链路"]
     async fn live_council_stream_returns_a_complete_reply(){
@@ -969,11 +1040,13 @@ mod tests {
     }
     #[test]
     fn rejects_paid_models_and_wrong_endpoints() {
-        for provider in ["openrouter","deepseek"] {
-            let mut c=preset(provider).unwrap();assert!(validate(&c).is_ok());
-            c.model="deepseek-v4-pro".into();assert!(validate(&c).is_err());
-            c=preset(provider).unwrap();c.base_url="https://example.com".into();assert!(validate(&c).is_err());
-        }
+        let mut openrouter=preset("openrouter").unwrap();assert!(validate(&openrouter).is_ok());
+        openrouter.model="deepseek-v4-pro".into();assert!(validate(&openrouter).is_err());
+        openrouter=preset("openrouter").unwrap();openrouter.base_url="https://example.com".into();assert!(validate(&openrouter).is_err());
+        let mut deepseek=preset("deepseek").unwrap();assert!(validate(&deepseek).is_ok());
+        deepseek.model="deepseek-v4-pro".into();assert!(validate(&deepseek).is_ok());
+        deepseek.model="some-unapproved-model".into();assert!(validate(&deepseek).is_err());
+        deepseek=preset("deepseek").unwrap();deepseek.base_url="https://example.com".into();assert!(validate(&deepseek).is_err());
     }
     #[test]
     fn filters_cost_capabilities_capacity_and_forbidden_models() {

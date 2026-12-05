@@ -284,11 +284,16 @@ fn rebalance_local_conflicts(s:&mut Review,d:&str)->(usize,bool) {
     if new_unmatched>=old_unmatched {s.groups=old_groups;(0,false)}else{(selected.len(),limited)}
 }
 pub(super) fn apply(s:&mut Review) {
+    let dimensions = ["income", "tax"];
+    apply_dimensions(s, &dimensions, true);
+}
+
+pub(super) fn apply_dimensions(s: &mut Review, dimensions: &[&str], rebalance: bool) {
     let before=s.groups.len();let mut limited=false;
     // A recorded negative voucher must get a chance to match its red invoice
     // before either side is cancelled away. Otherwise a zero monthly net can
     // hide unrelated positive entries left behind by the cancellation.
-    for dim in ["income","tax"] {
+    for &dim in dimensions {
         offset_ledger_pairs(s,dim,true);
         let iv:Vec<_>=s.entries.iter().enumerate().filter(|(_,e)|e.side=="invoice"&&e.excluded.is_empty()&&value(e,dim)<0).map(|(i,e)|Unit{rows:vec![i],cents:value(e,dim)}).collect();
         let bk:Vec<_>=ledger_units(s,dim).into_iter().filter(|u|u.cents<0).collect();
@@ -296,8 +301,8 @@ pub(super) fn apply(s:&mut Review) {
         limited|=coherent_combinations(s,dim,&iv,&bk,&mut budget);
         singles(s,dim,&iv,&bk,"负数凭证对应红字发票");limited|=budget.limited;
     }
-    offset_invoices(s);
-    for dim in ["income","tax"] {
+    offset_invoices(s, dimensions);
+    for &dim in dimensions {
         let iv:Vec<_>=s.entries.iter().enumerate().filter(|(_,e)|e.side=="invoice" && e.excluded.is_empty() && (dim!="tax"||e.tax!=0)).map(|(i,e)|Unit{rows:vec![i],cents:value(e,dim)}).collect();
         let bk=ledger_units(s,dim);
         let mut budget=Search{left:3_000_000,limited:false};
@@ -317,12 +322,12 @@ pub(super) fn apply(s:&mut Review) {
         // Cross-voucher reversals are a fallback: signed red/blue invoices may
         // already explain both ledger entries and must get the first chance.
         offset_ledger_pairs(s,dim,false);limited|=budget.limited;
-        if dim=="income" {
+        if rebalance && dim=="income" {
             let (released,hit)=rebalance_local_conflicts(s,dim);limited|=hit;
             if released>0{s.notices.push(format!("本地金额规则：局部冲突重排释放并重新核对{}个自动组；仅重排未人工确认记录，仍无法建立合理对应的记录继续保留未匹配。",released));}
         }
     }
-    net_remaining_invoices(s);
+    net_remaining_invoices(s, dimensions);
     s.notices.push(format!("本地金额规则：新增自动通过{}组；整凭证优先，同客商或项目的完整组合优先于跨项目凑数；先对应负数凭证与红字票，再处理剩余正负抵销。名称和日期不阻断后续金额匹配，可撤销。",s.groups.len()-before));
     if limited{s.notices.push("本地组合搜索达到部分预算：小组合4至6项，整凭证批量同号发票最多96张/80万搜索节点，多对多搜索2个单元对2个单元；单凭证可含多行。未找到的记录完整保留，未将全月总额相同当作逐笔匹配。".into());}
 }
@@ -375,19 +380,19 @@ pub(super) fn check_offset(s:&Review,g:&Group)->Result<(),String> {
     if blue.len()!=1||rows.iter().any(|e|e.cents<=0&&(e.cents==0||e.red_ref!=blue[0].voucher))||rows.iter().map(|e|e.cents).sum::<i64>()!=0||rows.iter().map(|e|e.tax).sum::<i64>()!=0{return Err("缺少明确原票号及价税全额冲销等式".into());}
     Ok(())
 }
-fn offset_invoices(s:&mut Review) {
+fn offset_invoices(s:&mut Review, dimensions: &[&str]) {
     let entries=s.entries.clone();
     for blue in entries.iter().filter(|e|e.side=="invoice"&&e.excluded.is_empty()&&e.cents>0) {
         let mut ids=vec![blue.id.clone()];ids.extend(entries.iter().filter(|e|e.side=="invoice"&&e.excluded.is_empty()&&e.cents<0&&e.red_ref==blue.voucher).map(|e|e.id.clone()));
         if ids.len()<2{continue;}
-        for dim in ["income","tax"] {let g=Group{id:uuid::Uuid::new_v4().to_string(),dimension:dim.into(),invoice_ids:ids.clone(),ledger_ids:vec![],status:"confirmed".into(),origin:"invoice_offset".into(),reason:"原票号明确对应，红蓝发票不含税金额及税额均全额冲销为零；原行保留，无需重复对应账套收入。".into()};if check_offset(s,&g).is_ok(){s.groups.push(g);}}
+        for &dim in dimensions {let g=Group{id:uuid::Uuid::new_v4().to_string(),dimension:dim.into(),invoice_ids:ids.clone(),ledger_ids:vec![],status:"confirmed".into(),origin:"invoice_offset".into(),reason:"原票号明确对应，红蓝发票不含税金额及税额均全额冲销为零；原行保留，无需重复对应账套收入。".into()};if check_offset(s,&g).is_ok(){s.groups.push(g);}}
     }
 }
-fn net_remaining_invoices(s:&mut Review){
+fn net_remaining_invoices(s:&mut Review, dimensions: &[&str]){
     let rows=s.entries.clone();
     for blue in rows.iter().filter(|e|e.side=="invoice"&&e.cents>0&&e.excluded.is_empty()) {
         for red in rows.iter().filter(|e|e.side=="invoice"&&e.cents==-blue.cents&&e.tax==-blue.tax&&e.excluded.is_empty()) {
-            for d in ["income","tax"] {
+            for &d in dimensions {
                 let g=Group{id:uuid::Uuid::new_v4().to_string(),dimension:d.into(),invoice_ids:vec![blue.id.clone(),red.id.clone()],ledger_ids:vec![],status:"confirmed".into(),origin:"invoice_netting".into(),reason:"本期剩余发票仅有这一对正负同额候选，不含税金额、税额分别相抵为零，按金额口径通过。此组为票内金额抵销，不认定两票存在直接红冲关系；原蓝票号码、购方和原始行完整保留。".into()};
                 if check_offset(s,&g).is_ok(){s.groups.push(g);}
             }

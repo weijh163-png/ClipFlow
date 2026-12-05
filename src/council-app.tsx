@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react"
 import { listen } from "@tauri-apps/api/event"
 import { save } from "@tauri-apps/plugin-dialog"
 import { writeTextFile } from "@tauri-apps/plugin-fs"
 import {
   Plus, RefreshCw, Settings2, Download, Pause, Play, XCircle,
-  MessageSquare, Layers, Scale, ChevronRight, FlaskConical, History,
+  MessageSquare, Layers, Scale, ChevronRight, FlaskConical, History, Trash2,
 } from "lucide-react"
 import {
   api, STAGES, STATUS_LABEL, STATUS_TONE, timeAgo,
@@ -27,6 +27,61 @@ const TABS: { key: Tab; label: string; icon: typeof Layers }[] = [
   { key: "history", label: "双镜鉴复议", icon: History },
   { key: "evidence", label: "证据与审计", icon: Scale },
 ]
+
+function listOf<T>(value: unknown): T[] {
+  return Array.isArray(value) ? value as T[] : []
+}
+
+// SQLite migrations and older desktop builds can leave optional collection
+// fields absent. Never let a partial refresh take down the whole committee UI.
+function normalizeBundle(data: Bundle): Bundle {
+  return {
+    ...data,
+    messages: listOf<Bundle["messages"][number]>(data?.messages),
+    plans: listOf<Bundle["plans"][number]>(data?.plans),
+    evidence: listOf<Bundle["evidence"][number]>(data?.evidence),
+    disputes: listOf<Bundle["disputes"][number]>(data?.disputes),
+    reviews: listOf<Bundle["reviews"][number]>(data?.reviews),
+    reports: listOf<Bundle["reports"][number]>(data?.reports),
+    discussion_runs: listOf<NonNullable<Bundle["discussion_runs"]>[number]>(data?.discussion_runs),
+    discussion_participants: listOf<NonNullable<Bundle["discussion_participants"]>[number]>(data?.discussion_participants),
+    discussion_run_participants: listOf<NonNullable<Bundle["discussion_run_participants"]>[number]>(data?.discussion_run_participants),
+    approvals: listOf<Bundle["approvals"][number]>(data?.approvals),
+    api_calls: listOf<Bundle["api_calls"][number]>(data?.api_calls),
+    stages: listOf<Stage>(data?.stages),
+  }
+}
+
+type CouncilBoundaryProps = { children: ReactNode; onRetry: () => void }
+type CouncilBoundaryState = { error: Error | null }
+
+class CouncilErrorBoundary extends Component<CouncilBoundaryProps, CouncilBoundaryState> {
+  state: CouncilBoundaryState = { error: null }
+
+  static getDerivedStateFromError(error: Error): CouncilBoundaryState {
+    return { error }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("[AI 决策委员会] 界面渲染异常：", error.message, info.componentStack?.slice(0, 600))
+  }
+
+  retry = () => {
+    this.setState({ error: null })
+    this.props.onRetry()
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children
+    return <main className="flex h-screen items-center justify-center bg-background p-6 text-foreground">
+      <section className="max-w-md rounded-xl border border-border bg-card p-6 text-center shadow-sm">
+        <h1 className="text-base font-semibold">本次讨论记录暂时无法展示</h1>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">讨论数据已保留。请重新加载；若仍有异常，可切换其他议题后再回来。</p>
+        <button className="council-primary mx-auto mt-4 w-auto" onClick={this.retry}>重新加载讨论</button>
+      </section>
+    </main>
+  }
+}
 
 export default function CouncilApp() {
   const [sessions, setSessions] = useState<SessionRow[]>([])
@@ -68,7 +123,7 @@ export default function CouncilApp() {
       const data = await api.getSession(id)
       // 防止切换会话后旧请求覆盖新会话
       if (currentIdRef.current && currentIdRef.current !== id) return
-      setBundle(data)
+      setBundle(normalizeBundle(data))
     } catch (error) {
       notify(`读取会话失败：${String(error)}`, "error")
     }
@@ -180,7 +235,38 @@ export default function CouncilApp() {
     void run("新一轮讨论", () => api.startDiscussion(currentId, kind, focus, rounds, options).then(() => {}))
   }
 
+  const deleteCurrentSession = () => {
+    if (!currentId || !bundle) return
+    const hasActiveDiscussion = bundle.session.status === "RUNNING" || bundle.session.status === "PAUSED"
+      || (Array.isArray(bundle.discussion_runs) && bundle.discussion_runs.some(run => run.status === "RUNNING"))
+    if (hasActiveDiscussion) {
+      notify("请先停止或取消正在进行的讨论，再删除议题。", "error")
+      return
+    }
+    const title = bundle.session.title || "当前议题"
+    if (!window.confirm(`确定永久删除“${title}”吗？\n\n该议题的讨论记录、报告、证据、模型调用审计和续议记录都会从本机删除，无法恢复。`)) return
+    const deletingId = currentId
+    void (async () => {
+      setLoading(true)
+      try {
+        await api.remove(deletingId)
+        const rows = await api.listSessions()
+        setSessions(rows)
+        const next = rows[0]?.id ?? null
+        setBundle(null)
+        setCurrentId(next)
+        setTab(next ? (rows[0].status === "RUNNING" ? "chat" : "cockpit") : "cockpit")
+        notify("议题及其委员会记录已从本机删除", "ok")
+      } catch (error) {
+        notify(`删除议题失败：${String(error)}`, "error")
+      } finally {
+        setLoading(false)
+      }
+    })()
+  }
+
   return (
+    <CouncilErrorBoundary onRetry={() => { setBundle(null); void refreshAll() }}>
     <div className="council-root">
       {/* 侧栏：会话与设置 */}
       <aside className="council-sidebar">
@@ -316,6 +402,9 @@ export default function CouncilApp() {
                 <button className="council-action" onClick={handleExport}>
                   <Download className="h-3 w-3" /> 导出
                 </button>
+                <button className="council-action council-danger" disabled={loading} onClick={deleteCurrentSession}>
+                  <Trash2 className="h-3 w-3" /> 删除议题
+                </button>
               </div>
             </header>
 
@@ -410,6 +499,7 @@ export default function CouncilApp() {
       <EvalDialog open={evalOpen} onClose={() => setEvalOpen(false)} notify={notify} />
       <ModelDialog open={modelOpen} status={model} onClose={() => setModelOpen(false)} onRefresh={() => api.modelStatus().then(setModel).catch(() => {})} />
     </div>
+    </CouncilErrorBoundary>
   )
 }
 

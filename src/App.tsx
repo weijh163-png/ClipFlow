@@ -1,10 +1,10 @@
-import { lazy, Suspense, useEffect } from 'react'
+import { lazy, Suspense } from 'react'
 import { ThemeProvider } from './lib/theme-context'
 import { SettingsProvider } from './lib/settings-context'
-import { getCurrentWindow } from '@tauri-apps/api/window'
 
 const MainApp = lazy(() => import('./components/main-app'))
 const QuickAccessDesktop = lazy(() => import('./components/quick-access-desktop'))
+const AiNewsApp = lazy(() => import('./ai-news-app'))
 
 function LoadingFallback() {
   return (
@@ -22,13 +22,11 @@ function LoadingFallback() {
 }
 
 export default function App() {
-  const desktopAccess = new URLSearchParams(window.location.search).has('quick-access')
-  useEffect(() => {
-    if (desktopAccess) return
-    getCurrentWindow().show().catch(() => {})
-  }, [desktopAccess])
-
-  if (desktopAccess) return <Suspense fallback={null}><QuickAccessDesktop /></Suspense>
+  const params = new URLSearchParams(window.location.search)
+  if (params.has('quick-access')) return <Suspense fallback={null}><QuickAccessDesktop /></Suspense>
+  if (params.get('window') === 'ai-news') {
+    return <ThemeProvider><Suspense fallback={<LoadingFallback />}><AiNewsApp /></Suspense></ThemeProvider>
+  }
 
   return (
     <ThemeProvider>

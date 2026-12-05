@@ -74,8 +74,9 @@ fn config_path() -> PathBuf {
 
 pub fn load_ai_config() -> AIConfig {
     let mut config:AIConfig=std::fs::read_to_string(config_path()).ok().and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_default();
-    // Legacy DeepSeek settings are restricted to Flash as well.
-    if config.provider=="deepseek" { config.model="deepseek-flash".into();config.base_url="https://api.deepseek.com".into(); }
+    // Flash remains the default. Pro is retained only when the user explicitly
+    // saved that choice; it never becomes an implicit fallback.
+    if config.provider=="deepseek" { if !crate::ai_provider::valid_deepseek_selection(&config.model){config.model="deepseek-flash".into();}config.base_url="https://api.deepseek.com".into(); }
     if config.provider=="openrouter" {if !crate::ai_provider::valid_selection(&config.model){config.model=crate::ai_provider::DEFAULT_FREE_MODEL.into();}config.base_url="https://openrouter.ai/api/v1".into();}
     config
 }
@@ -83,7 +84,11 @@ pub fn load_ai_config() -> AIConfig {
 pub fn load_provider_config(provider:&str)->Result<AIConfig,String> {
     let mut config=crate::ai_provider::preset(provider)?;
     let path=config_path().with_file_name(format!("ai_profile_{provider}.json"));
-    if let Some(saved)=std::fs::read_to_string(path).ok().and_then(|s|serde_json::from_str::<AIConfig>(&s).ok()) {config.api_key=saved.api_key;if provider=="openrouter" && crate::ai_provider::valid_selection(&saved.model){config.model=saved.model;}}
+    if let Some(saved)=std::fs::read_to_string(path).ok().and_then(|s|serde_json::from_str::<AIConfig>(&s).ok()) {
+        let use_saved_model=(provider=="openrouter" && crate::ai_provider::valid_selection(&saved.model)) || (provider=="deepseek" && crate::ai_provider::valid_deepseek_selection(&saved.model));
+        config.api_key=saved.api_key;
+        if use_saved_model {config.model=saved.model;}
+    }
     Ok(config)
 }
 

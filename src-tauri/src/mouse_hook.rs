@@ -45,6 +45,14 @@ fn is_screenshot_click(ctrl: bool, alt: bool, shift: bool) -> bool {
     ctrl && alt && !shift
 }
 
+unsafe fn windows_key_down() -> bool {
+    (GetAsyncKeyState(VK_LWIN.0 as i32) | GetAsyncKeyState(VK_RWIN.0 as i32)) < 0
+}
+
+fn is_main_window_right_click(ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    ctrl && shift && !alt && !win
+}
+
 fn within_click_distance(start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> bool {
     (end_x as i64 - start_x as i64).abs() <= 8
         && (end_y as i64 - start_y as i64).abs() <= 8
@@ -61,6 +69,16 @@ mod screenshot_shortcut_tests {
         assert!(!is_screenshot_click(true, false, false));
         assert!(within_click_distance(100, 100, 108, 92));
         assert!(!within_click_distance(100, 100, 109, 100));
+    }
+
+    #[test]
+    fn only_the_exact_main_window_gesture_toggles_it() {
+        for mask in 0..16 {
+            assert_eq!(
+                super::is_main_window_right_click(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0),
+                mask == 5
+            );
+        }
     }
 }
 
@@ -156,7 +174,7 @@ unsafe extern "system" fn mouse_hook_callback(
             let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16) & 0x8000 != 0;
 
             // Ctrl+Shift+RightClick → toggle main window
-            if ctrl && shift {
+            if is_main_window_right_click(ctrl, alt, shift, windows_key_down()) {
                 if let Some(app) = APP_HANDLE.get() {
                     let app_handle = app.clone();
                     let state = app.state::<Arc<Mutex<crate::SlideState>>>().inner().clone();
@@ -261,7 +279,7 @@ unsafe extern "system" fn keyboard_hook_callback(
             let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
             let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16) & 0x8000 != 0;
 
-            if alt && !ctrl && !shift {
+            if alt && !ctrl && !shift && !windows_key_down() {
                 if !TOGGLE_SHORTCUT_DOWN.swap(true, Ordering::SeqCst) {
                     if let Some(app) = APP_HANDLE.get() {
                         let app = app.clone();

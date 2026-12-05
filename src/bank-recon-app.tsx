@@ -4,13 +4,15 @@ import { CloudReconPanel } from '@/components/cloud-recon-panel'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { save, message, ask } from '@tauri-apps/plugin-dialog'
-import { writeTextFile } from '@tauri-apps/plugin-fs'
+import { writeFile } from '@tauri-apps/plugin-fs'
+import { format } from 'date-fns'
 import { Allotment } from 'allotment'
 import 'allotment/dist/style.css'
 import { AISettingsPanel } from '@/components/ai-settings-panel'
 import { AILogsPanel } from '@/components/ai-logs-panel'
 import { AiFormatAssistant } from '@/components/ai-format-assistant'
 import { FINANCE_COLORS } from './finance-theme'
+import { bankBalanceSummary } from './bank-balance-summary'
 
 const LS = {
   get(k: string, def: any) { try { const v = localStorage.getItem('brs_'+k); return v ? JSON.parse(v) : def } catch { return def } },
@@ -105,6 +107,7 @@ export default function App() {
   const [formatHelp, setFormatHelp] = useState<{ file: string; side: 'bank' | 'bank_book' } | null>(null)
   const bankPreviewRequest = useRef(0)
   const [loading, setLoading] = useState(false); const [result, setResult] = useState<any>(null)
+  const [exportingBalance, setExportingBalance] = useState(false)
   const [error, setError] = useState('')
   const [selectedGroup, setSelectedGroup] = useState<any>(null)
   const [selectedAlert, setSelectedAlert] = useState<any>(null)
@@ -880,47 +883,35 @@ export default function App() {
               )}
             </div>
 
-            <button onClick={async () => {
-              const today = new Date().toISOString().slice(0, 10)
-              const minRows = 5
-              const mkRows = (items: any[], getSummary: (it: any) => string) => {
-                const rows: string[] = []
-                const n = Math.max(items.length, minRows)
-                for (let i = 0; i < n; i++) {
-                  const it = items[i]
-                  rows.push(`<tr><td style="text-align:center">${i+1}</td><td>${it ? getSummary(it) : ''}</td><td style="text-align:right">${it ? fmt(it.amount) : ''}</td></tr>`)
-                }
-                return rows.join('')
+            <button disabled={!result || exportingBalance} onClick={async () => {
+              if (!result || exportingBalance) return
+              setExportingBalance(true)
+              try {
+                const path = await save({
+                  defaultPath: '银行余额调节表.xlsx',
+                  filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }],
+                })
+                if (!path) return
+                if (!path.toLowerCase().endsWith('.xlsx')) throw new Error('请使用 .xlsx 文件扩展名')
+                const toRows = (items: any[], bankSide: boolean) => items.map(item => ({
+                  direction: item.direction,
+                  amount: item.amount,
+                  summary: bankBalanceSummary(item.counterparty ?? '', item.summary ?? '', bankSide),
+                }))
+                const workbook = await invoke<ArrayBuffer>('bank_balance_workbook', {
+                  date: format(new Date(), 'yyyy-MM-dd'),
+                  bank: toRows(result.unmatched_bank ?? [], true),
+                  book: toRows(result.unmatched_book ?? [], false),
+                })
+                await writeFile(path, new Uint8Array(workbook))
+              } catch (error) {
+                await message(String(error), { title: '银行余额调节表导出失败', kind: 'error' })
+              } finally {
+                setExportingBalance(false)
               }
-              const secHdr = (title: string, bg: string) => `<tr><td colspan="3" style="background:${bg};font-weight:600;text-align:center;padding:4px">${title}</td></tr>`
-              const stl = (w?: string) => `style="border:1px solid #999;padding:4px 6px;font-size:10pt;${w||''}"`
-              const hdr = `<tr><th ${stl('text-align:center;width:40px')}>序号</th><th ${stl()}>摘要</th><th ${stl('text-align:right;width:120px')}>金额</th></tr>`
-              const ub = result?.unmatched_book || []
-              const ubk = result?.unmatched_bank || []
-              const leftData = [
-                {label:'银行已收、企业未收', bg:'#E8F5E9', items: ubk.filter((x:any)=>x.direction==='in'), getSum: (it:any) => it.counterparty + ' ' + it.summary},
-                {label:'银行已付、企业未付', bg:'#FCE4EC', items: ubk.filter((x:any)=>x.direction==='out'), getSum: (it:any) => it.counterparty + ' ' + it.summary},
-              ]
-              const rightData = [
-                {label:'企业已收、银行未收', bg:'#E8F5E9', items: ub.filter((x:any)=>x.direction==='in'), getSum: (it:any) => it.summary},
-                {label:'企业已付、银行未付', bg:'#FCE4EC', items: ub.filter((x:any)=>x.direction==='out'), getSum: (it:any) => it.summary},
-              ]
-              const buildTable = (title: string, secs: typeof leftData) => {
-                let h = `<table style="border-collapse:collapse;width:100%"><tr><td colspan="3" ${stl('text-align:center;font-weight:700;font-size:11pt;background:#D9E2F3')}>${title}</td></tr>`
-                for (const s of secs) h += secHdr(s.label, s.bg) + hdr + mkRows(s.items, s.getSum)
-                return h + '</table>'
-              }
-              const h = `<!DOCTYPE html><html><head><meta charset="UTF-8"><style>body{font-family:SimSun,serif;margin:20px}@media print{@page{size:A4 landscape;margin:8mm}}</style></head><body>
-                <h2 style="text-align:center;margin:0 0 4px">银行余额调节表</h2>
-                <table style="width:100%;font-size:10pt;margin-bottom:8px"><tr><td>日期：${today}</td><td style="text-align:right">单位名称：____________________</td></tr></table>
-                <table style="border-collapse:collapse;width:100%"><tr>
-                <td style="vertical-align:top;width:50%;padding-right:8px">${buildTable('企业日记账未达账项', leftData)}</td>
-                <td style="vertical-align:top;width:50%;padding-left:8px;border-left:2px solid #333">${buildTable('银行对账单未达账项', rightData)}</td>
-                </tr></table>
-                <table style="width:100%;font-size:10pt;margin-top:12px"><tr><td>制表人：______________</td><td>复核人：______________</td><td style="text-align:right">制表日期：${today}</td></tr></table>
-              </body></html>`
-              try { const p = await save({ defaultPath: '银行余额调节表.xls', filters: [{ name: 'Excel', extensions: ['xls'] }] }); if (p) { await writeTextFile(p, h) } } catch (e) { }
-            }} style={{ ...S.btn, background: T.green, color: '#fff', fontSize: 11 }}>📥 导出 Excel</button>
+            }} style={{ ...S.btn, background: !result || exportingBalance ? '#D1D5DB' : T.green, color: '#fff', fontSize: 11 }}>
+              {exportingBalance ? '导出中…' : '📥 导出 Excel'}
+            </button>
 
             {/* Matched details — pushed down after diagnosis */}
             <div style={{ flex: 1 }} />

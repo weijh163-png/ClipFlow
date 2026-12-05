@@ -486,7 +486,7 @@ export function ModelDialog({
       <div className="cv-modal-head">
         <div>
           <p className="text-[13px] font-semibold">模型连接状态</p>
-          <p className="mt-0.5 text-[10.5px] text-muted-foreground">只使用 OpenRouter 免费队列；本模块不会自动调用收费模型。</p>
+          <p className="mt-0.5 text-[10.5px] text-muted-foreground">{status?.provider === "deepseek" ? "当前为 DeepSeek 官方 API：只会使用 AI 设置中明确选择的模型；默认 Flash，不会自动切换 Pro。模型测试或开始会议后按官方账户计费。" : "当前为 OpenRouter：只测试与使用公开零价模型；动态路由不会固定给专家。"}</p>
         </div>
         <button className="cv-btn cv-btn-ghost" onClick={onClose}><X className="h-3.5 w-3.5" /></button>
       </div>

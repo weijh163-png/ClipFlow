@@ -241,14 +241,20 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
           <label style={{ display: 'block', fontSize: 14, marginBottom: 8 }}>全软件默认 AI 服务</label>
           <select aria-label="AI 服务商" value={config.provider} disabled={switching || testing || saving} onChange={e => switchProvider(e.target.value)} style={{ width: '100%', padding: 10, fontSize: 14, marginBottom: 12 }}>
             <option value="openrouter">OpenRouter · 免费模型自动切换（默认）</option>
-            <option value="deepseek">DeepSeek Flash · 收费备用</option>
+            <option value="deepseek">DeepSeek 官方 API · 收费（默认 Flash）</option>
           </select>
           <p style={{ fontSize: 13, lineHeight: 1.6, color: '#4B5563', marginBottom: 14 }}>
-            {config.provider === 'openrouter' ? '主备固定为 Ultra → Lightning：首选 Ultra，不可用时回退 Lightning；主备都不可用时，才会轮到下方"合格候补"里通过全部测试的免费模型。每次调用都核验 prompt/completion/request/image 全部为零价并遵循账户隐私设置。云端容量不足时最多拆成 3 片，超出容量会明确留下未完成记录；本地核对不分片。' : '仅使用 deepseek-flash，按 DeepSeek 官方价格收费。保存后所有 AI 功能使用此备用服务。'}
+            {config.provider === 'openrouter' ? '主备固定为 Ultra → Lightning：首选 Ultra，不可用时回退 Lightning；主备都不可用时，才会轮到下方"合格候补"里通过全部测试的免费模型。每次调用都核验 prompt/completion/request/image 全部为零价并遵循账户隐私设置。云端容量不足时最多拆成 3 片，超出容量会明确留下未完成记录；本地核对不分片。' : '使用 DeepSeek 官方 API，默认服务模型为 Flash。决策委员会可以完整测试官方目录，但方案只使用你在下方明确选择的模型；未选择 Pro 时，Pro 不会自动参与讨论或候补。测试和讨论会按你的 DeepSeek 账户计费。'}
           </p>
           {config.provider === 'openrouter' && <label style={{display:'block',fontSize:13,marginBottom:12}}>免费模型队列
             <select aria-label="免费模型策略" value={config.model} disabled={switching || testing || saving} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} style={{width:'100%',padding:10,marginTop:6}}>
               <option value="nvidia/nemotron-3-ultra-550b-a55b:free">Ultra → Lightning（全程零价格）</option>
+            </select>
+          </label>}
+          {config.provider === 'deepseek' && <label style={{display:'block',fontSize:13,marginBottom:12}}>DeepSeek 使用模型
+            <select aria-label="DeepSeek 使用模型" value={config.model} disabled={switching || testing || saving} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} style={{width:'100%',padding:10,marginTop:6}}>
+              <option value="deepseek-flash">DeepSeek Flash（默认；委员会全部角色使用）</option>
+              <option value="deepseek-v4-pro">DeepSeek V4 Pro（仅手动选择后使用）</option>
             </select>
           </label>}
           {/* V5.0 §11：合格候补（只增必要设置） */}
@@ -302,7 +308,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
           )}
           {config.provider === 'deepseek' && (
             <div style={{ padding: '10px 12px', borderRadius: 8, background: '#FFF7ED', border: '1px solid #FDBA74', marginBottom: 14, fontSize: 11, color: '#9A3412', lineHeight: 1.6 }}>
-              <strong>正在使用 DeepSeek Flash（收费）。</strong>这是手动选项，仅在免费模型不可用时按需启用；不会自动选择、也不会在免费队列失败后自动切换过来。发起云端核对前界面会显示"正在使用 DeepSeek Flash（收费）"与该次预算，由你确认后才产生费用。
+              <strong>正在使用 DeepSeek 官方 API（收费）。</strong>这是手动选项，不会在 OpenRouter 免费模型失败后自动切换过来。默认仅使用 Flash；只有你在上方明确改为 Pro 并保存后，委员会才会使用 Pro，Flash 失败也不会自动切换到 Pro。决策委员会中，只有你主动点击“测试全部官方模型”或开始已应用的 DeepSeek 方案后才会产生费用。
             </div>
           )}
           {[

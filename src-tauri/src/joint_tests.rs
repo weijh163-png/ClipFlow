@@ -348,6 +348,49 @@ fn zero_vat_and_tax_only_cannot_claim_revenue() {
     let s = session(vec![e("i", "invoice", 100, 0), e("t", "tax", 0, 0)]);
     assert!(check(&s, &group("tax", &["i"], &["t"])).is_err());
 }
+
+#[test]
+fn manual_confirmation_accepts_any_difference_and_preserves_source_amounts() {
+    for (last_amount, difference) in [(27359, 0), (27358, -1), (10000, -17359), (50000, 22641)] {
+        let mut s = session(vec![
+            e("invoice", "invoice", 133019, 7981),
+            e("book1", "income", 86792, 0),
+            e("book2", "income", 18868, 0),
+            e("book3", "income", last_amount, 0),
+        ]);
+        let source = serde_json::to_value(&s.entries).unwrap();
+        let mut manual = group("income", &["invoice"], &["book1", "book2", "book3"]);
+        manual.status = "confirmed".into();
+        for origin in ["local_auto", "ai"] {
+            manual.origin = origin.into();
+            assert_eq!(check(&s, &manual).is_ok(), difference == 0);
+        }
+
+        manual.origin = "manual".into();
+        add_manual_group(&mut s, manual.clone()).unwrap();
+        let expected_origin = if difference == 0 { "manual" } else { MANUAL_AMOUNT_OVERRIDE };
+        assert_eq!(s.groups[0].origin, expected_origin);
+        if difference != 0 {
+            let reason = &s.groups[0].reason;
+            assert!(reason.contains("133019 分"));
+            assert!(reason.contains(&format!("账套合计 {} 分", 133019 + difference)));
+            assert!(reason.contains(&format!("账套减发票 {difference:+} 分")));
+        }
+        manual.id = "duplicate".into();
+        assert!(add_manual_group(&mut s, manual).is_err());
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY, created TEXT, body TEXT)")
+            .unwrap();
+        save(&c, &s).unwrap();
+        let mut restored = load(&c, &s.id).unwrap();
+        rerun_local(&mut restored);
+        assert_eq!(restored.groups.len(), 1);
+        assert_eq!(restored.groups[0].origin, expected_origin);
+        assert_eq!(restored.groups[0].status, "confirmed");
+        assert_eq!(serde_json::to_value(&restored.entries).unwrap(), source);
+    }
+}
+
 #[test]
 fn explicit_red_reference_preserves_source_rows() {
     let mut red = e("r", "invoice", -100, -6);

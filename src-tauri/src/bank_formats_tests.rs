@@ -185,6 +185,26 @@ fn icbc_uses_booked_amount_not_original_currency() {
     assert_eq!(r[0].direction, "out");
 }
 #[test]
+fn icbc_corporate_statement_uses_transaction_day_with_separate_time() {
+    let data = rows(&[
+        &["记录条数", "2"],
+        &[],
+        &[
+            "交易日", "交易时间", "起息日", "借方金额", "贷方金额", "收(付)方名称", "流水号",
+        ],
+        &["2026-11-02", "08:34:04", "2026-11-03", "10.25", "", "甲公司", "0001"],
+        &["2026-11-04", "13:10:05", "2026-11-04", "", "20.50", "乙公司", "0002"],
+    ]);
+
+    let (records, preview) = rows_to_records(&data, "Sheet1").unwrap();
+    assert_eq!((preview.expense_count, preview.expense), (1, 10.25));
+    assert_eq!((preview.income_count, preview.income), (1, 20.50));
+    assert_eq!(records[0].date, "2026-11-02");
+    assert_eq!(records[0].counterparty, "甲公司");
+    assert_eq!(records[0].voucher_no, "0001");
+}
+
+#[test]
 fn explicit_flags_take_priority_over_unsigned_amounts() {
     let data = rows(&[
         &["交易日期", "借贷", "交易金额", "摘要"],

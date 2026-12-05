@@ -130,7 +130,7 @@ export function NoteBatchDialog({ items, floating, onCancel, onSubmit, onOpenTas
               onChange={event => patch(row.key, { title: event.target.value })} />
             {row.linked && <p className="note-batch-linked">
               已添加过：{row.linked.title}
-              <button type="button" className="note-batch-link" onClick={() => onOpenTask(row.linked!.taskId)}>查看</button>
+              <button type="button" className="note-batch-link" onClick={() => onOpenTask(row.linked!.taskId)}>在主界面查看待办</button>
               {!row.include && <button type="button" className="note-batch-link"
                 onClick={() => patch(row.key, { include: true, allowDuplicate: true })}>仍要再建一条</button>}
               {row.include && row.allowDuplicate && <span className="note-batch-warn">将重复创建</span>}

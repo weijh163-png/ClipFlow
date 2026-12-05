@@ -733,40 +733,39 @@ pub fn dc_cancel(session_id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn dc_delete_session(session_id: String) -> Result<(), String> {
-    let conn = store::open()?;
+    let mut conn = store::open()?;
     if engine::runtime(&session_id).running.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("议题仍在讨论，请先停止本轮再删除".into());
     }
-    // 先删通过二级关联的表，避免留下孤儿行（V6.1 数据卫生）。
-    let _ = conn.execute(
-        "DELETE FROM dc_claim_evidence WHERE claim_id IN (SELECT id FROM dc_claims WHERE session_id=?1)",
-        [&session_id],
-    );
-    // V6.1 P1：claim→evidence 取证明细通过 claim_id 关联，必须一并删除。
-    let _ = conn.execute(
-        "DELETE FROM dc_claim_evidence_detail WHERE claim_id IN (SELECT id FROM dc_claims WHERE session_id=?1)",
-        [&session_id],
-    );
-    let _ = conn.execute("DELETE FROM dc_discussion_run_participants WHERE run_id IN (SELECT id FROM dc_discussion_runs WHERE session_id=?1)", [&session_id]);
-    // V6.1 P1：外发预览与质量闸门都按 session_id 直接挂靠，同样要清。
-    // 删除顺序：**被外键引用的表必须先删**。
-    // dc_approvals.report_id → dc_reports.id、dc_quality_gates.report_id → dc_reports.id，
-    // 若把 dc_reports 排在它们前面，外键约束会让 DELETE 失败，
-    // 而 `let _ =` 会把错误吞掉 → 报告行残留成孤儿行
-    // （2026-10-24 实测：会话已删、dc_reports 里报告还在）。
+    let tx = conn.transaction().map_err(|e| format!("准备删除议题失败：{e}"))?;
+    let execute = |sql: &str| tx.execute(sql, [&session_id])
+        .map_err(|e| format!("删除议题数据失败：{e}"));
+
+    // 先清二级关联，再清所有直接挂到会话的记录。任何一步失败都会回滚，
+    // 不允许出现“列表已删、隐私记录仍残留”的半删除状态。
+    execute("DELETE FROM dc_claim_evidence WHERE claim_id IN (SELECT id FROM dc_claims WHERE session_id=?1)")?;
+    execute("DELETE FROM dc_claim_evidence_detail WHERE claim_id IN (SELECT id FROM dc_claims WHERE session_id=?1)")?;
+    execute("DELETE FROM dc_discussion_run_participants WHERE run_id IN (SELECT id FROM dc_discussion_runs WHERE session_id=?1)")?;
     for table in [
-        "dc_messages", "dc_plans", "dc_claims", "dc_evidence", "dc_disputes",
-        "dc_reviews", "dc_api_calls", "dc_contracts",
-        "dc_role_snapshots", "dc_outbound_previews",
-        // 下面三个必须排在 dc_reports 之前
-        "dc_approvals", "dc_quality_gates",
-        "dc_reports", "dc_discussion_runs", "dc_discussion_participants",
+        "dc_messages", "dc_plans", "dc_claims", "dc_evidence", "dc_disputes", "dc_reviews",
+        "dc_api_calls", "dc_contracts", "dc_role_snapshots", "dc_outbound_previews",
+        "dc_approvals", "dc_quality_gates", "dc_reports", "dc_discussion_runs",
+        "dc_discussion_participants", "dc_eval_results",
+        // 双镜鉴与历史镜鉴均可能保存包含议题内容的会话级副本。
+        "dc_lens_run", "dc_expert_draft", "dc_lens_challenge", "dc_plan_diff", "dc_final_plan",
+        "dc_hist_lens_state", "dc_hist_cases", "dc_hist_fetch_cache", "dc_hist_verifications",
     ] {
-        let _ = conn.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), [&session_id]);
+        execute(&format!("DELETE FROM {table} WHERE session_id=?1"))?;
     }
-    let _ = conn.execute("DELETE FROM dc_eval_results WHERE session_id=?1", [&session_id]);
-    conn.execute("DELETE FROM dc_sessions WHERE id=?1", [&session_id])
-        .map_err(|e| format!("删除会话失败：{e}"))?;
+    tx.execute(
+        "DELETE FROM dc_preferences WHERE key IN (?1, ?2)",
+        rusqlite::params![format!("consent:{session_id}"), format!("consent_source:{session_id}")],
+    ).map_err(|e| format!("删除议题授权记录失败：{e}"))?;
+    let removed = tx.execute("DELETE FROM dc_sessions WHERE id=?1", [&session_id])
+        .map_err(|e| format!("删除议题失败：{e}"))?;
+    if removed != 1 { return Err("议题不存在，未执行删除".into()); }
+    tx.commit().map_err(|e| format!("提交议题删除失败：{e}"))?;
+    engine::forget(&session_id);
     Ok(())
 }
 

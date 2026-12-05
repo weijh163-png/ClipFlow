@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
   Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, FolderOpen, FileText, Trash2, Power,
-  Layout, ChevronRight, Building2, ReceiptText, Camera, Printer, Scale,
+  Layout, ChevronRight, Building2, ReceiptText, Camera, Printer, Scale, Newspaper,
 } from "lucide-react"
 import { listen } from "@tauri-apps/api/event"
 import { save, open } from "@tauri-apps/plugin-dialog"
@@ -35,6 +35,10 @@ function pathName(path: string): string {
   return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
 }
 
+function hideIdleMainWindow() {
+  void invoke("hide_main_window").catch(() => {})
+}
+
 export default function MainApp() {
   useClipboardRecorder()
   const reducedMotion = useReducedMotion()
@@ -49,10 +53,12 @@ export default function MainApp() {
   const [shortcutToggle, setShortcutToggle] = useState("Alt+C")
   const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+X")
   const [shortcutAiReply, setShortcutAiReply] = useState("Alt+Z")
+  const [shortcutDisplayOff, setShortcutDisplayOff] = useState("Ctrl+Alt+O")
   const [aiEntryOn, setAiEntryOn] = useState(() => localStorage.getItem("clipboard-ai-entry") !== "0")
   const [preferredScreenshot, setPreferredScreenshot] = useState("Ctrl+Shift+X")
   const [shortcutError, setShortcutError] = useState("")
   const [screenshotError, setScreenshotError] = useState("")
+  const [newsError, setNewsError] = useState("")
   const [quickAccessOpen, setQuickAccessOpen] = useState(false)
   const [quickAccessItems, setQuickAccessItems] = useQuickAccessItems()
   const [desktopAccess, updateDesktopAccess] = useDesktopSettings()
@@ -66,13 +72,15 @@ export default function MainApp() {
       if (typeof cfg?.screenshot === "string") setShortcutScreenshot(cfg.screenshot)
       if (cfg?.screenshot_preferred) setPreferredScreenshot(cfg.screenshot_preferred)
       if (typeof cfg?.ai_reply === "string") setShortcutAiReply(cfg.ai_reply)
+      if (typeof cfg?.display_off === "string") setShortcutDisplayOff(cfg.display_off)
     }).catch(() => {})
   }, [])
-  const updateShortcut = async (action: "toggle" | "screenshot" | "ai_reply", value: string) => {
+  const updateShortcut = async (action: "toggle" | "screenshot" | "ai_reply" | "display_off", value: string) => {
     try {
       const active = await invoke<string>("update_global_shortcut", { action, newShortcut: value })
       if (action === "toggle") setShortcutToggle(active)
       else if (action === "ai_reply") setShortcutAiReply(active)
+      else if (action === "display_off") setShortcutDisplayOff(active)
       else {
         setShortcutScreenshot(active)
         setPreferredScreenshot(value)
@@ -169,10 +177,7 @@ export default function MainApp() {
   }
 
   const orderedQuickAccessItems = [...quickAccessItems].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt || b.addedAt - a.addedAt)
-  useSmartHide({ enabled: smartHide, delayMinutes: smartHideDelay,
-    onIdle: () => { invoke("hide_main_window").catch(() => {}) },
-    onActive: () => { invoke("show_main_window").catch(() => {}) },
-  })
+  useSmartHide({ enabled: smartHide, delayMinutes: smartHideDelay, onIdle: hideIdleMainWindow })
 
   // Ctrl+Shift+V 快捷呼出剪贴板
   useEffect(() => {
@@ -441,6 +446,18 @@ export default function MainApp() {
                       </div>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
+                    <button type="button" onClick={() => {
+                      setNewsError("")
+                      setSettingsOpen(false)
+                      void invoke("open_ai_news").catch(error => {
+                        setNewsError(String(error))
+                        setSettingsOpen(true)
+                      })
+                    }} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-xs"><Newspaper className="h-3 w-3 text-primary" />AI 资讯</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </button>
+                    {newsError && <p role="alert" className="px-4 py-2 text-xs text-destructive">打开 AI 资讯失败：{newsError}</p>}
                     <button className="w-full px-4 py-2.5 text-left text-xs text-primary hover:bg-secondary/30" onClick={() => { setSettingsOpen(false); setAiSettingsOpen(true) }}>配置 AI 服务</button>
                   </div>
                 </div>
@@ -653,6 +670,13 @@ export default function MainApp() {
                       : `键盘备用键 ${preferredScreenshot} 及候选键均不可用，请重新设置`}
                   </p>
                 )}
+                <div className="flex items-center justify-between">
+                  <div><span className="text-xs">关闭屏幕</span><p className="text-[9px] text-muted-foreground/40 leading-tight">仅关闭显示器，不锁屏、不休眠；移动鼠标或按键即可唤醒</p></div>
+                  <ShortcutInput value={shortcutDisplayOff} onChange={v => { void updateShortcut("display_off", v) }} />
+                </div>
+                <p className="text-[9px] text-muted-foreground/50 leading-tight">
+                  {shortcutDisplayOff ? `当前生效：${shortcutDisplayOff}（留空即关闭该快捷键）` : "关闭屏幕快捷键已关闭"}
+                </p>
                 <div className="flex items-center justify-between">
                   <div><span className="text-xs">AI 处理</span><p className="text-[9px] text-muted-foreground/40 leading-tight">复制文字后按此键打开三种回复</p></div>
                   <ShortcutInput value={shortcutAiReply} onChange={v => { void updateShortcut("ai_reply", v) }} />

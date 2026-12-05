@@ -706,7 +706,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     </div>
     {notice && <div className="note-notice" role="status">
       <span className="min-w-0 flex-1 truncate">{notice.text}</span>
-      {notice.taskId && <button type="button" className="note-notice-action" onClick={() => void openNoteTask(notice.taskId as string)}>查看</button>}
+      {notice.taskId && <button type="button" className="note-notice-action" onClick={() => void openNoteTask(notice.taskId as string)}>在主界面查看待办</button>}
       <button type="button" className="note-notice-close" aria-label="关闭提示" onClick={() => setNotice(null)}><X className="h-3 w-3" /></button>
     </div>}
     {menu && menuBlock && <div ref={menuRef} className="note-menu" role="menu" onKeyDown={event => {

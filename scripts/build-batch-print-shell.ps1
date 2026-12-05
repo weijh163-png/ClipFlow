@@ -39,6 +39,11 @@ $implib = Join-Path ([IO.Path]::GetTempPath()) "BatchPrintCommand_$PID"
 & (Join-Path $msvc 'bin\Hostx64\x64\cl.exe') /nologo /utf-8 /LD /std:c++17 /EHsc /O2 /W4 /DUNICODE /D_UNICODE /Fe:$dll $source /IMPLIB:"$implib.lib" /link shlwapi.lib ole32.lib advapi32.lib /EXPORT:DllGetClassObject,PRIVATE /EXPORT:DllCanUnloadNow,PRIVATE
 if ($LASTEXITCODE -ne 0) { throw 'Shell extension compile failed' }
 Remove-Item -LiteralPath "$implib.lib","$implib.exp" -Force -ErrorAction SilentlyContinue
+# The COM declaration is package-relative.  Keep a copy next to the portable
+# executable for recovery checks, and put the same DLL into the MSIX payload
+# so Explorer can activate it even when external-content resolution differs.
+New-Item -ItemType Directory -Path (Join-Path $stage 'shell-extension') -Force | Out-Null
+Copy-Item -LiteralPath $dll -Destination (Join-Path $stage 'shell-extension\BatchPrintCommand.dll') -Force
 $package = Join-Path $destinationPath 'BatchPrintShell.msix'
 & $makeappx pack /d $stage /p $package /o /nv
 if ($LASTEXITCODE -ne 0) { throw 'MSIX pack failed' }

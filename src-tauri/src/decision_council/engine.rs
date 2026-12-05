@@ -199,10 +199,10 @@ fn set_status(conn: &rusqlite::Connection, session_id: &str, status: &str, failu
     Ok(())
 }
 
-/// 供集成测试探针使用：走与引擎完全相同的免费配置加载路径调用一次模型
-/// （同样拒绝非 OpenRouter、拒绝空 Key），不经过阶段编排。
+/// 供集成测试探针使用：走与引擎完全相同的委员会配置加载路径调用一次模型，
+/// 不经过阶段编排。
 pub async fn probe_once(system: &str, user: &str, max_tokens: u32) -> Result<Value, String> {
-    let config = load_free_config()?;
+    let config = load_council_config()?;
     let body = json!({
         "messages": [
             {"role": "system", "content": system},
@@ -369,17 +369,15 @@ fn record_outbound(
     }
 }
 
-/// 拒绝任何收费路径：委员会只允许 OpenRouter 免费队列。
-fn load_free_config() -> Result<AIConfig, String> {
+/// 委员会只使用用户当前明确选择的服务。OpenRouter 保持零价队列；DeepSeek
+/// 则只允许设置中明确保存的 Flash 或 Pro，绝不隐式切换收费模型。
+fn load_council_config() -> Result<AIConfig, String> {
     let config = crate::deepseek_client::load_ai_config();
-    if config.provider != "openrouter" {
-        return Err(
-            "当前 AI 服务不是 OpenRouter。决策委员会只使用免费模型，不会自动切换到收费服务；请在「配置 AI 服务」里保留免费默认项后再试。"
-                .into(),
-        );
+    if !matches!(config.provider.as_str(), "openrouter" | "deepseek") {
+        return Err("决策委员会仅支持 OpenRouter 免费模型或用户主动配置的 DeepSeek 官方 API。".into());
     }
     if config.api_key.trim().is_empty() {
-        return Err("尚未配置 OpenRouter API Key，请先在「配置 AI 服务」中填写。".into());
+        return Err(format!("尚未配置 {} API Key，请先在「配置 AI 服务」中填写。", if config.provider=="deepseek" {"DeepSeek 官方"} else {"OpenRouter"}));
     }
     Ok(config)
 }
@@ -401,9 +399,9 @@ pub(crate) async fn ask_for_lens(
     ask_raw(sink, config, session_id, phase, role_id, system, user, max_tokens).await
 }
 
-/// 历史镜鉴专用的免费配置读取（同样只允许 OpenRouter 免费队列）。
+/// 历史镜鉴专用的委员会配置读取。
 pub(crate) fn load_free_config_for_lens() -> Result<AIConfig, String> {
-    load_free_config()
+    load_council_config()
 }
 
 async fn ask(
@@ -506,7 +504,7 @@ async fn ask_pinned(
         }
         if !temporary{return Err(last_error);}
         retry_round=retry_round.saturating_add(1);let wait=retry_after.max((3u64.saturating_mul(1u64<<retry_round.min(4))).min(45));
-        publish(sink,session_id,json!({"session_id":session_id,"phase":phase,"status":"RUNNING","message":format!("{role_id} 的已测试免费模型均暂时忙碌，{} 秒后自动继续，不会跳过本专家",wait)}));
+        publish(sink,session_id,json!({"session_id":session_id,"phase":phase,"status":"RUNNING","message":format!("{role_id} 的已测试候补模型均暂时忙碌，{} 秒后自动继续，不会跳过本专家",wait)}));
         tokio::select!{_ = tokio::time::sleep(Duration::from_secs(wait))=>{},_ = async {while !runtime(session_id).cancelled.load(Ordering::SeqCst){tokio::time::sleep(Duration::from_millis(100)).await;}}=>return Err("CANCELLED".into()),}
     }
 }
@@ -1200,7 +1198,7 @@ pub fn spawn(app: AppHandle, session_id: String, recheck: Option<(String, String
 }
 
 async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), String> {
-    let config = load_free_config()?;
+    let config = load_council_config()?;
     if super::model_selection::selected(&config).is_some() {
         models::prepare_for_session(&config,session_id,0).await?;
     }
@@ -1403,7 +1401,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
             // 实测失败不直接毁掉会议：退回自动队列，但把真实情况写进群聊。
             add_message(
                 &conn, session_id, "system", "系统", STAGE_PROPOSALS, "notice",
-                &format!("免费端点实测未完成（{error}）。本轮将使用自动免费队列，提案可能落到同一模型，独立性无法保证。"),
+                &format!("委员会模型实测未完成（{error}）。本轮将使用当前服务商队列，提案可能落到同一模型，独立性无法保证。"),
                 "",
                 json!({"model_probe": "failed", "error": error}),
             )?;
@@ -1419,7 +1417,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         add_message(
             &conn, session_id, "system", "系统", STAGE_PROPOSALS, "model_probe",
             &format!(
-                "免费端点实测（{}）：{}",
+                "委员会模型实测（{}）：{}",
                 if assignment.from_cache { "命中缓存" } else { "现场实测" },
                 assignment
                     .probes
@@ -1441,7 +1439,7 @@ async fn run_full(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), Str
         add_message(
             &conn, session_id, "system", "系统", STAGE_PROPOSALS, "notice",
             &format!(
-                "本账户当前只有 {} 个免费端点实测可用，两个策论人可能落到同一模型。本场讨论的「多视角」无法得到保证，结论请按单模型水平看待。",
+                "本账户当前只有 {} 个委员会模型实测可用，两个策论人可能落到同一模型。本场讨论的「多视角」无法得到保证，结论请按单模型水平看待。",
                 assignment.verified.len()
             ),
             "",
@@ -2131,7 +2129,7 @@ async fn run_lens_review(
 
 /// 模式 C：跳过常规专家流程，直接由双镜鉴独立成案并生成报告。
 async fn run_lens_only(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<(), String> {
-    let config = load_free_config()?;
+    let config = load_council_config()?;
     let conn = store::open()?;
     let ctx = load_context(&conn, session_id)?;
     let brief = build_brief(&ctx);
@@ -2142,7 +2140,7 @@ async fn run_lens_only(sink: &Sink, session_id: &str, rt: &Runtime) -> Result<()
     let assignment = models::prepare_for_session(&config, session_id, 2).await?;
     add_message(
         &conn, session_id, "system", "系统", STAGE_PROPOSALS, "notice",
-        &format!("已选定 {} 个当前实测可用的快速免费模型，双镜鉴将按该顺序调用。", assignment.verified.len()),
+        &format!("已选定 {} 个当前实测可用的委员会模型，双镜鉴将按该顺序调用。", assignment.verified.len()),
         "", json!({"models": assignment.verified, "from_cache": assignment.from_cache}),
     )?;
 
@@ -2467,7 +2465,7 @@ async fn run_recheck(
     focus: &str,
     role_id: &str,
 ) -> Result<(), String> {
-    let config = load_free_config()?;
+    let config = load_council_config()?;
     let conn = store::open()?;
     set_status(&conn, session_id, STATUS_RUNNING, None)?;
     let ctx = load_context(&conn, session_id)?;
@@ -2605,10 +2603,10 @@ fn plans_digest(conn: &rusqlite::Connection, session_id: &str) -> Result<String,
 /// 供命令层复用的模型状态检查。
 pub async fn model_status() -> Value {
     let config = crate::deepseek_client::load_ai_config();
-    if config.provider != "openrouter" {
+    if !matches!(config.provider.as_str(), "openrouter" | "deepseek") {
         return json!({
             "provider": config.provider, "usable": false,
-            "message": "决策委员会只使用 OpenRouter 免费模型，当前服务商不是 OpenRouter，已拒绝运行以避免产生费用。",
+            "message": "决策委员会仅支持 OpenRouter 免费模型或用户主动配置的 DeepSeek 官方 API。",
             "routes": []
         });
     }
@@ -2616,7 +2614,7 @@ pub async fn model_status() -> Value {
     gate["routes"] = json!(crate::ai_provider::routes(&config));
     gate["active_model"] = json!(config.model);
     gate["usable"] = json!(gate["key_ok"].as_bool().unwrap_or(false) && !gate["quota_exhausted"].as_bool().unwrap_or(false));
-    gate["paid_guard"] = json!("本模块不会自动调用任何收费模型");
+    gate["paid_guard"] = json!(if config.provider=="deepseek" {"DeepSeek 只使用 AI 设置中明确选择的模型；默认 Flash，不会自动回退或切换 Pro。测试或开始会议后按官方账户计费。"} else {"本模块不会自动调用任何收费模型"});
     gate
 }
 
@@ -2672,7 +2670,7 @@ async fn eval_run(sink: &Sink, case_id: &str, mode: &str) -> Result<(), String> 
 
 async fn eval_run_with_session(sink: &Sink, case_id: &str, mode: &str, session_id: String) -> Result<(), String> {
     let case = super::cases::find(case_id).ok_or_else(|| "案例不存在".to_string())?;
-    let config = load_free_config()?;
+    let config = load_council_config()?;
     let conn = store::open()?;
     let issue = prompt::s(&case, "issue");
     let now = store::now();

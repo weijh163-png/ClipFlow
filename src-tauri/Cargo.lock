@@ -116,6 +116,7 @@ dependencies = [
  "dirs-next",
  "encoding_rs",
  "enigo",
+ "flate2",
  "image",
  "log",
  "lopdf",

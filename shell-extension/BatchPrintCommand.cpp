@@ -12,6 +12,7 @@
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "user32.lib")
 
 namespace {
 const CLSID kCommandId = {0x5d5832a7, 0x5e6e, 0x4c4b, {0x9e, 0x6e, 0x9e, 0x50, 0x7c, 0xc7, 0xa8, 0x12}};
@@ -72,7 +73,7 @@ HRESULT launch_app(const std::vector<std::wstring>& paths) {
             if (separator == std::wstring::npos) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
             directory.resize(separator);
         }
-        executable = directory + L"\\财务小秘书.exe";
+        executable = directory + L"\\finance-assistant.exe";
     }
     if (GetFileAttributesW(executable.c_str()) == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 
@@ -102,11 +103,20 @@ HRESULT launch_app(const std::vector<std::wstring>& paths) {
     std::wstring command = L"\"" + executable + L"\" --batch-print-manifest \"" + manifest + L"\"";
     STARTUPINFOW startup = { sizeof(startup) };
     PROCESS_INFORMATION process = {};
-    const BOOL started = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process);
+    const BOOL started = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &startup, &process);
     if (!started) { const DWORD error = GetLastError(); DeleteFileW(manifest.c_str()); return HRESULT_FROM_WIN32(error); }
+    // The launcher can forward the selection and exit immediately. Give it
+    // Explorer's foreground permission before it can contact the tray instance.
+    AllowSetForegroundWindow(process.dwProcessId);
+    HRESULT result = S_OK;
+    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+        result = HRESULT_FROM_WIN32(GetLastError());
+        TerminateProcess(process.hProcess, 1);
+        DeleteFileW(manifest.c_str());
+    }
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-    return S_OK;
+    return result;
 }
 
 class BatchPrintCommand final : public IExplorerCommand {

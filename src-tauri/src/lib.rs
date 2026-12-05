@@ -16,9 +16,13 @@ mod clipboard_win;
 mod reconciliation;
 pub(crate) mod invoice_db;
 mod joint_reconciliation;
+mod joint_residual_export;
+mod bank_balance_export;
+mod xlsx_export;
 mod yonyou_paste;
 mod ai_review_budget;
 mod ai_provider;
+mod ai_news;
 mod fast_ai;
 mod ai_free_pool;
 mod clipboard_ai;
@@ -115,6 +119,7 @@ fn default_shortcut_config() -> HashMap<String, String> {
         ("screenshot".into(), "Ctrl+Shift+X".into()),
         ("clipboard".into(), "Ctrl+Shift+V".into()),
         ("ai_reply".into(), "Alt+Z".into()),
+        ("display_off".into(), "Ctrl+Alt+O".into()),
     ])
 }
 
@@ -128,7 +133,9 @@ fn load_shortcut_config() -> HashMap<String, String> {
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(saved) = serde_json::from_str::<HashMap<String, String>>(&text) {
                 for (key, value) in saved {
-                    if config.contains_key(&key) && !value.trim().is_empty() {
+                    // 空值是用户主动关闭某项快捷键的持久化选择，不能在重启后
+                    // 又悄悄恢复为默认键。
+                    if config.contains_key(&key) {
                         config.insert(key, value);
                     }
                 }
@@ -160,11 +167,53 @@ fn screenshot_shortcut_candidates(preferred: &str) -> Vec<String> {
     candidates
 }
 
+/// 只关闭显示器电源管理状态：不锁屏、不睡眠，也不影响正在运行的程序。
+/// Windows 会在下一次鼠标移动或键盘输入时自行唤醒显示器。
+#[cfg(windows)]
+fn turn_off_displays() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, SC_MONITORPOWER, WM_SYSCOMMAND,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let modifiers = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN];
+    while modifiers.iter().any(|&key| unsafe { GetAsyncKeyState(key as i32) } < 0) {
+        if std::time::Instant::now() >= deadline { return; }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Let Windows finish handling the release before switching off the display.
+    thread::sleep(Duration::from_millis(100));
+    unsafe {
+        // Dispatch directly through Windows' default handler on a private
+        // native window, so the command never enters a Tauri window's loop.
+        let target = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, windows_sys::w!("STATIC"),
+            std::ptr::null(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(),
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+        );
+        if target.is_null() {
+            log::warn!("无法创建关屏所需的系统窗口：{}", std::io::Error::last_os_error());
+            return;
+        }
+        DefWindowProcW(target, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2);
+        DestroyWindow(target);
+    }
+}
+
 #[cfg(desktop)]
 fn shortcut_matches(configured: &str, pressed: &tauri_plugin_global_shortcut::Shortcut) -> bool {
     use std::str::FromStr;
     tauri_plugin_global_shortcut::Shortcut::from_str(configured)
         .is_ok_and(|shortcut| shortcut == *pressed)
+}
+
+#[cfg(desktop)]
+fn is_main_shortcut(binding: &str) -> bool {
+    binding.parse().is_ok_and(|shortcut| shortcut_matches("Alt+C", &shortcut))
 }
 
 #[cfg(test)]
@@ -183,6 +232,46 @@ mod shortcut_tests {
         for candidate in candidates {
             assert!(Shortcut::from_str(&candidate).is_ok(), "{candidate}");
         }
+    }
+
+    #[test]
+    fn screen_off_default_shortcut_is_valid() {
+        assert!(Shortcut::from_str("Ctrl+Alt+O").is_ok());
+        let configured = Shortcut::from_str("Ctrl+Alt+Q").unwrap();
+        assert!(shortcut_matches("Ctrl+Alt+KeyQ", &configured));
+        assert!(!shortcut_matches("Ctrl+Alt+O", &configured));
+    }
+
+    #[test]
+    fn only_explicit_show_requests_wake_the_main_window() {
+        use super::InstanceRequest;
+        let requests = [
+            ("", false), ("{}", false), (r#"{"show":false}"#, false),
+            (r#"{"batch_print_manifest":"selected.json"}"#, false),
+            (r#"{"batch_print_manifest":null,"show":true}"#, false),
+            (r#"{"show":true}"#, true),
+        ];
+        for (payload, expected) in requests {
+            let request = serde_json::from_str::<InstanceRequest>(payload);
+            assert_eq!(matches!(request, Ok(InstanceRequest::MainWindow { show: true })), expected);
+        }
+    }
+
+    #[test]
+    fn print_activation_requires_its_manifest() {
+        use super::batch_print_manifest_arg;
+        let parse = |args: &[&str]| batch_print_manifest_arg(args.iter().map(std::ffi::OsString::from));
+        assert_eq!(parse(&[]), Ok(None));
+        assert!(parse(&["--batch-print-manifest"]).is_err());
+        assert!(parse(&["--batch-print-manifest", ""]).is_err());
+        assert_eq!(parse(&["--batch-print-manifest", "批量打印.json"]), Ok(Some("批量打印.json".into())));
+    }
+
+    #[test]
+    fn main_shortcut_aliases_are_reserved_for_the_native_handler() {
+        assert!(super::is_main_shortcut("Alt+KeyC"));
+        assert!(super::is_main_shortcut("Alt+C"));
+        assert!(!super::is_main_shortcut("Ctrl+Alt+C"));
     }
 
     #[test]
@@ -353,23 +442,35 @@ fn try_become_primary() -> Option<TcpListener> {
 /// 唤醒已有实例
 fn wake_existing_instance(manifest: Option<&std::path::Path>) -> bool {
     if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
+        #[cfg(windows)]
+        if manifest.is_some() {
+            if let Some(pid) = batch_print::print_listener_pid(SINGLE_INSTANCE_PORT) {
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid); }
+            }
+        }
         let payload = match manifest {
             Some(path) => serde_json::json!({"batch_print_manifest": path}),
             None => serde_json::json!({"show": true}),
         };
-        let _ = stream.write_all(payload.to_string().as_bytes());
-        true
+        stream.write_all(payload.to_string().as_bytes()).is_ok()
     } else {
         false
     }
 }
 
-fn batch_print_manifest_arg() -> Option<std::path::PathBuf> {
-    let mut args = std::env::args_os();
-    while let Some(arg) = args.next() {
-        if arg == "--batch-print-manifest" { return args.next().map(std::path::PathBuf::from); }
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum InstanceRequest {
+    BatchPrint { batch_print_manifest: std::path::PathBuf },
+    MainWindow { show: bool },
+}
+
+fn batch_print_manifest_arg(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<PathBuf>, &'static str> {
+    if args.any(|arg| arg == "--batch-print-manifest") {
+        return args.next().filter(|path| !path.is_empty()).map(PathBuf::from)
+            .map(Some).ok_or("批量打印启动参数缺少清单路径");
     }
-    None
+    Ok(None)
 }
 
 fn read_batch_print_manifest(path: &std::path::Path) -> Vec<String> {
@@ -386,22 +487,27 @@ fn read_batch_print_manifest(path: &std::path::Path) -> Vec<String> {
     result
 }
 
-fn open_batch_print_window(app: &tauri::AppHandle) -> Result<(), String> {
+async fn open_batch_print_window(app: &tauri::AppHandle) -> Result<(), String> {
+    static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _opening = OPENING.lock().await;
     let label = "batch-print";
-    if let Some(window) = app.get_webview_window(label) {
-        let _ = window.show();
-        let _ = window.set_focus();
-        let _ = window.emit("batch-print-files-added", ());
-        return Ok(());
+    let window = match app.get_webview_window(label) {
+        Some(window) => window,
+        None => tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App("batch-print.html".into()))
+            .title("批量打印").inner_size(1120.0, 760.0).min_inner_size(920.0, 600.0).center()
+            .visible(false).focused(false).build().map_err(|e| format!("打开批量打印窗口失败：{e}"))?,
+    };
+    window.emit("batch-print-files-added", ()).map_err(|e| e.to_string())?;
+    if window.is_minimized().map_err(|e| e.to_string())? {
+        window.unminimize().map_err(|e| e.to_string())?;
     }
-    tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App("batch-print.html".into()))
-        .title("批量打印").inner_size(1120.0, 760.0).min_inner_size(920.0, 600.0).center()
-        .build().map_err(|e| format!("打开批量打印窗口失败：{e}"))?;
+    window.show().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())?;
     Ok(())
 }
 
 #[tauri::command]
-async fn open_batch_print(app: tauri::AppHandle) -> Result<(), String> { open_batch_print_window(&app) }
+async fn open_batch_print(app: tauri::AppHandle) -> Result<(), String> { open_batch_print_window(&app).await }
 
 #[tauri::command]
 fn batch_print_take_pending(state: tauri::State<'_, Mutex<Vec<String>>>) -> Vec<String> {
@@ -604,6 +710,12 @@ fn restore_main_after_action(app: &tauri::AppHandle) {
     let state = app.state::<AiReplyState>();
     let previous = state.main_bounds_before_action.lock().unwrap().take();
     if let (Some((position, size)), Some(main)) = (previous, app.get_webview_window("main")) {
+        // The user may have put the main window away since requesting the side-by-side layout.
+        let edge = app.state::<Arc<Mutex<edge_auto_hide::EdgeAutoHideState>>>();
+        if !main.is_visible().unwrap_or(false) || main.is_minimized().unwrap_or(true)
+            || main.is_maximized().unwrap_or(true) || edge.lock().unwrap().is_retracted() {
+            return;
+        }
         let _ = main.set_size(size);
         let _ = main.set_position(position);
     }
@@ -743,6 +855,32 @@ async fn open_knowledge_graph(app: tauri::AppHandle) -> Result<(), String> {
         .title("语义知识库").inner_size(760.0, 680.0).min_inner_size(520.0, 440.0).center()
         .build().map_err(|e| format!("{}", e))?;
     Ok(())
+}
+
+#[tauri::command]
+async fn open_ai_news(app: tauri::AppHandle) -> Result<(), String> {
+    static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _opening = OPENING.lock().await;
+    let label = "ai-news";
+    let window = match app.get_webview_window(label) {
+        Some(window) => window,
+        None => tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("index.html?window=ai-news".into()))
+            .title("AI 资讯").inner_size(640.0, 590.0).min_inner_size(340.0, 360.0)
+            .center().visible(false).focused(false).build().map_err(|error| error.to_string())?,
+    };
+    if window.is_minimized().map_err(|error| error.to_string())? {
+        window.unminimize().map_err(|error| error.to_string())?;
+    }
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn ai_news_open_link(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_shell::ShellExt;
+    let url = ai_news::news_web_url(&url).ok_or("资讯链接不是有效的网页地址")?;
+    #[allow(deprecated)]
+    app.shell().open(url, None).map_err(|error| format!("无法打开系统浏览器：{error}"))
 }
 
 // ─── 快照管理 ────────────────────────────────────────
@@ -1002,6 +1140,9 @@ fn update_global_shortcut(
         }
         let new_shortcut = new_shortcut.trim().to_string();
         let unbind = new_shortcut.is_empty();
+        if action != "toggle" && is_main_shortcut(&new_shortcut) {
+            return Err("Alt+C 已用于显示或收起主界面，请为此功能选择其他快捷键".into());
+        }
         let old_shortcut = config.active.get(&action).cloned().unwrap_or_default();
         let old_preferred = config.preferred.get(&action).cloned().unwrap_or_default();
         if old_shortcut == new_shortcut && old_preferred == new_shortcut {
@@ -1043,6 +1184,8 @@ fn get_shortcut_config(state: tauri::State<'_, ShortcutMap>) -> Result<HashMap<S
     let mut result = config.active.clone();
     result.insert("screenshot".into(), config.active.get("screenshot").cloned().unwrap_or_default());
     result.insert("screenshot_preferred".into(), config.preferred.get("screenshot").cloned().unwrap_or_default());
+    // 空字符串代表用户明确关闭该快捷键；必须原样返回前端，不能回退到默认值。
+    result.insert("display_off".into(), config.active.get("display_off").cloned().unwrap_or_default());
     Ok(result)
 }
 
@@ -1072,7 +1215,10 @@ async fn trigger_screenshot(app: tauri::AppHandle) -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let manifest = batch_print_manifest_arg();
+    let manifest = match batch_print_manifest_arg(std::env::args_os().skip(1)) {
+        Ok(manifest) => manifest,
+        Err(error) => { log::warn!("{error}"); return; }
+    };
     let listener = match try_become_primary() {
         Some(l) => l,
         None => {
@@ -1082,6 +1228,13 @@ pub fn run() {
     };
 
     let initial_print_files = manifest.as_deref().map(read_batch_print_manifest).unwrap_or_default();
+    let mut context = tauri::generate_context!();
+    if manifest.is_some() {
+        if let Some(main) = context.config_mut().app.windows.iter_mut().find(|window| window.label == "main") {
+            main.visible = false;
+            main.focus = false;
+        }
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -1102,6 +1255,12 @@ pub fn run() {
             joint_reconciliation::joint_review_create,
             joint_reconciliation::joint_rerun_local,
             joint_reconciliation::joint_review_load,
+            joint_reconciliation::assignment::joint_assignment_prepare,
+            joint_reconciliation::assignment::joint_assignment_read,
+            joint_reconciliation::assignment::joint_assignment_preview,
+            joint_reconciliation::assignment::joint_assignment_commit,
+            joint_residual_export::joint_residual_workbook,
+            bank_balance_export::bank_balance_workbook,
             joint_reconciliation::joint_review_decide,
             joint_reconciliation::joint_review_manual,
             joint_reconciliation::ai::joint_review_ai,
@@ -1109,6 +1268,7 @@ pub fn run() {
             schedule_shutdown, cancel_shutdown,
             show_main_window, hide_main_window, toggle_main_window,
             set_window_opacity, open_bank_recon, open_invoice_recon, open_knowledge_graph,
+            open_ai_news, ai_news_open_link, ai_news::ai_news_cached, ai_news::ai_news_refresh,
             // AI 决策委员会（独立模块，只新增命令，不改动既有 AI 路由）
             decision_council::dc_open,
             decision_council::dc_model_status,
@@ -1169,7 +1329,8 @@ pub fn run() {
             batch_print::batch_print_inspect, batch_print::batch_print_image_data,
             batch_print::batch_print_list_folder,
             batch_print::batch_print_printers, batch_print::batch_print_one,
-            batch_print::batch_print_shell_status, batch_print::batch_print_shell_change,
+            batch_print::batch_print_shell_status, batch_print::batch_print_shell_readiness,
+            batch_print::batch_print_shell_change,
             run_recon, save_snapshot, load_snapshots, load_snapshot_data, delete_snapshot,
             reconciliation::inspect_bank_file,
             format_adapter::ai_format_suggest,
@@ -1282,9 +1443,15 @@ pub fn run() {
         ])
         .setup(move |app| {
             let notes_app = app.handle().clone();
+            let print_on_start = !initial_print_files.is_empty();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 notes::restore_detached(&notes_app).await;
+                if print_on_start {
+                    if let Err(error) = open_batch_print_window(&notes_app).await {
+                        log::error!("打开批量打印窗口失败：{error}");
+                    }
+                }
             });
             // V6.1：应用重启后清理"库中 RUNNING 但无活引擎"的僵尸会话，
             // 标记为可从检查点恢复的失败，避免既不能开始也不能恢复。
@@ -1294,14 +1461,6 @@ pub fn run() {
             }
             #[cfg(windows)]
             batch_print::repair_shell_target();
-            if !initial_print_files.is_empty() {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = open_batch_print_window(&handle) {
-                        log::error!("打开批量打印窗口失败：{error}");
-                    }
-                });
-            }
             // ─── 主窗口焦点追踪 + 径向菜单窗口 ────────
             {
                 if let Some(main_win) = app.get_webview_window("main") {
@@ -1374,8 +1533,9 @@ pub fn run() {
             let tray_menu_slide_state = tray_slide_state.clone();
             let tray_icon_slide_state = tray_slide_state.clone();
             let show_item = MenuItemBuilder::with_id("show", "显示主界面").build(app)?;
+            let news_item = MenuItemBuilder::with_id("ai-news", "AI 资讯").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "彻底退出程序").build(app)?;
-            let tray_menu = MenuBuilder::new(app).items(&[&show_item, &quit_item]).build()?;
+            let tray_menu = MenuBuilder::new(app).items(&[&show_item, &news_item, &quit_item]).build()?;
 
             let tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -1388,6 +1548,14 @@ pub fn run() {
                             let state = tray_menu_slide_state.clone();
                             tauri::async_runtime::spawn(async move {
                                 let _ = show_main_window_impl(app_handle, state).await;
+                            });
+                        }
+                        "ai-news" => {
+                            let app_handle = h_tray.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(error) = open_ai_news(app_handle).await {
+                                    log::warn!("打开 AI 资讯失败：{error}");
+                                }
                             });
                         }
                         "quit" => { std::process::exit(0); }
@@ -1415,23 +1583,27 @@ pub fn run() {
                     let state = tcp_slide.clone();
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut payload = String::new();
-                    let _ = stream.take(4096).read_to_string(&mut payload);
-                    let manifest = serde_json::from_str::<serde_json::Value>(&payload).ok()
-                        .and_then(|value| value.get("batch_print_manifest")?.as_str().map(std::path::PathBuf::from));
-                    if let Some(manifest) = manifest {
-                        let files = read_batch_print_manifest(&manifest);
-                        if !files.is_empty() {
-                            app_handle.state::<Mutex<Vec<String>>>().lock().unwrap().extend(files);
+                    if stream.take(4097).read_to_string(&mut payload).is_err() || payload.len() > 4096 {
+                        continue;
+                    }
+                    match serde_json::from_str::<InstanceRequest>(&payload) {
+                        Ok(InstanceRequest::BatchPrint { batch_print_manifest }) => {
+                            let files = read_batch_print_manifest(&batch_print_manifest);
+                            if !files.is_empty() {
+                                app_handle.state::<Mutex<Vec<String>>>().lock().unwrap().extend(files);
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(error) = open_batch_print_window(&app_handle).await {
+                                        log::error!("打开批量打印窗口失败：{error}");
+                                    }
+                                });
+                            }
+                        }
+                        Ok(InstanceRequest::MainWindow { show: true }) => {
                             tauri::async_runtime::spawn(async move {
-                                if let Err(error) = open_batch_print_window(&app_handle) {
-                                    log::error!("打开批量打印窗口失败：{error}");
-                                }
+                                let _ = show_main_window_impl(app_handle, state).await;
                             });
                         }
-                    } else {
-                        tauri::async_runtime::spawn(async move {
-                            let _ = show_main_window_impl(app_handle, state).await;
-                        });
+                        _ => {}
                     }
                 }
             });
@@ -1456,17 +1628,20 @@ pub fn run() {
                 app.handle().plugin(
                     tauri_plugin_global_shortcut::Builder::new()
                         .with_handler(move |_app, shortcut, event| {
-                            if event.state != ShortcutState::Pressed { return; }
                             let cfg = config.lock().unwrap();
                             let matches_action = |action: &str| cfg.active.get(action)
                                 .is_some_and(|configured| shortcut_matches(configured, shortcut));
 
-                            if matches_action("toggle") {
-                                let app_handle = hk_app2.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    toggle_main_window_now(&app_handle);
-                                });
-                            } else if matches_action("ai_reply") {
+                            if matches_action("display_off") {
+                                #[cfg(windows)]
+                                if event.state == ShortcutState::Released {
+                                    thread::spawn(turn_off_displays);
+                                }
+                                return;
+                            }
+                            if event.state != ShortcutState::Pressed { return; }
+
+                            if matches_action("ai_reply") {
                                 let app_handle = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let text = arboard::Clipboard::new()
@@ -1508,8 +1683,12 @@ pub fn run() {
                     }
                 }
                 let configured = shortcut_config.lock().unwrap().preferred.clone();
-                for action in ["clipboard", "screenshot", "ai_reply"] {
+                for action in ["clipboard", "screenshot", "ai_reply", "display_off"] {
                     let Some(preferred) = configured.get(action) else { continue };
+                    if preferred.trim().is_empty() {
+                        shortcut_config.lock().unwrap().active.insert(action.into(), String::new());
+                        continue;
+                    }
                     let candidates = if action == "screenshot" {
                         screenshot_shortcut_candidates(preferred)
                     } else if action == "ai_reply" && !preferred.trim().is_empty() && preferred != "Alt+Z" {
@@ -1518,6 +1697,10 @@ pub fn run() {
                         vec![preferred.clone()]
                     };
                     for shortcut in candidates {
+                        if is_main_shortcut(&shortcut) {
+                            log::warn!("跳过与主界面快捷键冲突的配置：{action} {shortcut}");
+                            continue;
+                        }
                         match app.global_shortcut().register(shortcut.as_str()) {
                             Ok(()) => {
                                 shortcut_config.lock().unwrap().active.insert(action.into(), shortcut.clone());
@@ -1685,7 +1868,7 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }
 

@@ -7,7 +7,7 @@
          xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
          IgnorableNamespaces="uap uap10 com desktop4 desktop5 rescap">
-  <Identity Name="YunDan.CaiWuXiaoMiShu.BatchPrint" Publisher="CN=CaiWuXiaoMiShu" Version="1.0.0.6" ProcessorArchitecture="x64" />
+  <Identity Name="YunDan.CaiWuXiaoMiShu.BatchPrint" Publisher="CN=CaiWuXiaoMiShu" Version="1.0.0.7" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>财务小秘书批量打印右键扩展</DisplayName>
     <PublisherDisplayName>财务小秘书</PublisherDisplayName>
@@ -17,7 +17,7 @@
   <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" /></Dependencies>
   <Resources><Resource Language="zh-cn" /></Resources>
   <Applications>
-    <Application Id="BatchPrint" Executable="财务小秘书.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+    <Application Id="BatchPrint" Executable="finance-assistant.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
       <uap:VisualElements DisplayName="财务小秘书批量打印" Description="在资源管理器中选择文件后批量打印" BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
       <Extensions>
         <com:Extension Category="windows.comServer">

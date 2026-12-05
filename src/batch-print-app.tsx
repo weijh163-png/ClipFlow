@@ -30,10 +30,12 @@ export default function BatchPrintApp() {
   const [printers, setPrinters] = useState<PrinterInfo[]>([])
   const [printer, setPrinter] = useState('')
   const [scale, setScale] = useState('fit')
+  const [imageScale, setImageScale] = useState('fit')
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [shellEnabled, setShellEnabled] = useState(false)
   const [shellBusy, setShellBusy] = useState(false)
+  const [shellReadiness, setShellReadiness] = useState('正在检查右键菜单组件…')
   const stop = useRef(false)
 
   const addPaths = useCallback(async (paths: string[]) => {
@@ -55,12 +57,13 @@ export default function BatchPrintApp() {
   }, [addPaths])
 
   useEffect(() => {
-    queueMicrotask(() => { void receivePending() })
+    let active = true
     const event = listen('batch-print-files-added', () => { void receivePending() })
+    void event.then(() => { if (active) void receivePending() }).catch(e => { if (active) setNotice(String(e)) })
     const drop = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (payload.type === 'drop') void addPaths(payload.paths)
     })
-    return () => { void event.then(unlisten => unlisten()); void drop.then(unlisten => unlisten()) }
+    return () => { active = false; void event.then(unlisten => unlisten()); void drop.then(unlisten => unlisten()) }
   }, [addPaths, receivePending])
 
   useEffect(() => {
@@ -70,15 +73,24 @@ export default function BatchPrintApp() {
     }).catch(error => setNotice(`读取打印机失败：${error}`))
   }, [])
 
-  useEffect(() => {
-    invoke<boolean>('batch_print_shell_status').then(setShellEnabled).catch(error => setNotice(String(error)))
+  const refreshShell = useCallback(async () => {
+    try {
+      const [enabled, readiness] = await Promise.all([
+        invoke<boolean>('batch_print_shell_status'),
+        invoke<string>('batch_print_shell_readiness'),
+      ])
+      setShellEnabled(enabled)
+      setShellReadiness(readiness)
+    } catch (error) { setNotice(String(error)) }
   }, [])
+
+  useEffect(() => { void refreshShell() }, [refreshShell])
 
   const changeShell = async () => {
     setShellBusy(true)
     try {
       const message = await invoke<string>('batch_print_shell_change', { enable: !shellEnabled })
-      setShellEnabled(await invoke<boolean>('batch_print_shell_status'))
+      await refreshShell()
       setNotice(message)
     } catch (error) { setNotice(String(error)) }
     finally { setShellBusy(false) }
@@ -119,7 +131,7 @@ export default function BatchPrintApp() {
       if (stop.current) break
       updateStatus(file.path, 'printing', '正在提交…')
       try {
-        const message = await invoke<string>('batch_print_one', { path: file.path, printer, copies: file.copies, scale, pageRange: file.range, processedPng: file.processed || null })
+        const message = await invoke<string>('batch_print_one', { path: file.path, printer, copies: file.copies, scale: file.kind === 'image' ? imageScale : scale, pageRange: file.range, processedPng: file.processed || null })
         updateStatus(file.path, 'submitted', message)
       } catch (error) { updateStatus(file.path, 'failed', String(error)) }
     }
@@ -164,10 +176,10 @@ export default function BatchPrintApp() {
       <aside className="flex w-56 shrink-0 flex-col gap-4 rounded-xl border border-[#deded8] bg-[#fffefa] p-4 shadow-sm">
         <div className="flex items-center gap-2"><Printer size={17} className="text-[#315f59]"/><h2 className="font-medium">打印设置</h2></div>
         <label className="text-sm">PDF / 图片打印机<select value={printer} onChange={event => setPrinter(event.target.value)} disabled={busy} className="mt-2 w-full rounded-lg border border-[#d8ded9] bg-white px-2 py-2 text-sm"><option value="">请选择打印机</option>{printers.map(item => <option key={item.name} value={item.name}>{item.name}{item.is_default ? '（默认）' : ''}</option>)}</select></label>
-        <label className="text-sm">PDF / 图片缩放<select value={scale} onChange={event => setScale(event.target.value)} disabled={busy} className="mt-2 w-full rounded-lg border border-[#d8ded9] bg-white px-2 py-2 text-sm"><option value="fit">适应纸张</option><option value="shrink">过大时缩小</option><option value="noscale">原始尺寸</option></select></label>
+        <label className="text-sm">{view === 'images' ? '图片缩放' : 'PDF 缩放'}<select value={view === 'images' ? imageScale : scale} onChange={event => (view === 'images' ? setImageScale : setScale)(event.target.value)} disabled={busy} className="mt-2 w-full rounded-lg border border-[#d8ded9] bg-white px-2 py-2 text-sm"><option value="fit">{view === 'images' ? '完整图片（自动横竖）' : '适应纸张'}</option><option value="shrink">过大时缩小</option><option value="noscale">原始尺寸</option></select></label>
         {office && <p className="rounded-lg bg-[#fbf3e7] p-2.5 text-xs leading-5 text-[#805825]">Office 文档使用本机 WPS/Office 和默认打印机：{defaultPrinter}。页码范围请在办公软件中设置。</p>}
-        <p className="text-xs leading-5 text-[#87958f]">图片默认每张单独一页。“已提交”仅表示任务已交给打印程序。清晰化无法补回原图缺失的文字细节。</p>
-        <details className="border-t border-[#e6e6e0] pt-3"><summary className="cursor-pointer text-xs">资源管理器第一层右键菜单</summary><p className="mt-2 text-xs leading-5 text-[#70807a]">{shellEnabled ? '当前已启用。' : '启用需管理员确认并安装签名扩展。'}</p><button onClick={() => void changeShell()} disabled={shellBusy || busy} className="mt-2 w-full rounded-lg border px-2 py-2 text-xs disabled:opacity-40">{shellBusy ? '正在更新…' : shellEnabled ? '关闭右键菜单' : '启用右键菜单'}</button></details>
+        <p className="text-xs leading-5 text-[#87958f]">{view === 'images' && '完整图片模式每张一页，按可打印区域等比例缩放，保留整张图。'}“已提交”表示任务已交给打印程序。</p>
+        <details className="border-t border-[#e6e6e0] pt-3"><summary className="cursor-pointer text-xs">资源管理器第一层右键菜单</summary><p className="mt-2 text-xs leading-5 text-[#70807a]">{shellReadiness}</p><button onClick={() => void changeShell()} disabled={shellBusy || busy} className="mt-2 w-full rounded-lg border px-2 py-2 text-xs disabled:opacity-40">{shellBusy ? '正在更新…' : shellEnabled ? '关闭右键菜单' : '启用并修复右键菜单'}</button><button onClick={() => void refreshShell()} disabled={shellBusy || busy} className="mt-2 w-full rounded-lg border px-2 py-1.5 text-xs disabled:opacity-40">重新检测</button></details>
         {notice && <p role="alert" className="mt-auto rounded-lg bg-[#fff2ee] p-2 text-xs leading-5 text-[#9b4740]">{notice}</p>}
       </aside>
     </div>

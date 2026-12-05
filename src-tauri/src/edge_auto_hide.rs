@@ -144,7 +144,7 @@ fn poll_decision(
         EdgeMode::DockedVisible(_) if !cursor_inside && !mouse_down => PollDecision::StartHide,
         EdgeMode::HidePending { .. } if cursor_inside || mouse_down => PollDecision::CancelHide,
         EdgeMode::HidePending { deadline, .. } if now >= *deadline => PollDecision::Hide,
-        EdgeMode::DockedHidden(_) if trigger_inside => PollDecision::Show,
+        EdgeMode::DockedHidden(_) if trigger_inside && !mouse_down => PollDecision::Show,
         _ => PollDecision::None,
     }
 }
@@ -161,7 +161,7 @@ pub struct EdgeAutoHideState {
     user_move_pending: bool,
     stopped: bool,
     last_cursor_inside: Option<bool>,
-    last_trigger_inside: Option<bool>,
+    last_hidden_cursor: Option<Point>,
 }
 
 impl Default for EdgeAutoHideState {
@@ -180,8 +180,14 @@ impl Default for EdgeAutoHideState {
             user_move_pending: false,
             stopped: false,
             last_cursor_inside: None,
-            last_trigger_inside: None,
+            last_hidden_cursor: None,
         }
+    }
+}
+
+impl EdgeAutoHideState {
+    pub(crate) fn is_retracted(&self) -> bool {
+        matches!(self.mode, EdgeMode::Hiding(_) | EdgeMode::DockedHidden(_) | EdgeMode::Suspended)
     }
 }
 
@@ -264,6 +270,13 @@ fn hidden_position(edge: DockEdge, visible: Point, window_size: Size, monitor: R
 
 fn window_contains_cursor(window: WindowGeometry, cursor: Point) -> bool {
     window.rect().contains(cursor)
+}
+
+// Closing an overlapping tool can expose the strip under a stationary cursor.
+// A hover requires pointer movement as well as a hit on the strip.
+fn moved_over_strip(previous: &mut Option<Point>, cursor: Point, hits_strip: bool) -> bool {
+    let moved = previous.replace(cursor).is_some_and(|last| last != cursor);
+    hits_strip && moved
 }
 
 fn trigger_zone_contains_cursor(
@@ -350,6 +363,21 @@ fn cursor_position() -> Option<Point> {
 }
 
 #[cfg(windows)]
+fn cursor_hits_main(window: &WebviewWindow, cursor: Point) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+
+    let Ok(main) = window.hwnd() else { return false };
+    let hit = unsafe { WindowFromPoint(POINT { x: cursor.x, y: cursor.y }) };
+    !hit.is_null() && unsafe { GetAncestor(hit, GA_ROOT) } == main.0
+}
+
+#[cfg(not(windows))]
+fn cursor_hits_main(_window: &WebviewWindow, _cursor: Point) -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn left_mouse_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 
@@ -420,7 +448,30 @@ fn evaluate_user_position(
     let monitor = select_monitor(geometry, &monitors)
         .ok_or_else(|| "no monitor overlaps the main window".to_string())?;
 
-    let previous_edge = state.lock().unwrap().mode.edge();
+    // Windows can notify us of a resize or DPI change on display wake. Keep
+    // a retracted window on its edge instead of docking its off-screen bounds anew.
+    let (mode, previous_visible) = {
+        let current = state.lock().unwrap();
+        (current.mode.clone(), current.visible_position)
+    };
+    if let EdgeMode::DockedHidden(edge) = mode {
+        let previous = WindowGeometry { position: previous_visible, size: geometry.size };
+        let monitor = select_monitor(previous, &monitors).unwrap_or(monitor);
+        let visible = visible_position(edge, previous, monitor);
+        let target = hidden_position(edge, visible, geometry.size, monitor);
+        {
+            let mut current = state.lock().unwrap();
+            current.monitor = Some(monitor);
+            current.visible_position = visible;
+            current.window_size = geometry.size;
+            current.user_move_pending = false;
+        }
+        if !positions_close(geometry.position, target) {
+            move_window_to(window, state, target, EdgeMode::Hiding(edge), EdgeMode::DockedHidden(edge));
+        }
+        return Ok(());
+    }
+    let previous_edge = mode.edge();
     if let Some((edge, distance)) = nearest_edge(geometry, monitor) {
         let target = visible_position(edge, geometry, monitor);
         {
@@ -570,6 +621,7 @@ fn poll_once(window: &WebviewWindow, state: &Arc<Mutex<EdgeAutoHideState>>) {
                 return;
             };
             let target = hidden_position(edge, visible, size, monitor);
+            state.lock().unwrap().last_hidden_cursor = Some(cursor);
             log::info!(
                 "[edge-auto-hide] hide edge={} target=({}, {})",
                 edge.as_str(),
@@ -600,19 +652,10 @@ fn poll_once(window: &WebviewWindow, state: &Arc<Mutex<EdgeAutoHideState>>) {
                 position: visible,
                 size,
             };
-            let in_trigger = trigger_zone_contains_cursor(edge, visible_window, monitor, cursor);
-            {
-                let mut current = state.lock().unwrap();
-                if current.last_trigger_inside != Some(in_trigger) {
-                    log::debug!(
-                        "[edge-auto-hide] cursor trigger edge={} inside={}",
-                        edge.as_str(),
-                        in_trigger
-                    );
-                    current.last_trigger_inside = Some(in_trigger);
-                }
-            }
-            if poll_decision(&mode, false, in_trigger, mouse_down, now) != PollDecision::Show {
+            let in_trigger = trigger_zone_contains_cursor(edge, visible_window, monitor, cursor)
+                && cursor_hits_main(window, cursor);
+            let hover = moved_over_strip(&mut state.lock().unwrap().last_hidden_cursor, cursor, in_trigger);
+            if poll_decision(&mode, false, hover, mouse_down, now) != PollDecision::Show {
                 return;
             }
             log::info!(
@@ -742,7 +785,7 @@ pub fn resume(window: &WebviewWindow, state: &Arc<Mutex<EdgeAutoHideState>>) {
         let mut current = state.lock().unwrap();
         current.mode = EdgeMode::DockedVisible(edge);
         current.last_cursor_inside = None;
-        current.last_trigger_inside = None;
+        current.last_hidden_cursor = None;
         log::debug!("[edge-auto-hide] resumed edge={}", edge.as_str());
     } else {
         let mut current = state.lock().unwrap();
@@ -952,6 +995,15 @@ mod tests {
             poll_decision(&hidden, false, true, false, now),
             PollDecision::Show
         );
+    }
+
+    #[test]
+    fn closing_a_tool_above_the_strip_is_not_a_hover() {
+        let point = Point { x: 1919, y: 300 };
+        let mut previous = None;
+        assert!(!moved_over_strip(&mut previous, point, false));
+        assert!(!moved_over_strip(&mut previous, point, true));
+        assert!(moved_over_strip(&mut previous, Point { y: 301, ..point }, true));
     }
 
     #[test]
