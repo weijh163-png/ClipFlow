@@ -1,0 +1,91 @@
+ D ai-reply.html
+ M docs/superpowers/specs/2026-10-07-ai-evidence-alias-design.md
+ M package-lock.json
+ M package.json
+ M scripts/package-portable-flameshot.ps1
+ M src-tauri/Cargo.lock
+ M src-tauri/build.rs
+ M src-tauri/src/ai_batch.rs
+ M src-tauri/src/ai_free_pool.rs
+ M src-tauri/src/ai_provider.rs
+ M src-tauri/src/cloud_recon_tools.rs
+ M src-tauri/src/cloud_reconciliation.rs
+ M src-tauri/src/cloud_reconciliation_tests.rs
+ M src-tauri/src/decision_council/cases.rs
+ M src-tauri/src/decision_council/engine.rs
+ M src-tauri/src/decision_council/evidence.rs
+ M src-tauri/src/decision_council/mod.rs
+ M src-tauri/src/decision_council/prompt.rs
+ M src-tauri/src/decision_council/render.rs
+ M src-tauri/src/decision_council/roles.rs
+ M src-tauri/src/decision_council/store.rs
+ M src-tauri/src/invoice_db.rs
+ M src-tauri/src/joint_ai.rs
+ M src-tauri/src/lib.rs
+ M src-tauri/src/mouse_hook.rs
+ D src/ai-reply-main.tsx
+ M src/bank-recon-app.tsx
+ M src/clipboard-popup.tsx
+ M src/components/ai-settings-panel.tsx
+ M src/components/cloud-recon-panel.css
+ M src/components/cloud-recon-panel.tsx
+ M src/components/council/api.ts
+ M src/components/council/cockpit.tsx
+ M src/components/council/council.css
+ M src/components/council/dialogs.tsx
+ M src/components/council/evidence-view.tsx
+ M src/components/council/report-view.tsx
+ M src/components/invoice-joint-review.tsx
+ D src/components/snippets-panel.tsx
+ M src/council-app.tsx
+ M src/lib/db.ts
+ M src/radial-menu.tsx
+ M third_party/flameshot/NOTICE.md
+ M tsconfig.app.json
+?? .workbuddy/
+?? BatchPrintCommand.obj
+?? CICPA-Learning/
+?? batch-print.html
+?? deliverables/
+?? docs/superpowers/specs/2026-10-07-invoice-income-reconciliation.md
+?? docs/superpowers/specs/2026-10-08-ai-review-budget.md
+?? docs/superpowers/specs/2026-10-08-free-ai-provider.md
+?? docs/superpowers/specs/2026-10-08-joint-review-validation.md
+?? docs/superpowers/specs/2026-10-09-invoice-amount-acceptance.md
+?? docs/superpowers/specs/2026-10-09-invoice-amount-first-design.md
+?? docs/superpowers/specs/2026-10-09-local-rules-and-cloud-acceptance.md
+?? docs/superpowers/specs/2026-10-12-cloud-tiered-upload-audit.md
+?? docs/superpowers/specs/2026-10-12-cloud-tiered-upload.md
+?? docs/superpowers/specs/2026-10-23-lightweight-notes-design.md
+?? public/opencv/
+?? screenshot.html
+?? scripts/build-batch-print-shell.ps1
+?? shell-extension/
+?? smoke-test.obj
+?? src-tauri/capabilities/council.json
+?? src-tauri/run-dc-tests.sh
+?? src-tauri/src/ai_log_test.rs
+?? src-tauri/src/ai_path_test.rs
+?? src-tauri/src/ai_stress_test.rs
+?? src-tauri/src/batch_print.rs
+?? src-tauri/src/decision_council/chatmsg.rs
+?? src-tauri/src/decision_council/history_lens/
+?? src-tauri/src/decision_council/models.rs
+?? src-tauri/src/decision_council/plain_language_rule.txt
+?? src-tauri/src/decision_council/quality_gate.rs
+?? src-tauri/src/light_screenshot.rs
+?? src-tauri/tests/
+?? src/batch-image-panel.tsx
+?? src/batch-image.ts
+?? src/batch-print-app.tsx
+?? src/batch-print-main.tsx
+?? src/components/council/history-view.tsx
+?? src/screenshot-app.tsx
+?? src/screenshot-main.tsx
+?? third_party/flameshot/flameshot.ini
+?? third_party/liquidnotes/
+?? third_party/opencv-document-scanner/
+?? third_party/sticky-note/
+?? third_party/sumatra/
+?? tmp-ai-check.mjs
+?? "\347\201\265\347\212\200\345\257\271\350\264\246\351\223\266\350\241\214\345\257\271\350\264\246\345\214\271\351\205\215\345\244\261\350\264\245\346\240\271\345\233\240\345\210\206\346\236\220\344\270\216\345\274\200\346\272\220\345\242\236\345\274\272\346\226\271\346\241\210.html"

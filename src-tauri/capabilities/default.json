@@ -4,17 +4,30 @@
   "description": "enables the default permissions",
   "windows": [
     "main",
-    "bank-recon"
+    "bank-recon",
+    "clipboard-popup",
+    "invoice-recon",
+    "radial-menu",
+    "knowledge",
+    "batch-print",
+    "screenshot",
+    "council",
+    "note-*",
+    "ai-reply",
+    "quick-access-desktop"
   ],
   "permissions": [
     "core:default",
     "core:window:allow-create",
     "core:window:allow-show",
     "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:window:allow-close",
+    "core:window:allow-hide",
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-always-on-bottom",
     "core:window:allow-set-position",
+    "core:window:allow-set-size",
     "core:window:allow-outer-position",
     "core:window:allow-outer-size",
     "core:window:allow-cursor-position",
@@ -28,6 +41,13 @@
     "fs:allow-read-text-file",
     "fs:allow-write-text-file",
     "fs:read-all",
-    "fs:write-all"
+    "fs:write-all",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-register-all",
+    "global-shortcut:allow-unregister",
+    "global-shortcut:allow-is-registered",
+    "autostart:allow-enable",
+    "autostart:allow-disable",
+    "autostart:allow-is-enabled"
   ]
 }

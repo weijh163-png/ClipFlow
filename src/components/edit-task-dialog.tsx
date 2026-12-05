@@ -47,7 +47,7 @@ export function EditTaskDialog({ task, open, onClose, onUpdate, images, setPrevi
   ]
 
   const setQuickDeadline = (type: string) => {
-    const base = new Date(deadline)
+    const base = new Date(deadline ?? Date.now())
     switch (type) {
       case "+30min": base.setMinutes(base.getMinutes() + 30); break
       case "+1h": base.setHours(base.getHours() + 1); break
@@ -65,7 +65,7 @@ export function EditTaskDialog({ task, open, onClose, onUpdate, images, setPrevi
   }
 
   const handleSave = () => {
-    const u: Partial<Task> = { title, description: desc, deadline, category, isImportant, isUrgent, links: links.filter(l => l.title || l.url) }
+    const u: Partial<Task> = { title, description: desc, deadline, deadlineDateOnly: deadline?.getTime() === task.deadline?.getTime() ? task.deadlineDateOnly : false, category, isImportant, isUrgent, links: links.filter(l => l.title || l.url) }
     onUpdate(task.id, u)
     onClose()
   }
@@ -91,9 +91,10 @@ export function EditTaskDialog({ task, open, onClose, onUpdate, images, setPrevi
                 </Button>
               ))}
               <input ref={calRef} type="datetime-local" className="sr-only"
-                value={formatDateTimeLocal(deadline)} onChange={e => { if (e.target.value) setDeadline(new Date(e.target.value)) }} />
+                value={deadline ? formatDateTimeLocal(deadline) : ""} onChange={e => setDeadline(e.target.value ? new Date(e.target.value) : null)} />
             </div>
-            <p className="text-[10px] text-muted-foreground">{deadline.toLocaleString("zh-CN")}</p>
+            <p className="text-[10px] text-muted-foreground">{deadline ? task.deadlineDateOnly && deadline.getTime() === task.deadline?.getTime() ? `${deadline.toLocaleDateString("zh-CN")}（全天）` : deadline.toLocaleString("zh-CN") : "未设期限"}</p>
+            <Button variant="ghost" size="sm" className="h-6 text-xs" onClick={() => setDeadline(null)}>清除期限</Button>
           </div>
           {/* 分类 */}
           <div className="space-y-1"><Label className="text-xs">分类</Label>

@@ -3,3 +3,18 @@ node_modules/
 dist/
 target/
 .superpowers/
+
+# Local financial evidence, runtime settings and generated acceptance artifacts
+/tmp/
+/.tmp/
+/.dumate/
+/.playwright-cli/
+/output/
+/reports/
+/portable-build/
+/src-tauri/portable-build/
+*.db
+*.db-shm
+*.db-wal
+ai_config.json
+ai_profile_*.json

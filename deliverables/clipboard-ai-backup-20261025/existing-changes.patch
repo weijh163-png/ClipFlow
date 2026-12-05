@@ -1,0 +1,123 @@
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 793268f..c543e37 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -14,7 +14,7 @@ use base64::Engine;
+ 
+ mod clipboard_win;
+ mod reconciliation;
+-mod invoice_db;
++pub(crate) mod invoice_db;
+ mod joint_reconciliation;
+ mod yonyou_paste;
+ mod ai_review_budget;
+@@ -27,7 +27,7 @@ mod focus_guard;
+ mod mouse_hook;
+ mod edge_auto_hide;
+ mod ai_db;
+-mod deepseek_client;
++pub mod deepseek_client;
+ mod ai_match_engine;
+ mod cloud_reconciliation;
+ mod format_adapter;
+@@ -936,6 +936,23 @@ pub fn run() {
+             decision_council::dc_eval_cases,
+             decision_council::dc_eval_run,
+             decision_council::dc_eval_results,
++            decision_council::dc_search_capability,
++            decision_council::dc_add_pasted_source,
++            decision_council::dc_read_sheet,
++            decision_council::dc_locate_in_sheet,
++            decision_council::dc_preview_outbound,
++            decision_council::dc_quality_gates,
++            decision_council::dc_probe_models,
++            decision_council::dc_progress_detail,
++            // 「历史抉择镜鉴」V6.2（委员会内部子能力，不新增顶层窗口）
++            decision_council::dc_history_state,
++            decision_council::dc_history_set_mode,
++            decision_council::dc_history_run,
++            decision_council::dc_history_cases,
++            decision_council::dc_history_reverify,
++            decision_council::dc_history_cache,
++            decision_council::dc_history_review,
++            // 「历史抉择镜鉴」V6.2（委员会内部子能力，不新增顶层窗口）
+             paste_snippet, trigger_screenshot, light_screenshot::screenshot_get_capture, light_screenshot::screenshot_ready,
+             light_screenshot::screenshot_copy, light_screenshot::screenshot_cancel,
+             quit_app, open_batch_print, batch_print_take_pending,
+diff --git a/src/clipboard-popup.tsx b/src/clipboard-popup.tsx
+index ef23256..8f060c3 100644
+--- a/src/clipboard-popup.tsx
++++ b/src/clipboard-popup.tsx
+@@ -16,14 +16,6 @@ interface RawClip {
+   file_size?: number | null
+ }
+ 
+-interface RawSnippet {
+-  id: string
+-  title: string
+-  content: string
+-  category?: string | null
+-  created_at: number
+-}
+-
+ interface PopupItem {
+   id: string
+   source: "clip" | "snippet"
+@@ -341,7 +333,6 @@ function ItemRow({
+ 
+ export default function ClipboardPopup() {
+   const [clips, setClips] = useState<RawClip[]>([])
+-  const [snippets, setSnippets] = useState<RawSnippet[]>([])
+   const [query, setQuery] = useState("")
+   const [activeIdx, setActiveIdx] = useState(0)
+   const [loading, setLoading] = useState(true)
+@@ -368,12 +359,8 @@ export default function ClipboardPopup() {
+   const loadData = useCallback(async () => {
+     setLoading(true)
+     try {
+-      const [clipRows, snippetRows] = await Promise.all([
+-        invoke<RawClip[]>("get_clipboard_records", { limit: 80 }).catch(() => []),
+-        invoke<RawSnippet[]>("get_all_snippets").catch(() => []),
+-      ])
++      const clipRows = await invoke<RawClip[]>("get_clipboard_records", { limit: 80 }).catch(() => [])
+       setClips(clipRows)
+-      setSnippets(snippetRows)
+       const keys = await loadOpenTaskSourceKeys()
+       const linked = await Promise.all(clipRows.map(async clip => ({ id: `clip-${clip.id}`, key: await clipboardTaskKey({ id: clip.id, content: clip.content, type: clip.type, timestamp: clip.timestamp, fileName: clip.file_name, filePath: clip.file_path }) })))
+       setCreatedIds(new Set(linked.filter(item => keys.has(item.key)).map(item => item.id)))
+@@ -431,24 +418,14 @@ export default function ClipboardPopup() {
+       clip: item,
+     }))
+ 
+-    const snippetItems = snippets.map<PopupItem>((item) => ({
+-      id: `snippet-${item.id}`,
+-      source: "snippet",
+-      type: "snippet",
+-      title: item.category || "短语",
+-      content: item.content,
+-      display: item.title ? `${item.title}: ${item.content}` : item.content,
+-      timestamp: item.created_at,
+-    }))
+-
+-    return [...clipItems, ...snippetItems]
++    return clipItems
+       .filter((item) => {
+         if (!normalizedQuery) return true
+         return `${item.title}\n${item.display}\n${item.content}`.toLowerCase().includes(normalizedQuery)
+       })
+       .sort((a, b) => b.timestamp - a.timestamp)
+       .slice(0, 60)
+-  }, [clips, query, snippets])
++  }, [clips, query])
+ 
+   useEffect(() => {
+     setActiveIdx((idx) => {
+@@ -532,7 +509,7 @@ export default function ClipboardPopup() {
+           ref={searchRef}
+           value={query}
+           onChange={(event) => setQuery(event.target.value)}
+-          placeholder="搜索剪贴板或短语"
++          placeholder="搜索剪贴板"
+           style={{
+             width: "100%",
+             height: 34,

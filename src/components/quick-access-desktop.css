@@ -1,0 +1,22 @@
+html.quick-access-desktop, .quick-access-desktop body, .quick-access-desktop #root { background: transparent !important; width: 100%; height: 100%; overflow: hidden; }
+.quick-desktop-panel { height: 100vh; width: 100vw; display: flex; flex-direction: column; background: #f5f6f8; color: #24313d; border: 1px solid #c7cdd4; border-radius: 12px; overflow: hidden; font: 13px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif; transition: opacity 150ms ease; }
+.quick-desktop-panel button { font: inherit; cursor: pointer; background: none; border: 0; color: inherit; display: flex; align-items: center; justify-content: center; gap: 7px; padding: 8px; }
+.quick-desktop-panel button:hover { background: #e5e9ed; }
+.quick-desktop-panel button:focus-visible { outline: 2px solid #376e92; outline-offset: -3px; }
+.quick-desktop-panel header { display: flex; background: #e8ecf0; border-bottom: 1px solid #d4dbe1; min-height: 42px; }
+.quick-desktop-panel .quick-desktop-drag { flex: 1; justify-content: flex-start; cursor: grab; user-select: none; touch-action: none; }
+.quick-desktop-drag small { margin-left: auto; color: #596979; }
+.quick-desktop-list { flex: 1; min-height: 0; overflow-y: auto; padding: 5px; }
+.quick-desktop-row { display: flex; border-bottom: 1px solid #e2e6eb; }
+.quick-desktop-row > button:first-child { flex: 1; min-width: 0; text-align: left; justify-content: flex-start; }
+.quick-desktop-row svg { flex-shrink: 0; }
+.quick-desktop-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-desktop-row small { display: block; color: #5c6876; font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+.quick-desktop-panel .quick-desktop-remove { color: #6a7580; width: 28px; padding: 4px; }
+.quick-desktop-empty { margin: 48px 10px; text-align: center; color: #586a7c; line-height: 2; }
+.quick-desktop-panel footer { display: flex; align-items: center; border-top: 1px solid #d4dbe1; }
+.quick-desktop-panel footer span { font-size: 10px; color: #63707c; }
+.quick-desktop-error { font-size: 11px; color: #a02626; padding: 6px 10px; max-height: 85px; overflow-y: auto; }
+.quick-desktop-panel .quick-desktop-tab { flex: 1; padding: 3px; flex-wrap: wrap; font-size: 11px; line-height: 1.2; }
+.is-collapsed { border-radius: 14px; background: #edf1f5; }
+@media (prefers-reduced-motion: reduce) { .quick-desktop-panel { transition: none; } }

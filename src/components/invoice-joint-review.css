@@ -1,0 +1,36 @@
+.joint-review { font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif; font-size: 15px; line-height: 1.65; color: #243449; background: #f4f7fb; padding: 24px; border-radius: 18px; }
+.joint-review-large { font-size: 17px; }
+.joint-review p { margin: 10px 0; }
+.joint-review h3 { font-size: 1.2em; font-weight: 700; color: #172b4d; margin: 0 0 16px; }
+.joint-page-heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-bottom: 24px; }
+.joint-eyebrow { color: #3267ae; font-size: .85em; font-weight: 600; letter-spacing: .08em; }
+.joint-page-heading h1 { font-size: 28px; font-weight: 750; color: #152c4e; margin: 4px 0; letter-spacing: .02em; }
+.joint-page-heading p { color: #607187; margin: 4px 0; }
+.joint-font-switch { display: flex; padding: 4px; border: 1px solid #dce3ed; border-radius: 10px; background: #eaf0f8; flex-shrink: 0; }
+.joint-font-switch button { padding: 7px 14px; min-height: 40px; border: 0; border-radius: 7px; color: #526176; font: inherit; cursor: pointer; }
+.joint-font-switch button[aria-pressed=true] { background: #fff; color: #1d4ed8; box-shadow: 0 2px 6px #1e3a5f12; font-weight: 700; }
+.joint-review button, .joint-review select, .joint-review input { transition: box-shadow .15s, border-color .15s; }
+.joint-review button:not(:disabled):hover { box-shadow: 0 0 0 2px #3b82f630; }
+.joint-review button:disabled { opacity: .45; cursor: not-allowed !important; }
+.joint-review :is(button, input, select, summary):focus-visible { outline: 3px solid #60a5fa; outline-offset: 3px; }
+.joint-review th { background: #f1f5fa; color: #526176; font-weight: 650; white-space: nowrap; }
+.joint-review tbody tr:hover { background: #eff6ff80; }
+.joint-review summary { cursor: pointer; line-height: 1.8; }
+.joint-review details > summary { font-weight: 600; }
+.joint-review details details > summary { color: #356394; font-size: .9em; font-weight: 400; }
+.joint-review pre { font-size: .85em; max-height: 360px; overflow: auto; background: #f8fafc; padding: 16px; border-radius: 8px; }
+.joint-amount, .joint-metric strong, .joint-difference b { font-variant-numeric: tabular-nums; font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif; }
+.joint-amount { font-weight: 650; color: #17385e; }
+.joint-metrics { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; margin: 22px 0; }
+.joint-metric { padding: 20px; background: #f8faff; border: 1px solid #dfe8f4; border-radius: 12px; }
+.joint-metric h4 { margin: 0 0 14px; font-size: 1.05em; font-weight: 650; }
+.joint-metric-values { display: flex; gap: 24px; flex-wrap: wrap; }
+.joint-metric-values span { display: block; color: #61738a; font-size: .9em; }
+.joint-metric strong { display: block; font-size: 1.45em; font-weight: 700; color: #183963; margin-top: 4px; }
+.joint-difference { display: flex; justify-content: space-between; gap: 12px; margin-top: 18px; border-top: 1px solid #e0e8f1; padding-top: 12px; color: #217566; }
+.joint-difference.has-difference { color: #b45309; }
+.joint-progress { display: flex; align-items: center; gap: 12px; padding: 16px 20px; background: #eaf3ff; border: 1px solid #c6ddff; border-radius: 10px; color: #245a9d; }
+.joint-spinner { width: 18px; height: 18px; border: 2px solid #bed7fa; border-top-color: #2563eb; border-radius: 50%; animation: joint-spin 1s linear infinite; flex-shrink: 0; }
+@keyframes joint-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .joint-spinner { animation: none; } }
+@media (max-width: 900px) { .joint-review { padding: 12px; } .joint-metrics { grid-template-columns: 1fr; } .joint-page-heading { align-items: flex-start; flex-wrap: wrap; } .joint-page-heading h1 { font-size: 24px; } }

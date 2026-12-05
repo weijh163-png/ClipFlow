@@ -5,7 +5,7 @@
   "identifier": "com.xiaomishu.efficiency-tools",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://localhost:5173",
+    "devUrl": "http://127.0.0.1:5173",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"
   },
@@ -19,7 +19,9 @@
         "fullscreen": false,
         "decorations": false,
         "center": true,
-        "transparent": true
+        "transparent": true,
+        "skipTaskbar": true,
+        "visible": true
       }
     ],
     "security": {

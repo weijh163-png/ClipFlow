@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+  <title>径向菜单</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: transparent;
+      font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+    }
+    .rm-overlay { position: fixed; inset: 0; background: transparent; z-index: 99999; pointer-events: auto; }
+    .rm-popup {
+      width: 100%; height: 100%; display: flex; flex-direction: column;
+      background: rgba(15, 15, 18, 0.94); backdrop-filter: blur(28px);
+      border-radius: 14px; border: 0.5px solid rgba(255,255,255,0.06);
+      box-shadow: 0 20px 60px rgba(0,0,0,0.5), inset 0 0.5px 0 rgba(255,255,255,0.06);
+      overflow: hidden; color: #e0e0e0;
+      animation: fadeIn 0.15s ease-out;
+    }
+    @keyframes fadeIn { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: scale(1); } }
+    .rm-nav { display: flex; gap: 4px; padding: 6px 6px 0; }
+    .rm-tab {
+      flex: 1; padding: 6px 8px; border: none; border-radius: 8px;
+      background: rgba(255,255,255,0.03); color: rgba(255,255,255,0.4);
+      font-size: 11px; cursor: pointer; transition: all 0.15s; text-align: center;
+    }
+    .rm-tab:hover { background: rgba(255,255,255,0.05); color: rgba(255,255,255,0.6); }
+    .rm-tab.active { background: rgba(99,102,241,0.15); color: #818cf8; font-weight: 600; }
+    .rm-search { padding: 6px 8px; }
+    .rm-search input {
+      width: 100%; padding: 8px 12px; background: rgba(255,255,255,0.04);
+      border: 0.5px solid rgba(255,255,255,0.06); border-radius: 10px;
+      color: rgba(255,255,255,0.85); font-size: 13px; outline: none;
+    }
+    .rm-search input::placeholder { color: rgba(255,255,255,0.2); }
+    .rm-search input:focus { border-color: rgba(99,102,241,0.35); }
+    .rm-list { flex: 1; overflow-y: auto; padding: 4px 6px; }
+    .rm-list::-webkit-scrollbar { width: 3px; }
+    .rm-list::-webkit-scrollbar-track { background: transparent; }
+    .rm-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.08); border-radius: 2px; }
+    .rm-item {
+      padding: 8px 10px; margin-bottom: 3px; border-radius: 10px;
+      cursor: pointer; transition: all 0.12s; position: relative;
+    }
+    .rm-item:hover { background: rgba(255,255,255,0.04); }
+    .rm-item.active { background: rgba(99,102,241,0.12); }
+    .rm-item.active::before {
+      content: ''; position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+      width: 3px; height: 60%; background: #818cf8; border-radius: 2px;
+    }
+    .rm-item-text {
+      font-size: 13px; color: rgba(255,255,255,0.82); line-height: 1.45;
+      word-break: break-all; display: -webkit-box; -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .rm-item.active .rm-item-text { color: rgba(255,255,255,0.95); }
+    .rm-item-meta { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+    .rm-item-time { font-size: 10px; color: rgba(255,255,255,0.25); }
+    .rm-item-type {
+      font-size: 9px; padding: 1px 6px; border-radius: 4px;
+      background: rgba(255,255,255,0.04); color: rgba(255,255,255,0.35);
+    }
+    .rm-empty { padding: 40px 16px; text-align: center; color: rgba(255,255,255,0.2); font-size: 13px; }
+    .rm-empty-icon { font-size: 28px; margin-bottom: 8px; }
+    .rm-footer {
+      padding: 5px 12px; border-top: 0.5px solid rgba(255,255,255,0.04);
+      display: flex; justify-content: center; gap: 14px; font-size: 10px; color: rgba(255,255,255,0.2);
+    }
+    #root { width: 100%; height: 100%; }
+    .radial-menu-overlay {
+      position: fixed; inset: 0; z-index: 99999; background: transparent;
+      pointer-events: auto;
+    }
+    .radial-menu-overlay.radial-menu-hidden { pointer-events: none; }
+    .radial-menu-overlay.radial-menu-hidden .radial-menu-popup {
+      opacity: 0; transform: scale(0.98); animation: none;
+    }
+    .radial-menu-popup {
+      width: 100%; height: 100%; display: flex; flex-direction: column;
+      background: rgba(247, 246, 242, 0.97);
+      backdrop-filter: blur(28px) saturate(160%);
+      -webkit-backdrop-filter: blur(28px) saturate(160%);
+      border-radius: 14px; border: 0.5px solid rgba(49, 95, 89, 0.16);
+      box-shadow: 0 20px 52px rgba(31, 47, 43, 0.17), inset 0 0.5px 0 rgba(255,255,255,0.74);
+      overflow: hidden; color: #26322f;
+      animation: radialIn 0.18s cubic-bezier(0.25, 1, 0.5, 1);
+    }
+    @keyframes radialIn {
+      from { opacity: 0; transform: scale(0.98); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    .radial-menu-nav {
+      display: flex; gap: 4px; padding: 7px 7px 0; flex-shrink: 0;
+    }
+    .radial-menu-nav-tab {
+      flex: 1; position: relative; overflow: hidden;
+      padding: 7px 8px; border: none; border-radius: 8px;
+      background: rgba(49, 95, 89, 0.06); color: #596b66;
+      font-size: 12px; font-weight: 600; cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    .radial-menu-nav-tab.active {
+      background: rgba(49, 95, 89, 0.13); color: #315f59;
+    }
+    .radial-menu-categories {
+      display: flex; gap: 6px; padding: 8px 9px;
+      overflow-x: auto; overflow-y: hidden; flex-shrink: 0;
+      border-bottom: 0.5px solid rgba(49, 95, 89, 0.16);
+    }
+    .radial-menu-categories::-webkit-scrollbar { height: 0; }
+    .radial-menu-category-chip {
+      flex-shrink: 0; position: relative; overflow: hidden;
+      padding: 4px 10px; border-radius: 6px;
+      border: 0.5px solid rgba(49, 95, 89, 0.16);
+      background: rgba(255,254,250,0.82); color: #596b66;
+      font-size: 12px; cursor: pointer; white-space: nowrap;
+    }
+    .radial-menu-category-chip.active {
+      background: rgba(49, 95, 89, 0.13); color: #315f59;
+      border-color: rgba(49, 95, 89, 0.28);
+    }
+    .radial-menu-list {
+      flex: 1; overflow-y: auto; overflow-x: hidden;
+      padding: 6px; min-height: 0;
+    }
+    .radial-menu-list::-webkit-scrollbar { width: 4px; }
+    .radial-menu-list::-webkit-scrollbar-track { background: transparent; }
+    .radial-menu-list::-webkit-scrollbar-thumb { background: rgba(49, 95, 89, 0.18); border-radius: 2px; }
+    .radial-menu-item {
+      display: flex; flex-direction: column; gap: 4px;
+      padding: 8px 10px; margin-bottom: 3px; border-radius: 8px;
+      cursor: pointer; transition: background 0.12s;
+    }
+    .radial-menu-item.selected {
+      background: rgba(49, 95, 89, 0.10);
+    }
+    .radial-menu-item-text {
+      font-size: 12px; color: #26322f;
+      line-height: 1.42; word-break: break-all;
+      display: -webkit-box; -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .radial-menu-item.selected .radial-menu-item-text { color: #315f59; }
+    .radial-menu-item-time {
+      font-size: 11px; color: #71817c;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .radial-menu-empty {
+      display: flex; align-items: center; justify-content: center;
+      height: 100%; color: #71817c; font-size: 13px;
+    }
+    .hover-progress-track {
+      position: absolute; left: 0; right: 0; bottom: 0;
+      height: 2px; background: rgba(49, 95, 89, 0.12); overflow: hidden;
+    }
+    .hover-progress-bar {
+      display: block; height: 100%; background: #315f59;
+      transition: width 40ms linear;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .radial-menu-popup { animation: radialFade 0.12s linear; }
+      .radial-menu-overlay.radial-menu-hidden .radial-menu-popup { animation: none; transform: none; }
+    }
+    @keyframes radialFade { from { opacity: 0; } to { opacity: 1; } }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/radial-menu.tsx"></script>
+</body>
+</html>

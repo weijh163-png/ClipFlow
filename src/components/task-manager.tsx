@@ -20,7 +20,8 @@ import {
 } from "@dnd-kit/sortable"
 import { TaskCard, type Task } from "@/components/task-card"
 import { CompletedTasks } from "@/components/completed-tasks"
-import { loadTasks, saveAllTasks, deleteTaskFromDb, findTaskByTaxId, isTaxTaskDeleted, markTaxTaskDeleted } from "@/lib/db"
+import { loadTasks, saveTask, deleteTaskFromDb, deleteCompletedTasksFromDb, findTaskByTaxId, isTaxTaskDeleted, markTaxTaskDeleted } from "@/lib/db"
+import { listen } from "@tauri-apps/api/event"
 import { Sparkles, ArrowUpDown, Calendar, CalendarDays, CalendarRange, Plus, Grid3X3, List, AlertTriangle, Zap } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useSettings } from "@/lib/settings-context"
@@ -380,75 +381,76 @@ export default function TaskManager() {
       if (deleted) return
       const deadline = await getTaxDeadline(year, month)
       if (existing) {
-        if (Math.abs(existing.deadline.getTime() - deadline.getTime()) > 60000) {
-          setTasks(prev => prev.map(t => t.id === existing.id ? { ...t, deadline } : t))
+        if (existing.deadline && Math.abs(existing.deadline.getTime() - deadline.getTime()) > 60000) {
+          const updated = { ...existing, deadline }
+          await saveTask(updated)
+          setTasks(prev => prev.map(t => t.id === existing.id ? updated : t))
         }
         return
       }
-      setTasks(prev => [{
+      const task: Task = {
         id: Date.now().toString(), title: getTaxTitle(month), deadline, completed: false,
         category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId, createdAt: new Date(),
         links: globalDefaultTaxLinks,
-      }, ...prev])
+      }
+      await saveTask(task)
+      setTasks(prev => prev.some(t => t.id === task.id) ? prev : [task, ...prev])
     }).catch(() => {})
 
     // 年度大征期专项节点（独立并行）
     const annualNodes = getAnnualTaxNodes(year, month)
     for (const node of annualNodes) {
       const nodeKey = node.uniqueKey
-      Promise.all([findTaskByTaxId(nodeKey), isTaxTaskDeleted(nodeKey)]).then(([existing, deleted]) => {
+      Promise.all([findTaskByTaxId(nodeKey), isTaxTaskDeleted(nodeKey)]).then(async ([existing, deleted]) => {
         if (existing || deleted) return
         const dl = getAnnualTaxDeadline(year, month, node)
-        setTasks(prev => [{
+        const task: Task = {
           id: Date.now().toString() + Math.random().toString(36).slice(2, 7),
           title: node.title, deadline: dl, completed: false,
           category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId: nodeKey, createdAt: new Date(),
           links: globalDefaultTaxLinks,
-        }, ...prev])
+        }
+        await saveTask(task)
+        setTasks(prev => prev.some(t => t.id === task.id) ? prev : [task, ...prev])
       }).catch(() => {})
     }
   }, [dbLoaded, taxAutoReminder])
 
-  // [沙盒测试] 强制生成5月税务任务
-  useEffect(() => {
-    if (!dbLoaded) return
-    const year = 2026; const month = 5
-    getTaxDeadline(year, month).then(deadline => {
-      const taxId = getTaxId(year, month)
-      setTasks(prev => {
-        if (prev.some(t => t.taxId === taxId)) return prev
-        return [{ id: "sandbox-m5-" + Date.now(), title: getTaxTitle(month), deadline, completed: false,
-          category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId, createdAt: new Date(),
-          links: globalDefaultTaxLinks }, ...prev]
-      })
-      getAnnualTaxNodes(year, month).forEach(node => {
-        setTasks(prev => {
-          if (prev.some(t => t.taxId === node.uniqueKey)) return prev
-          return [{ id: "sandbox-a5-" + Date.now() + Math.random().toString(36).slice(2,5),
-            title: node.title, deadline: getAnnualTaxDeadline(year, month, node), completed: false,
-            category: "work", isImportant: true, isUrgent: true, isTaxTask: true, taxId: node.uniqueKey,
-            createdAt: new Date(), links: globalDefaultTaxLinks }, ...prev]
-        })
-      })
-    })
-  }, [dbLoaded, globalDefaultTaxLinks])
-
   // 从数据库加载
   useEffect(() => {
-    loadTasks().then(data => {
-      if (data.length > 0) setTasks(data)
-      setDbLoaded(true)
-    }).catch((e) => {
-      console.error("DB load failed:", e)
-      setDbLoaded(true)
-    })
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      loadTasks().then(data => {
+        if (cancelled) return
+        setTasks(data)
+        setDbLoaded(true)
+      }).catch((e) => {
+        console.error("DB load failed:", e)
+        if (!cancelled) setDbLoaded(true)
+      })
+    }, 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [])
 
-  // 保存到数据库（立即保存，不延时）
+  // Other windows may create a task while this page is open.
   useEffect(() => {
-    if (!dbLoaded) return
-    saveAllTasks(tasks).catch((e) => console.error("DB save failed:", e))
-  }, [tasks, dbLoaded])
+    const unlisten = listen("tasks-changed", () => { loadTasks().then(setTasks).catch(console.error) })
+    return () => { unlisten.then(f => f()) }
+  }, [])
+  useEffect(() => {
+    const id = sessionStorage.getItem("view-todo-task")
+    if (!id) return
+    sessionStorage.removeItem("view-todo-task")
+    setHighlightedTaskId(id)
+  }, [])
+  useEffect(() => {
+    if (!highlightedTaskId || !tasks.some(task => task.id === highlightedTaskId)) return
+    const timer = window.setTimeout(() => document.getElementById(`task-${highlightedTaskId}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 120)
+    return () => window.clearTimeout(timer)
+  }, [highlightedTaskId, tasks])
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -493,16 +495,16 @@ export default function TaskManager() {
       if (timeFilter === "today") {
         const todayEnd = new Date()
         todayEnd.setHours(23, 59, 59, 999)
-        return t.deadline <= todayEnd
+        return t.id === highlightedTaskId || !t.deadline || t.deadline <= todayEnd
       }
-      return t.deadline <= timeRangeEnd || t.deadline < now
+      return t.id === highlightedTaskId || !t.deadline || t.deadline <= timeRangeEnd || t.deadline < now
     })
 
     if (isManualSort) {
       return filtered
     }
-    return [...filtered].sort((a, b) => a.deadline.getTime() - b.deadline.getTime())
-  }, [tasks, isManualSort, timeFilter, getTimeRangeEnd])
+    return [...filtered].sort((a, b) => (a.deadline?.getTime() ?? Infinity) - (b.deadline?.getTime() ?? Infinity))
+  }, [tasks, isManualSort, timeFilter, getTimeRangeEnd, highlightedTaskId])
 
   // 四象限分组
   const quadrantGroups = useMemo(() => {
@@ -518,29 +520,30 @@ export default function TaskManager() {
   const completedTasks = tasks.filter((t) => t.completed)
 
   const handleToggle = useCallback((id: string) => {
-    setTasks((prev) =>
-      prev.map((t) => (t.id === id ? { ...t, completed: !t.completed } : t))
-    )
-  }, [])
+    const task = tasks.find(t => t.id === id)
+    if (!task) return
+    const updated = { ...task, completed: !task.completed }
+    setTasks(prev => prev.map(t => t.id === id ? updated : t))
+    saveTask(updated).catch(console.error)
+  }, [tasks])
 
   const handleUpdate = useCallback((id: string, updates: Partial<Task>) => {
-    setTasks((prev) =>
-      prev.map((t) => (t.id === id ? { ...t, ...updates } : t))
-    )
-  }, [])
+    const task = tasks.find(t => t.id === id)
+    if (!task) return
+    const updated = { ...task, ...updates }
+    setTasks(prev => prev.map(t => t.id === id ? updated : t))
+    saveTask(updated).catch(console.error)
+  }, [tasks])
 
   const handlePostpone = useCallback((id: string, hours: number) => {
-    setTasks((prev) =>
-      prev.map((t) => {
-        if (t.id === id) {
-          const newDeadline = new Date(t.deadline)
-          newDeadline.setHours(newDeadline.getHours() + hours)
-          return { ...t, deadline: newDeadline }
-        }
-        return t
-      })
-    )
-  }, [])
+    const task = tasks.find(t => t.id === id)
+    if (!task) return
+    const newDeadline = task.deadline ? new Date(task.deadline) : new Date()
+    newDeadline.setHours(newDeadline.getHours() + hours)
+    const updated = { ...task, deadline: newDeadline, deadlineDateOnly: false }
+    setTasks(prev => prev.map(t => t.id === id ? updated : t))
+    saveTask(updated).catch(console.error)
+  }, [tasks])
 
   const handleDelete = useCallback((id: string) => {
     const task = tasks.find(t => t.id === id)
@@ -551,6 +554,14 @@ export default function TaskManager() {
     deleteTaskFromDb(id).catch(() => {})
   }, [tasks])
 
+  const handleDeleteCompleted = useCallback(async (ids: string[]) => {
+    try {
+      await deleteCompletedTasksFromDb(ids)
+    } finally {
+      setTasks(await loadTasks())
+    }
+  }, [])
+
   const handleAddTask = useCallback((newTask: Omit<Task, "id" | "completed">) => {
     const task: Task = {
       ...newTask,
@@ -558,6 +569,7 @@ export default function TaskManager() {
       completed: false,
     }
     setTasks((prev) => [task, ...prev])
+    saveTask(task).catch(console.error)
   }, [])
 
   const handleQuickAdd = useCallback(() => {
@@ -588,6 +600,7 @@ export default function TaskManager() {
       createdAt: new Date(),
     }
     setTasks((prev) => [task, ...prev])
+    saveTask(task).catch(console.error)
     textarea.value = ""
     textarea.style.height = 'auto'
 
@@ -638,11 +651,10 @@ export default function TaskManager() {
     setIsManualSort((prev) => !prev)
   }
 
-  // 键盘快捷键 + 应用启动时自动聚焦
+  useEffect(() => { quickInputRef.current?.focus() }, [])
+
+  // 保持快捷键使用当前任务状态，删除时同步写入数据库。
   useEffect(() => {
-    // 应用启动时自动聚焦输入框
-    quickInputRef.current?.focus()
-    
     const handleKeyDown = (e: KeyboardEvent) => {
       // Ctrl+N 聚焦输入框
       if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
@@ -659,8 +671,8 @@ export default function TaskManager() {
         return
       }
       
-      // 如果正在输入框中输入，不处理其他快捷键
-      if (document.activeElement === quickInputRef.current) {
+      // 输入区和弹窗中的按键不应触发任务操作。
+      if ((e.target as HTMLElement)?.closest('input, textarea, [contenteditable="true"], [role="dialog"], [role="alertdialog"]')) {
         return
       }
       
@@ -692,7 +704,7 @@ export default function TaskManager() {
       // Delete 删除选中任务
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTaskId) {
         e.preventDefault()
-        setTasks(prev => prev.filter(t => t.id !== selectedTaskId))
+        handleDelete(selectedTaskId)
         const currentIndex = sortedTasks.findIndex(t => t.id === selectedTaskId)
         setSelectedTaskId(sortedTasks[currentIndex + 1]?.id || sortedTasks[currentIndex - 1]?.id || null)
         return
@@ -707,7 +719,7 @@ export default function TaskManager() {
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [])
+  }, [selectedTaskId, sortedTasks, handleToggle, handleDelete])
 
   return (
     <div className="space-y-6">
@@ -820,11 +832,14 @@ export default function TaskManager() {
               <div className="space-y-2.5" ref={taskListRef}>
                 <AnimatePresence mode="popLayout">
                   {sortedTasks.length > 0 ? (
-                    sortedTasks.map(task => (
-                      <TaskCard key={task.id} task={task} onToggle={handleToggle} onUpdate={handleUpdate}
+                    sortedTasks.map((task, index) => (
+                      <div key={task.id}>
+                      {!task.deadline && (index === 0 || sortedTasks[index - 1].deadline) && <div className="px-1 pt-3 pb-1 text-[11px] text-muted-foreground">未设期限</div>}
+                      <TaskCard task={task} onToggle={handleToggle} onUpdate={handleUpdate}
                         onPostpone={handlePostpone} isDragging={draggedId === task.id}
                         isOver={overId === task.id} isHighlighted={highlightedTaskId === task.id}
                         isSelected={selectedTaskId === task.id} onDelete={handleDelete} />
+                      </div>
                     ))
                   ) : (
                     <div className="rounded-xl border border-border/50 bg-card/50 p-8 text-center backdrop-blur-sm">
@@ -892,7 +907,7 @@ export default function TaskManager() {
       </div>
 
       {/* 已完成任务折叠区 */}
-      <CompletedTasks tasks={completedTasks} onToggle={handleToggle} />
+      <CompletedTasks tasks={completedTasks} onToggle={handleToggle} onDelete={handleDeleteCompleted} />
 
       {/* 任务统计信息 */}
       <div className="text-center text-xs text-muted-foreground/50 pt-2">
@@ -902,11 +917,11 @@ export default function TaskManager() {
             if (timeFilter === "today") {
               const todayEnd = new Date()
               todayEnd.setHours(23, 59, 59, 999)
-              return t.deadline <= todayEnd
+              return !t.deadline || t.deadline <= todayEnd
             }
             const timeRangeEnd = getTimeRangeEnd(timeFilter)
             const now = new Date()
-            return t.deadline <= timeRangeEnd || t.deadline < now
+            return !t.deadline || t.deadline <= timeRangeEnd || t.deadline < now
           })
           const pending = filtered.length
           const completed = filteredCompleted.length

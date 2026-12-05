@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>财务小秘书 — 系统架构图</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #f5f5f5;
+    --paper-2: #ececec;
+    --ink: #2d3142;
+    --muted: #4f5d75;
+    --soft: #7a8399;
+    --rule: rgba(45,49,66,0.12);
+    --accent: #eb6c36;
+    --accent-tint: rgba(235,108,54,0.08);
+    --link: #2e5aa8;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--paper);
+    font-family: 'Geist', sans-serif;
+    color: var(--ink);
+    padding: 40px 48px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .eyebrow {
+    font-family: 'Geist Mono', monospace;
+    font-size: 11px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--soft);
+    margin-bottom: 12px;
+  }
+  h1 {
+    font-family: 'Instrument Serif', serif;
+    font-size: 32px;
+    font-weight: 400;
+    letter-spacing: -0.01em;
+    margin-bottom: 8px;
+  }
+  .subtitle {
+    font-size: 14px;
+    color: var(--muted);
+    margin-bottom: 32px;
+  }
+  .diagram {
+    width: 100%;
+    max-width: 960px;
+  }
+  .colophon {
+    margin-top: 24px;
+    padding-top: 16px;
+    border-top: 1px solid var(--rule);
+    font-family: 'Geist Mono', monospace;
+    font-size: 11px;
+    color: var(--soft);
+    letter-spacing: 0.04em;
+  }
+</style>
+</head>
+<body>
+
+  <div class="eyebrow">XIAOMISHU · SYSTEM ARCHITECTURE</div>
+  <h1>财务小秘书 — 系统架构</h1>
+  <div class="subtitle">Tauri 2 桌面应用 · React 前端 / Rust 核心 / SQLite 存储 · 三级对账引擎</div>
+
+  <div class="diagram">
+    <svg viewBox="0 0 960 660" width="100%" role="img" aria-labelledby="arch-title arch-desc">
+      <title id="arch-title">财务小秘书系统架构图</title>
+      <desc id="arch-desc">架构图展示 Tauri 桌面应用的三层结构：前端多窗口 UI、Rust 核心（对账引擎、AI 匹配引擎、原生钩子）、以及数据层（SQLite 数据库与外部 DeepSeek API）。</desc>
+
+      <defs>
+        <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+          <polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/>
+        </marker>
+        <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+          <polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/>
+        </marker>
+        <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+          <polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/>
+        </marker>
+      </defs>
+
+      <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+      <!-- ═══ 数据层区域 (先画，z-order 最低) ═══ -->
+      <rect x="40" y="452" width="880" height="148" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <rect x="52" y="456" width="52" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="78" y="465" fill="rgba(45,49,66,0.40)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">DATA</text>
+
+      <!-- ═══ 核心层区域 ═══ -->
+      <rect x="40" y="224" width="880" height="188" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <rect x="52" y="228" width="52" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="78" y="237" fill="rgba(45,49,66,0.40)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CORE</text>
+
+      <!-- ═══ 展示层区域 ═══ -->
+      <rect x="40" y="16" width="880" height="168" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <rect x="52" y="20" width="104" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="104" y="29" fill="rgba(45,49,66,0.40)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">PRESENTATION</text>
+
+      <!-- ═══════════════════════ 连线 (先于节点绘制) ═══════════════════════ -->
+
+      <!-- 1. 多窗口UI → 对账引擎 (IPC 调用) -->
+      <path d="M 400 128 V 188 Q 400 196 392 196 H 228 Q 220 196 220 204 V 256" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <rect x="290" y="176" width="40" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="310" y="185" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">IPC</text>
+
+      <!-- 2. 多窗口UI → AI匹配引擎 (IPC 调用, 垂直对齐) -->
+      <path d="M 480 128 V 256" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <rect x="432" y="180" width="40" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="452" y="189" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">IPC</text>
+
+      <!-- 3. 原生钩子 → 多窗口UI (事件推送, 向上) -->
+      <path d="M 740 264 V 96 H 608" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+      <rect x="664" y="168" width="64" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="696" y="177" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">EVENT</text>
+
+      <!-- 4. 对账引擎 → AI匹配引擎 (未匹配项, 水平向右) -->
+      <path d="M 320 300 H 372" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <rect x="328" y="280" width="68" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="362" y="289" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">REMAIN</text>
+
+      <!-- 5. 对账引擎 → SQLite (读写) -->
+      <path d="M 220 336 V 424 Q 220 432 228 432 H 272 Q 280 432 280 440 V 484" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <rect x="222" y="412" width="48" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="246" y="421" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">READ</text>
+
+      <!-- 6. AI匹配引擎 → DeepSeek API (HTTP) -->
+      <path d="M 540 336 V 424 Q 540 432 548 432 H 612 Q 620 432 620 440 V 484" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+      <rect x="552" y="412" width="48" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="576" y="421" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HTTP</text>
+
+      <!-- 7. AI匹配引擎 → SQLite (知识库) -->
+      <path d="M 420 336 V 424 Q 420 432 412 432 H 348 Q 340 432 340 440 V 484" fill="none" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+      <rect x="352" y="412" width="56" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="380" y="421" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">LEARN</text>
+
+      <!-- ═══════════════════════ 节点 ═══════════════════════ -->
+
+      <!-- 节点1: 多窗口 UI (focal) -->
+      <rect x="360" y="64" width="240" height="64" rx="6" fill="#f5f5f5"/>
+      <rect x="360" y="64" width="240" height="64" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <rect x="368" y="72" width="24" height="12" rx="2" fill="transparent" stroke="rgba(235,108,54,0.40)" stroke-width="0.8"/>
+      <text x="380" y="81" fill="rgba(235,108,54,0.8)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">UI</text>
+      <text x="480" y="100" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">多窗口 UI</text>
+      <text x="480" y="116" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">5 webviews · React</text>
+
+      <!-- 节点2: 对账引擎 (backend) -->
+      <rect x="120" y="264" width="200" height="72" rx="6" fill="#f5f5f5"/>
+      <rect x="120" y="264" width="200" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="128" y="272" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+      <text x="144" y="281" fill="rgba(45,49,66,0.8)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RUST</text>
+      <text x="220" y="300" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">对账引擎</text>
+      <text x="220" y="316" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">灵犀·发票·税务</text>
+
+      <!-- 节点3: AI匹配引擎 (backend) -->
+      <rect x="380" y="264" width="200" height="72" rx="6" fill="#f5f5f5"/>
+      <rect x="380" y="264" width="200" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="388" y="272" width="24" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+      <text x="400" y="281" fill="rgba(45,49,66,0.8)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">AI</text>
+      <text x="480" y="300" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">AI 匹配引擎</text>
+      <text x="480" y="316" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">A1 · A2 · A3</text>
+
+      <!-- 节点4: 原生钩子 (optional/async) -->
+      <rect x="640" y="264" width="200" height="72" rx="6" fill="#f5f5f5"/>
+      <rect x="640" y="264" width="200" height="72" rx="6" fill="rgba(122,131,153,0.10)" stroke="#7a8399" stroke-width="1" stroke-dasharray="4,3"/>
+      <rect x="648" y="272" width="32" height="12" rx="2" fill="transparent" stroke="rgba(122,131,153,0.50)" stroke-width="0.8"/>
+      <text x="664" y="281" fill="rgba(122,131,153,0.8)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WIN</text>
+      <text x="740" y="300" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">原生钩子</text>
+      <text x="740" y="316" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">mouse·clip·focus</text>
+
+      <!-- 节点5: SQLite (store) -->
+      <rect x="180" y="492" width="200" height="64" rx="6" fill="#f5f5f5"/>
+      <rect x="180" y="492" width="200" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="188" y="500" width="24" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.40)" stroke-width="0.8"/>
+      <text x="200" y="509" fill="rgba(79,93,117,0.8)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DB</text>
+      <text x="280" y="528" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">SQLite</text>
+      <text x="280" y="544" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">3 库</text>
+
+      <!-- 节点6: DeepSeek (external) -->
+      <rect x="520" y="492" width="200" height="64" rx="6" fill="#f5f5f5"/>
+      <rect x="520" y="492" width="200" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <rect x="528" y="500" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.30)" stroke-width="0.8"/>
+      <text x="544" y="509" fill="rgba(45,49,66,0.6)" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+      <text x="620" y="528" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">DeepSeek API</text>
+      <text x="620" y="544" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">llm</text>
+
+      <!-- ═══ 图例 (底部横向) ═══ -->
+      <line x1="40" y1="620" x2="920" y2="620" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="640" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+      <line x1="140" y1="636" x2="176" y2="636" stroke="#4f5d75" stroke-width="1.2"/>
+      <text x="184" y="639" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace">调用</text>
+      <line x1="240" y1="636" x2="276" y2="636" stroke="#2e5aa8" stroke-width="1.2"/>
+      <text x="284" y="639" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace">HTTP</text>
+      <line x1="356" y1="636" x2="392" y2="636" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="400" y="639" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace">异步/事件</text>
+      <rect x="520" y="630" width="12" height="12" rx="2" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1"/>
+      <text x="540" y="639" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace">焦点模块</text>
+
+    </svg>
+  </div>
+
+  <div class="colophon">财务小秘书 · Tauri 2 · 默认编辑部皮肤 — white-smoke / atomic-tangerine</div>
+
+</body>
+</html>

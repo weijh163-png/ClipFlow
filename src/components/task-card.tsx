@@ -46,7 +46,9 @@ export interface Task {
   id: string
   title: string
   description?: string
-  deadline: Date
+  deadline: Date | null
+  deadlineDateOnly?: boolean
+  sourceKey?: string
   completed: boolean
   category: "work" | "life" | "study" | "general"
   isImportant?: boolean
@@ -94,13 +96,16 @@ function getQuadrantColor(task: Task): string {
   return "bg-muted-foreground/40"
 }
 
-function getTimeRemaining(deadline: Date): {
+function getTimeRemaining(deadline: Date | null): {
+  hours: number
+  minutes: number
   text: string
   preciseText: string
   displayText: string
   status: "overdue" | "urgent" | "temporary" | "normal"
   progress: number
 } {
+  if (!deadline) return { hours: 0, minutes: 0, text: "", preciseText: "未设期限", displayText: "未设期限", status: "normal", progress: 0 }
   const now = new Date()
   const diff = deadline.getTime() - now.getTime()
   const hours = Math.floor(diff / (1000 * 60 * 60))
@@ -209,7 +214,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
   const handleDeadlineChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const newDeadline = new Date(e.target.value)
     if (!isNaN(newDeadline.getTime())) {
-      onUpdate(task.id, { deadline: newDeadline })
+      onUpdate(task.id, { deadline: newDeadline, deadlineDateOnly: false })
     }
     setIsEditingDeadline(false)
   }
@@ -291,9 +296,10 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
       {!compact && <Popover open={isEditingDeadline} onOpenChange={setIsEditingDeadline}>
         <PopoverTrigger asChild><button onClick={(e) => e.stopPropagation()} className={cn("flex items-center gap-0.5 text-[10px] transition-colors shrink-0",
           task.completed ? "text-muted-foreground/50" : timeInfo.status === "overdue" ? "text-destructive font-medium" : timeInfo.status === "urgent" ? "text-destructive font-medium" : timeInfo.status === "temporary" ? "text-orange-500" : "text-muted-foreground/60 hover:text-foreground")}>
-          <AlarmClock className="h-2.5 w-2.5" /><span className="truncate max-w-[120px]">{timeInfo.displayText}</span></button></PopoverTrigger>
+          <AlarmClock className="h-2.5 w-2.5" /><span className="truncate max-w-[120px]">{task.deadlineDateOnly && task.deadline ? `${task.deadline.toLocaleDateString("zh-CN")}（全天）` : timeInfo.displayText}</span></button></PopoverTrigger>
         <PopoverContent className="w-72 p-4 bg-popover/95 backdrop-blur-xl" align="end" onClick={(e) => e.stopPropagation()}><div className="space-y-3"><p className="text-sm font-medium text-foreground">调整时间</p>
-          <Input type="datetime-local" defaultValue={formatDateTimeLocal(task.deadline)} onChange={handleDeadlineChange} className="text-sm" />
+          <Input type="datetime-local" defaultValue={task.deadline ? formatDateTimeLocal(task.deadline) : ""} onChange={handleDeadlineChange} className="text-sm" />
+          {task.deadline && <Button size="sm" variant="ghost" onClick={() => { onUpdate(task.id, { deadline: null }); setIsEditingDeadline(false) }}>清除期限</Button>}
           {!task.completed && (<div className="grid grid-cols-3 gap-2">
             <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 0.5); setIsEditingDeadline(false) }}>+30分钟</Button>
             <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { onPostpone(task.id, 1); setIsEditingDeadline(false) }}>+1小时</Button>
@@ -497,7 +503,7 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
             <Select value={task.repeat?.enabled ? task.repeat.type : "none"}
               onValueChange={(value) => {
                 if (value === "none") { onUpdate(task.id, { repeat: undefined, reminder: undefined }) }
-                else { const d = new Date(task.deadline); d.setHours(9, 0, 0, 0); onUpdate(task.id, { repeat: { enabled: true, type: value as Task["repeat"]["type"] }, reminder: { enabled: true, time: d } }) }
+                else { const d = new Date(task.deadline ?? Date.now()); d.setHours(9, 0, 0, 0); onUpdate(task.id, { repeat: { enabled: true, type: value as NonNullable<Task["repeat"]>["type"] }, reminder: { enabled: true, time: d } }) }
               }}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
@@ -517,12 +523,12 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
               </Label>
               {task.repeat.type === "daily" && (
                 <Input type="time" defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
-                  onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
+                  onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline || Date.now()); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
               )}
               {task.repeat.type === "weekly" && (
                 <div className="flex gap-2">
                   <Select value={task.reminder?.time ? String(task.reminder.time.getDay()) : "1"}
-                    onValueChange={(v) => { const day = parseInt(v); const t = new Date(task.reminder?.time || task.deadline); const diff = day - t.getDay(); t.setDate(t.getDate() + diff); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }}>
+                    onValueChange={(v) => { const day = parseInt(v); const t = new Date(task.reminder?.time || task.deadline || Date.now()); const diff = day - t.getDay(); t.setDate(t.getDate() + diff); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }}>
                     <SelectTrigger className="w-24"><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="0">周日</SelectItem><SelectItem value="1">周一</SelectItem><SelectItem value="2">周二</SelectItem>
@@ -530,26 +536,26 @@ export function TaskCard({ task, onToggle, onUpdate, onPostpone, onDelete, isDra
                     </SelectContent>
                   </Select>
                   <Input type="time" className="flex-1" defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
-                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
+                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline || Date.now()); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
                 </div>
               )}
               {task.repeat.type === "monthly" && (
                 <div className="flex gap-2">
                   <Select value={task.reminder?.time ? String(task.reminder.time.getDate()) : "1"}
-                    onValueChange={(v) => { const day = parseInt(v); const t = new Date(task.reminder?.time || task.deadline); t.setDate(Math.min(day, new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate())); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }}>
+                    onValueChange={(v) => { const day = parseInt(v); const t = new Date(task.reminder?.time || task.deadline || Date.now()); t.setDate(Math.min(day, new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate())); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }}>
                     <SelectTrigger className="w-20"><SelectValue /></SelectTrigger>
                     <SelectContent>{Array.from({ length: 31 }, (_, i) => (<SelectItem key={i + 1} value={String(i + 1)}>{i + 1}日</SelectItem>))}</SelectContent>
                   </Select>
                   <Input type="time" className="flex-1" defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
-                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
+                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline || Date.now()); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
                 </div>
               )}
               {task.repeat.type === "yearly" && (
                 <div className="flex gap-2">
                   <Input type="date" className="flex-1" defaultValue={task.reminder?.time ? task.reminder.time.toISOString().split("T")[0] : new Date().toISOString().split("T")[0]}
-                    onChange={(e) => { const t = new Date(e.target.value); const old = task.reminder?.time || task.deadline; t.setHours(old.getHours(), old.getMinutes(), 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
+                    onChange={(e) => { const t = new Date(e.target.value); const old = task.reminder?.time || task.deadline || new Date(); t.setHours(old.getHours(), old.getMinutes(), 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
                   <Input type="time" defaultValue={task.reminder?.time ? task.reminder.time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "09:00"}
-                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
+                    onChange={(e) => { const [h, m] = e.target.value.split(":").map(Number); const t = new Date(task.reminder?.time || task.deadline || Date.now()); t.setHours(h, m, 0, 0); onUpdate(task.id, { reminder: { enabled: true, time: t } }) }} />
                 </div>
               )}
             </div>
