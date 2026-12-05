@@ -1,45 +1,55 @@
-# Flux 🚀
+<p align="center">
+  <img src="src-tauri/icons/128x128.png" alt="财务小秘书图标" width="88">
+</p>
 
-> **A minimalist, lightning-fast, and beautiful clipboard manager built with Rust and Tauri.**
-> 一个基于 Rust 和 Tauri 构建的、极简、丝滑且高颜值的跨平台剪切板管理工具。
+<h1 align="center">财务小秘书 · ClipFlow</h1>
 
-[![GitHub license](https://img.shields.io/github/license/YOUR_USERNAME/flux)](LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/YOUR_USERNAME/flux)](https://github.com/YOUR_USERNAME/flux/stargazers)
-[![GitHub issues](https://img.shields.io/github/issues/YOUR_USERNAME/flux)](https://github.com/YOUR_USERNAME/flux/issues)
+<p align="center">面向财务和日常办公的 Windows 桌面工具</p>
 
----
+<p align="center">
+  <a href="#你可以用它做什么">看功能</a> ·
+  <a href="#开始使用">开始使用</a> ·
+  <a href="https://github.com/weijh163-png/ClipFlow/issues">反馈问题</a>
+</p>
 
-## ✨ 核心特性
+月末对账时，想尽快找出银行流水和企业日记账里还差哪几笔？核对发票时，想把剩余差异留成一张能逐条复核的表？财务小秘书把这些工作放进一个桌面应用，也能找回刚才复制的内容、贴桌面便签和批量打印凭证。
 
-*   **极致轻量**：基于 Rust 后端与 Tauri 框架，启动极快，内存占用几乎可忽略。
-*   **现代 UI 设计**：采用极简主义美学，完美支持深色模式与毛玻璃特效，专注内容本身。
-*   **隐私优先**：所有历史记录均本地存储，绝不触碰任何网络连接，保护你的复制数据。
-*   **智能分类**：自动识别文本、图片、代码片段，并进行可视化排列。
-*   **键盘驱动**：支持全局热键唤出，支持快捷键直接粘贴，让手指离开鼠标完成工作。
-*   **跨平台**：完美适配 Windows, macOS, Linux。
+## 你可以用它做什么
 
-## 📸 预览
+| 你的工作 | ClipFlow 怎么帮你 |
+| --- | --- |
+| **核对银行流水和日记账** | 「灵犀对账」导入银行流水与企业日记账，自动匹配后可人工复核。未达账项可导出为左右双栏的 Excel 余额调节表，摘要保留收付款方和用途等业务信息。 |
+| **追查发票与账套差异** | 「发票对账」按收入金额或销项税核对发票与账套记录。未匹配明细可导出到 Excel，回看凭证号、发票号和来源行。 |
+| **重复使用刚复制的内容** | 通过全局快捷键打开剪贴板历史，找回之前复制的文本或图片。需要随时查看的内容可以放进桌面便签。 |
+| **整理和打印凭证附件** | 将多份文件加入批量打印队列，也可以在百宝箱打开截图与标注、批量创建文件夹等工具。 |
+| **梳理需要权衡的经营问题** | 「AI 决策委员会」让多个角色围绕同一议题讨论。你可以补充材料、追问，并回看发言和报告版本。 |
 
-*(在此处插入你的软件运行截图，建议一张主界面，一张设置页面)*
+### 从一份银行流水开始
 
-## 🚀 快速开始
+1. 在「百宝箱」打开「灵犀对账」，导入银行流水和企业日记账。
+2. 先看匹配结果，再逐笔复核未达账项。工商银行流水中的「交易日」和「交易时间」分列时，以「交易日」作为日期。
+3. 点击「导出 Excel」，得到左右并列的银行余额调节表。左侧列企业日记账未达账项，右侧列银行对账单未达账项，均按先收后付排列。
 
-### 安装
+## 开始使用
 
-你可以通过以下方式安装 Flux：
+- **已有 Windows 便携包**：完整解压后运行 `finance-assistant.exe`。
+- **查看公开版本**：前往 [GitHub Releases](https://github.com/weijh163-png/ClipFlow/releases)。发布页暂时没有安装包时，可按下方步骤从源码运行。
 
-*   **Windows**: 下载 `.msi` 或 `.exe` 安装包。
-*   **macOS**: 下载 `.dmg` 文件安装。
-*   **Linux**: 下载 `.deb` 或 `.AppImage` 文件。
+剪贴板历史保存在本机。使用已配置的云端 AI 功能时，提交给模型的内容会发送到所选服务，请按自己的数据使用要求选择功能和提供商。
 
-[👉 点击此处查看最新发布版本](https://github.com/YOUR_USERNAME/flux/releases)
+### 从源码运行
 
-## 🛠 开发指南
+Windows 开发环境需要 Node.js、Rust、MSVC C++ Build Tools 和 WebView2。安装方法见 [Tauri 环境准备](https://v2.tauri.app/start/prerequisites/)。
 
-如果你想参与贡献或自定义构建：
+```powershell
+git clone https://github.com/weijh163-png/ClipFlow.git
+cd ClipFlow
+npm ci
+npm run tauri dev
+```
 
-1. **环境准备**：确保已安装 [Rust](https://www.rust-lang.org/) 环境。
-2. **克隆项目**：
-```bash
-   git clone [https://github.com/YOUR_USERNAME/flux.git](https://github.com/YOUR_USERNAME/flux.git)
-   cd flux
+如需生成 Windows 安装包，运行 `npm run tauri build`。项目使用 Tauri、Rust、React 和 TypeScript。
+
+## 问题反馈
+
+遇到银行或账套格式识别问题时，请附上文件来源、表头和少量脱敏示例。遇到应用问题时，请写明 Windows 版本、操作步骤和具体提示。[提交 Issue](https://github.com/weijh163-png/ClipFlow/issues/new)
