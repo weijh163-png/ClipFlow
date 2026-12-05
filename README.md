@@ -2,53 +2,88 @@
   <img src="src-tauri/icons/128x128.png" alt="财务小秘书图标" width="88">
 </p>
 
-<h1 align="center">财务小秘书 · ClipFlow</h1>
+<h1 align="center">财务小秘书</h1>
 
-<p align="center">面向财务和日常办公的 Windows 桌面工具</p>
+<p align="center"><strong>为财务人员打造的 Windows 效率工具</strong></p>
 
 <p align="center">
-  <a href="#你可以用它做什么">看功能</a> ·
-  <a href="#开始使用">开始使用</a> ·
-  <a href="https://github.com/weijh163-png/ClipFlow/issues">反馈问题</a>
+  <a href="https://github.com/weijh163-png/ClipFlow/releases/latest"><strong>下载 Windows 版</strong></a> ·
+  <a href="#银行对账">看银行对账</a> ·
+  <a href="#发票对账">看发票对账</a> ·
+  <a href="#日常办公">看日常办公</a>
 </p>
 
-月末对账时，想尽快找出银行流水和企业日记账里还差哪几笔？核对发票时，想把剩余差异留成一张能逐条复核的表？财务小秘书把这些工作放进一个桌面应用，也能找回刚才复制的内容、贴桌面便签和批量打印凭证。
+月底要核银行流水、查票账差异，还要催回单、整理打印资料。财务小秘书把这些工作放在一个桌面应用里。自动匹配后，直接从未达账项和剩余差异查起，复核时能看到凭证号、发票号和来源行。
 
-## 你可以用它做什么
+以下是软件实际界面，交易、任务和消息均为演示数据。
 
-| 你的工作 | ClipFlow 怎么帮你 |
-| --- | --- |
-| **核对银行流水和日记账** | 「灵犀对账」导入银行流水与企业日记账，自动匹配后可人工复核。未达账项可导出为左右双栏的 Excel 余额调节表，摘要保留收付款方和用途等业务信息。 |
-| **追查发票与账套差异** | 「发票对账」按收入金额或销项税核对发票与账套记录。未匹配明细可导出到 Excel，回看凭证号、发票号和来源行。 |
-| **重复使用刚复制的内容** | 通过全局快捷键打开剪贴板历史，找回之前复制的文本或图片。需要随时查看的内容可以放进桌面便签。 |
-| **整理和打印凭证附件** | 将多份文件加入批量打印队列，也可以在百宝箱打开截图与标注、批量创建文件夹等工具。 |
-| **梳理需要权衡的经营问题** | 「AI 决策委员会」让多个角色围绕同一议题讨论。你可以补充材料、追问，并回看发言和报告版本。 |
+## 银行对账
 
-### 从一份银行流水开始
+**导入银行流水和企业日记账，自动匹配后，按四类未达账项逐笔复核。**
 
-1. 在「百宝箱」打开「灵犀对账」，导入银行流水和企业日记账。
-2. 先看匹配结果，再逐笔复核未达账项。工商银行流水中的「交易日」和「交易时间」分列时，以「交易日」作为日期。
-3. 点击「导出 Excel」，得到左右并列的银行余额调节表。左侧列企业日记账未达账项，右侧列银行对账单未达账项，均按先收后付排列。
+![灵犀对账界面，显示匹配结果、四类未达账项和 Excel 导出入口](docs/images/clipflow/bank.png)
+
+在「百宝箱 → 灵犀对账」导入两份文件。软件支持识别工商银行分列的「交易日」和「交易时间」。复核后可导出 Excel 余额调节表，账面与银行两侧并列，摘要保留收付款方及有业务含义的备注。
+
+## 发票对账
+
+**一眼看出哪张票还没对到账、哪张凭证还没对应发票。**
+
+![发票金额核对界面，左右分列账有票未对应和票有账未对应的记录](docs/images/clipflow/invoice.png)
+
+按收入金额或销项税核对发票与账套。同凭证明细可组合核对，剩余差异按账套和发票两侧展示。点「原行」回看凭证号、发票号和来源行，也可以导出剩余明细交给同事复核。
+
+**AI 辅助对账**可在本地匹配后按需开启，辅助复核剩余明细和匹配建议。可以先核对建议依据，再决定如何处理。启用云端功能时，相关字段会发送给所配置的 AI 服务。
+
+## 批量打印
+
+把记账凭证、调节表和报销附件加入同一个打印队列，为各文件设置页码范围和份数，再集中提交。
+
+![批量打印窗口，凭证、调节表与报销附件在同一队列](docs/images/clipflow/print.png)
+
+## 日常办公
+
+<table>
+  <tr>
+    <th width="33%">剪贴板快捷窗口</th>
+    <th width="33%">待办任务</th>
+    <th width="33%">AI 快捷回复</th>
+  </tr>
+  <tr>
+    <td valign="top"><img src="docs/images/clipflow/clipboard.png" alt="搜索剪贴板历史，记录旁可创建待办或回复对方"></td>
+    <td valign="top"><img src="docs/images/clipflow/tasks.png" alt="待办窗口按今日、本周和本月查看财务任务"></td>
+    <td valign="top"><img src="docs/images/clipflow/reply.png" alt="AI 快捷回复按沟通对象和立场生成不同语气的草稿"></td>
+  </tr>
+  <tr>
+    <td valign="top">默认用 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> 唤出窗口，按关键词找回复制过的内容。收到催票或补资料通知时，可以直接从剪贴板创建待办。</td>
+    <td valign="top">把催票、补回单和月结复核排进今日、本周或本月，设好截止时间和提醒，处理完逐条勾选。</td>
+    <td valign="top">从剪贴板记录打开「回复对方」，按同事、供应商或客户选择语气，审阅后复制草稿。</td>
+  </tr>
+</table>
+
+### AI 决策委员会
+
+遇到回款安排、供应商选择或预算取舍等需要权衡的问题，可以让多个角色围绕同一议题讨论。你可以补充材料、追问争议点，再回看专家发言、证据状态和报告版本。
 
 ## 开始使用
 
-- **已有 Windows 便携包**：完整解压后运行 `finance-assistant.exe`。
-- **查看公开版本**：前往 [GitHub Releases](https://github.com/weijh163-png/ClipFlow/releases)。发布页暂时没有安装包时，可按下方步骤从源码运行。
+- **Windows x64 安装版**：在 [最新公开版本](https://github.com/weijh163-png/ClipFlow/releases/latest) 中下载 <code>setup.exe</code> 安装程序。
+- **Windows x64 便携版**：从同一发布页下载 <code>portable.zip</code>，完整解压后运行 <code>finance-assistant.exe</code>。
 
-剪贴板历史保存在本机。使用已配置的云端 AI 功能时，提交给模型的内容会发送到所选服务，请按自己的数据使用要求选择功能和提供商。
+剪贴板历史保存在本机。云端 AI 功能使用你配置的模型服务。
 
 ### 从源码运行
 
 Windows 开发环境需要 Node.js、Rust、MSVC C++ Build Tools 和 WebView2。安装方法见 [Tauri 环境准备](https://v2.tauri.app/start/prerequisites/)。
 
-```powershell
+~~~powershell
 git clone https://github.com/weijh163-png/ClipFlow.git
 cd ClipFlow
 npm ci
 npm run tauri dev
-```
+~~~
 
-如需生成 Windows 安装包，运行 `npm run tauri build`。项目使用 Tauri、Rust、React 和 TypeScript。
+如需生成 Windows 安装包，运行 <code>npm run tauri build</code>。项目使用 Tauri、Rust、React 和 TypeScript。
 
 ## 问题反馈
 
