@@ -392,6 +392,10 @@ export default function MainApp() {
                       <span className="flex items-center gap-1.5 text-xs"><ReceiptText className="h-3 w-3 text-primary" />发票对账</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
+                    <button onClick={() => invoke("stock_open").catch(console.error)} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
+                      <span className="flex items-center gap-1.5 text-xs"><Sparkles className="h-3 w-3 text-primary" />AI 股票研判</span>
+                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
+                    </button>
                     <div onClick={() => invoke("open_knowledge_graph").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
                       <span className="flex items-center gap-1.5 text-xs"><Sparkles className="h-3 w-3 text-primary" />语义知识库</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />

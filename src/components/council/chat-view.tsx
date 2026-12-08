@@ -4,6 +4,7 @@ import {
   MessageSquareReply, PanelRightClose, PanelRightOpen, Quote, Search, Send, Sparkles, UsersRound, X,
 } from "lucide-react"
 import { KIND_LABEL, ROLE_TONE, clock, type Bundle, type Message } from "./api"
+import { CouncilMessageBubble } from "./message-bubble"
 
 type DiscussionOptions = { replyToMessageId?: string; targetRoleId?: string }
 type Props = {
@@ -230,15 +231,13 @@ export function ChatView({ bundle, liveDrafts = {}, onSay, onRecheck, onStartDis
                     if (system) return <div id={`dc-message-${message.id}`} key={message.id} className={`cv-chat-event ${message.kind === "error" ? "is-error" : ""} ${highlightedId === message.id ? "is-highlighted" : ""}`}>
                       <span>{KIND_LABEL[message.kind] || "系统"}</span><p>{content}</p><time>{clock(message.created_at)}</time>
                     </div>
-                    return <article id={`dc-message-${message.id}`} key={message.id} className={`cv-chat-message ${user ? "is-user" : ""} ${message.kind === "error" ? "is-error" : ""} ${highlightedId === message.id ? "is-highlighted" : ""}`}>
-                      <span className={`cv-chat-avatar ${ROLE_TONE[message.role_id || "system"] || "bg-stone-500"}`} aria-hidden="true">{(message.role_name || "专").slice(0, 1)}</span>
-                      <div className="cv-chat-bubble">
+                    return <CouncilMessageBubble id={`dc-message-${message.id}`} key={message.id} speaker={message.role_name || "专家"} tone={ROLE_TONE[message.role_id || "system"]} className={`${user ? "is-user" : ""} ${message.kind === "error" ? "is-error" : ""} ${highlightedId === message.id ? "is-highlighted" : ""}`}>
                         <div className="cv-chat-speaker"><strong>{message.role_name || "专家"}</strong><span>{KIND_LABEL[message.kind] || message.kind}</span>
-                          {meta.selection_reason && <span title={String(meta.selection_reason)}>选人依据：{String(meta.selection_reason).slice(0, 26)}</span>}
-                          {meta.handling_status && <span className={`is-status is-${String(meta.handling_status).toLowerCase()}`}>{HANDLING_STATUS[String(meta.handling_status)] || String(meta.handling_status)}</span>}
-                          {meta.discussion_turn && <span>本轮第 {String(meta.discussion_turn)} 位</span>}
-                          {meta.plan_key && <span>{planLabels.get(String(meta.plan_key)) || String(meta.plan_key)}</span>}
-                          {meta.verdict && <span>{VERDICT_TEXT[String(meta.verdict)] || String(meta.verdict)}</span>}
+                          {Boolean(meta.selection_reason) && <span title={String(meta.selection_reason)}>选人依据：{String(meta.selection_reason).slice(0, 26)}</span>}
+                          {Boolean(meta.handling_status) && <span className={`is-status is-${String(meta.handling_status).toLowerCase()}`}>{HANDLING_STATUS[String(meta.handling_status)] || String(meta.handling_status)}</span>}
+                          {Boolean(meta.discussion_turn) && <span>本轮第 {String(meta.discussion_turn)} 位</span>}
+                          {Boolean(meta.plan_key) && <span>{planLabels.get(String(meta.plan_key)) || String(meta.plan_key)}</span>}
+                          {Boolean(meta.verdict) && <span>{VERDICT_TEXT[String(meta.verdict)] || String(meta.verdict)}</span>}
                           <time>{clock(message.created_at)}</time>
                         </div>
                         {quoted && <button className="cv-chat-quote" onClick={() => scrollToMessage(quoted.id)} title="跳到被回应的原话"><Quote size={13} /><span><b>{quoted.role_name || "原发言"}</b>{shownText(quoted).slice(0, 150)}</span></button>}
@@ -248,8 +247,7 @@ export function ChatView({ bundle, liveDrafts = {}, onSay, onRecheck, onStartDis
                           {!user && message.role_id && <button onClick={() => replyTo(message, true)}><MessageSquareReply size={12} /> 追问这位专家</button>}
                           {message.model && <span title={message.model}>模型：{message.model}</span>}
                         </div>
-                      </div>
-                    </article>
+                    </CouncilMessageBubble>
                   })}
                 </section>
               ))}

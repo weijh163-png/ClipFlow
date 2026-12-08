@@ -413,7 +413,7 @@ pub fn transient_error(error:&str)->bool {
 pub fn routed_model(response:&Value)->&str {response["routed_model"].as_str().or_else(||response["model"].as_str()).unwrap_or("")}
 fn cooling(config:&AIConfig,model:&str)->bool {cooldowns().lock().ok().and_then(|c|c.get(&(account(config),model.into())).copied()).is_some_and(|until|until>Instant::now())}
 
-fn client(config:&AIConfig)->Result<reqwest::Client,String>{
+pub(crate) fn client(config:&AIConfig)->Result<reqwest::Client,String>{
     let builder=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     #[cfg(test)] if config.provider=="mock" {return builder.no_proxy().build().map_err(|_|"无法初始化测试连接".into());}
     // 测试构建下 L2 资格测试指向本机 mock 服务，必须绕过系统代理，否则请求会被代理截走。

@@ -41,6 +41,7 @@ mod knowledge_graph;
 mod batch_print;
 mod light_screenshot;
 pub mod decision_council;
+mod stock_research;
 use reconciliation::run_recon;
 use focus_guard::{register_clipboard_popup_hwnd, register_radial_hwnd, show_clipboard_popup_window};
 
@@ -1271,6 +1272,20 @@ pub fn run() {
             open_ai_news, ai_news_open_link, ai_news::ai_news_cached, ai_news::ai_news_refresh,
             // AI 决策委员会（独立模块，只新增命令，不改动既有 AI 路由）
             decision_council::dc_open,
+            stock_research::stock_open,
+            stock_research::stock_status,
+            stock_research::stock_check_models,
+            stock_research::stock_test_models,
+            stock_research::stock_install,
+            stock_research::stock_remove,
+            stock_research::stock_run,
+            stock_research::stock_intraday_refresh,
+            stock_research::stock_screen,
+            stock_research::stock_market_screen,
+            stock_research::stock_screen_export,
+            stock_research::stock_cancel,
+            stock_research::stock_history,
+            stock_research::stock_archive_size,
             decision_council::dc_model_status,
             decision_council::dc_set_preference,
             decision_council::dc_get_preferences,
@@ -1847,6 +1862,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "stock-research" && matches!(event, tauri::WindowEvent::Destroyed) {
+                stock_research::cancel();
+            }
             if window.label() == "main" {
                 let edge_state = window
                     .app_handle()
@@ -1868,8 +1886,13 @@ pub fn run() {
                 }
             }
         })
-        .run(context)
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                stock_research::cancel();
+            }
+        });
 }
 
 fn image_to_data_url(img: &arboard::ImageData) -> Option<String> {
