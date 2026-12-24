@@ -40,31 +40,54 @@ type Analysis = {
   drawdown120: number | null; drawdown250: number | null
   pricePercentile: { below: number; samples: number; through: string | null }
   finalState: string; signals: Signal[]; trades: Trade[]; dataNotes: string[]; valuation: Valuation; notices: NoticesInfo
+  deepResearch?: DeepResearch | null; formalBuy?: FormalBuy; industry?: string | null
+  valuationPolicy?: { metric: string; label: string; category: string; reason: string }
+  signalOdds?: { id: string; confirmDate: string; signalPrice: number; netAtSignal: number | null; ceilingFor1_2?: number; reaches1_2?: boolean; note: string }[]
+}
+type FormalBuy = {
+  hasSignal: boolean; active: boolean; kind: string; confirmed: string; ageBars: number
+  stop: number | null; ceiling: number | null; target: number | null; net: number | null; close: number | null
+  status: string; reason: string
+}
+type DeepResearch = {
+  code: string; markdown: string; model?: string; provider?: string; generatedAt?: string
+  docCount?: number; noticeComplete?: boolean; noticeCounts?: { major: number; watch: number }
+  documents?: { date: string; title: string; level: string; art: string; link: string; chars: number }[]
+  note?: string
 }
 type SelectRow = {
-  code: string; name: string; price: number | null; drawdown120: number | null; drawdown250: number | null
-  pricePercentile: number | null; valuationPercentile: number | null; valuationMetric?: string
-  valuationWindowYears?: number | null; valuationAsOf?: string | null; pe?: number | null; pb?: number | null
-  peNegative?: boolean; pbPercentile?: number | null; valuationNote: string
+  code: string; name: string; price: number | null; industry: string | null; industryKnown: boolean
+  drawdown120: number | null; drawdown250: number | null; pricePercentile: number | null
+  valuationBasis: string; valuationBasisLabel: string; valuationBasisCategory: string; valuationBasisReason: string
+  valuationPercentile: number | null; valuationWindowYears: number | null; valuationMetric: string
+  valuationSecondaryMetric: string; valuationSecondaryPercentile: number | null; pe: number | null; pb: number | null
+  peNegative: boolean; qualityCheckRequired: boolean; valuationNote: string; pePercentile: number | null; pbPercentile: number | null
   odds: number; oddsRank: number | null; oddsPercentile: number | null; oddsTier: string
-  state: string; latestSignal: Signal | null; v4Trades: number; v4MeanNet: number | null
-  v4WinRate: number | null; v4Touch8: number | null; bars: number; from: string; through: string
-  riskFlags: string[]; watchFlags?: string[]; noticeTotal?: number | null; noticeComplete?: boolean
-  noticeWindowFrom?: string | null; policyTag: string; policyNote: string
+  formalSignal: FormalBuy; formalStatus: string
+  riskFlags: string[]; watchFlags?: string[]; noticeState: string; riskStatus: string; riskPassed: boolean
+  noticeComplete?: boolean; noticeTotal?: number | null; noticeWindowFrom?: string | null
+  researchState?: string; v4Trades: number; v4MeanNet: number | null; v4WinRate: number | null; v4Touch8: number | null
+  bars: number; from: string; through: string; policyTag: string; policyNote: string; sortScore: number; area: string
 }
+type BuyFunnel = {
+  pool: number; withFormalSignal: number; withActiveSignal: number; withRiskChecked: number; withQualityOk: number; final: number; note: string
+}
+type AreaResult = { label: string; description: string; count: number; rows: SelectRow[]; funnel?: BuyFunnel }
 type SelectResult = {
   generatedAt: string; cascade: Record<string, number>; totalCandidates: number; rows: SelectRow[]
-  odds: { session: string; complete: boolean; comparable: number; note: string }
-  valuation: { session: string; builtAt: string; source: string; covered: number; missing: number; note: string }
-  notices: { windowFrom: string; windowTo: string; builtAt: string; source: string; covered: number; declared: number; usable: boolean; note: string }
+  odds: { session: string; marketSession: string; fresh: boolean; complete: boolean; comparable: number; missing: number; note: string }
+  valuation: { builtAt: string; source: string; session: string; covered: number; missing: number; note: string }
+  industry: { builtAt: string; source: string; covered: number; note: string }
+  notices: { windowFrom: string; windowTo: string; builtAt: string; source: string; covered: number; declared: number; mode: string; note: string }
   relaxHints: {
-    dropBuy: number; dropDrawdown: number; dropRisk: number; dropOdds: number; dropValuation: number
-    relaxationWithoutValuation: number
+    dropDrawdown: number; dropRisk: number; dropOdds: number; dropValuation: number
     oddsSteps: { minOdds: number; count: number }[]
     valuationSteps: { maxValuation: number; count: number }[]
-    buyStateCount: number; buyStateWithOdds: number; buyStateMaxOdds: number | null; buyStateMedianOdds: number | null
+    oddsFresh: boolean; oddsSession: string; marketSession: string
   }
-  filters: { minDrawdown: number; minOdds: number; requireBuy: boolean; excludeRisk: boolean; maxValuation: number }
+  buyFunnel: BuyFunnel
+  filters: { minDrawdown: number; minOdds: number; excludeRisk: boolean; maxValuation: number }
+  areas: { watch: AreaResult; buy: AreaResult }
   dataGaps: string[]
 }
 type Metrics = {
@@ -110,20 +133,20 @@ function SelectTab({ onOpen }: { onOpen: (code: string) => void }) {
   const [minOdds, setMinOdds] = useState(1.2)
   const [maxValuation, setMaxValuation] = useState(30)
   const [allowMissingVal, setAllowMissingVal] = useState(false)
-  const [requireBuy, setRequireBuy] = useState(true)
   const [excludeRisk, setExcludeRisk] = useState(true)
+  const [area, setArea] = useState<"watch" | "buy">("watch")
   const [data, setData] = useState<SelectResult>()
   const [busy, setBusy] = useState(false)
+  const [checking, setChecking] = useState("")
   const [error, setError] = useState("")
-  type Filters = { minDrawdown: number; minOdds: number; maxValuation: number; allowMissingVal: boolean; requireBuy: boolean; excludeRisk: boolean }
+  type Filters = { minDrawdown: number; minOdds: number; maxValuation: number; allowMissingVal: boolean; excludeRisk: boolean }
   const load = async (patch?: Partial<Filters>) => {
-    const next: Filters = { minDrawdown, minOdds, maxValuation, allowMissingVal, requireBuy, excludeRisk, ...patch }
+    const next: Filters = { minDrawdown, minOdds, maxValuation, allowMissingVal, excludeRisk, ...patch }
     if (patch) {
       if (patch.minDrawdown !== undefined) setMinDrawdown(patch.minDrawdown)
       if (patch.minOdds !== undefined) setMinOdds(patch.minOdds)
       if (patch.maxValuation !== undefined) setMaxValuation(patch.maxValuation)
       if (patch.allowMissingVal !== undefined) setAllowMissingVal(patch.allowMissingVal)
-      if (patch.requireBuy !== undefined) setRequireBuy(patch.requireBuy)
       if (patch.excludeRisk !== undefined) setExcludeRisk(patch.excludeRisk)
     }
     setBusy(true); setError("")
@@ -132,101 +155,141 @@ function SelectTab({ onOpen }: { onOpen: (code: string) => void }) {
         options: {
           minDrawdown: next.minDrawdown / 100, minOdds: next.minOdds,
           maxValuation: next.allowMissingVal ? -1 : next.maxValuation / 100,
-          requireBuy: next.requireBuy, excludeRisk: next.excludeRisk, limit: 300,
+          excludeRisk: next.excludeRisk, limit: 300,
         },
       })
       setData(result)
     } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
   }
   useEffect(() => { void load() }, [])
+  const checkNotices = async () => {
+    if (!data) return
+    const pending = data.areas.watch.rows.filter(row => !row.noticeComplete).map(row => row.code).slice(0, 40)
+    if (!pending.length) return
+    setChecking(`正在核查前 ${pending.length} 只候选的公告（近 180 天）…`)
+    setError("")
+    try {
+      const result = await invoke<{ checked: string[]; failed: { code?: string; error: string }[]; covered: number }>("stock_v2_check_notices", { codes: pending })
+      setChecking(`公告核查完成：成功 ${result.checked.length} 只${result.failed.length ? `，失败 ${result.failed.length} 只` : ""}`)
+      await load()
+    } catch (reason) { setChecking(""); setError(String(reason)) }
+  }
+  const current = data ? (area === "watch" ? data.areas.watch : data.areas.buy) : undefined
+  const rows = current?.rows ?? []
   return <section className="v2-section">
     <div className="v2-card v2-filters">
       <label>阶段回撤 ≥ <input type="number" min={0} max={90} value={minDrawdown} onChange={event => setMinDrawdown(Number(event.target.value))} />%</label>
       <label>值博率 ≥ <input type="number" min={0} max={5} step={0.1} value={minOdds} onChange={event => setMinOdds(Number(event.target.value))} /></label>
       <label>历史估值分位 ≤ <input type="number" min={0} max={100} step={5} disabled={allowMissingVal} value={maxValuation} onChange={event => setMaxValuation(Number(event.target.value))} />%</label>
       <label><input type="checkbox" checked={allowMissingVal} onChange={event => setAllowMissingVal(event.target.checked)} /> 估值资料不足也可入选</label>
-      <label><input type="checkbox" checked={requireBuy} onChange={event => setRequireBuy(event.target.checked)} /> 仅看后台质量买点（买入待执行 / 模拟持仓）</label>
-      <label><input type="checkbox" checked={excludeRisk} onChange={event => setExcludeRisk(event.target.checked)} /> 排除 ST / 退市 / 面值风险</label>
+      <label><input type="checkbox" checked={excludeRisk} onChange={event => setExcludeRisk(event.target.checked)} /> 排除 ST / 退市 / 面值 / 已确认重大风险</label>
       <button className="v2-primary" disabled={busy} onClick={() => void load()}>{busy ? "筛选中…" : "重新选股"}</button>
+      <button className="v2-button" disabled={busy || !!checking || !data?.areas.watch.rows.some(row => !row.noticeComplete)} onClick={() => void checkNotices()}>核查候选公告风险</button>
     </div>
     <p className="v2-note">
-      默认偏好：阶段回撤≥30%、历史估值分位≤30%、值博率≥1.2、智能买点达后台质量要求、无重大风险。回撤 30% 只是选股偏好，不是买卖点的门槛。
-      历史估值分位与历史股价分位独立计算；负 PE 不算低估值优势，资料缺失不填 0、不参与排序。
-      默认按「历史验证表现 + 值博率」综合排序；十五五关联只作信息列，不参与筛选、评分、排序或买卖点计算。
+      两个区域：<b>潜力观察</b>（阶段超跌 + 行业口径低估值 + 当前值博率达标 + 未发现已确认重大风险，不要求买点）与
+      <b>买入机会</b>（在潜力观察之上，要求旧算法正式买点有效未失效 + 当前价不高于旧算法买入上限 + 值博率达标 + 个股公告核查完整且无重大风险，允许为 0 只）。
+      值博率门槛只作用于<b>当前值博率</b>，不是信号确认时值博率；不改公式、不降 1.2 门槛、不自动放宽。
+      新算法 V4 仅后台验证，不进入这两个区域；十五五只作信息列。
     </p>
     {error && <p className="v2-error">{error}</p>}
+    {checking && <p className="v2-note">{checking}</p>}
     {data && <>
+      {!data.odds.fresh && <div className="v2-card v2-empty"><h3>值博率快照与最新行情日期不一致</h3><p>{data.odds.note}（快照 {data.odds.session || "—"}，行情 {data.odds.marketSession || "—"}）</p></div>}
       <div className="v2-card v2-summary">
-        <span>全市场 <b>{data.cascade.total}</b> 只</span>
+        <span>全市场 <b>{data.cascade.total}</b></span>
         <span>回撤通过 <b>{data.cascade.passDrawdown}</b></span>
-        <span>估值通过 <b>{data.cascade.passValuation}</b>（缺估值 <b>{data.cascade.valuationMissing}</b>）</span>
-        <span>值博率通过 <b>{data.cascade.passOdds}</b></span>
-        <span>买点通过 <b>{data.cascade.passBuy}</b></span>
-        <span>无风险 <b>{data.cascade.passRisk}</b></span>
-        <span>最终入选 <b>{data.cascade.final}</b></span>
-        <span className="v2-muted">值博率快照 {data.odds.session || "—"} · 可比 {data.odds.comparable} 只{data.odds.complete ? "" : "（快照未全覆盖，缺失者不参与排序）"} · 估值缓存 {data.valuation.covered} 只 / 统计日 {data.valuation.session || "—"} · 公告缓存 {data.notices.covered}/{data.notices.declared}{data.notices.usable ? "" : "（覆盖不足，未参与风险过滤）"} · {data.generatedAt}</span>
+        <span>估值通过 <b>{data.cascade.passValuation}</b>（缺 <b>{data.cascade.valuationMissing}</b>）</span>
+        <span>值博率通过 <b>{data.cascade.passOdds}</b>（缺 <b>{data.cascade.oddsMissing}</b>）</span>
+        <span>无重大风险 <b>{data.cascade.passRisk}</b></span>
+        <span>观察候选 <b>{data.areas.watch.count}</b></span>
+        <span>买点候选 <b>{data.areas.buy.count}</b></span>
+        <span className="v2-muted">值博率快照 {data.odds.session || "—"} · 可比 {data.odds.comparable} 只 · 估值 {data.valuation.covered} 只 / 行业 {data.industry.covered} 只 / 已核查公告个股 {data.notices.covered} 只 · {data.generatedAt}</span>
       </div>
-      {!data.rows.length && <div className="v2-card v2-empty">
-        <h3>按当前严格条件，今天没有股票入选</h3>
-        <p>
-          条件：120 日回撤 ≥ {minDrawdown}%、值博率 ≥ {minOdds}、{allowMissingVal ? "估值分位不限" : `历史估值分位 ≤ ${maxValuation}%`}{requireBuy ? "、且最新状态是买入待执行或模拟持仓" : ""}{excludeRisk ? "、且没有 ST/退市/面值风险" : ""}。
-        </p>
-        {data.relaxHints.buyStateWithOdds > 0 && requireBuy && <p className="v2-muted">
-          处于买点状态的 {data.relaxHints.buyStateCount} 只股票里，{data.relaxHints.buyStateWithOdds} 只有值博率数据：
-          最高 {data.relaxHints.buyStateMaxOdds?.toFixed(2) ?? "—"}、中位 {data.relaxHints.buyStateMedianOdds?.toFixed(2) ?? "—"}。
-          原因：买点是价格站上底部高点后才确认的，此时价格离底部已有距离，值博率自然偏低。几个条件同时卡在默认门槛上经常没有交集。
-        </p>}
+      <div className="v2-card v2-subtabs">
+        <button className={`v2-subtab ${area === "watch" ? "v2-subtab-active" : ""}`} onClick={() => setArea("watch")}>潜力观察 <b>{data.areas.watch.count}</b></button>
+        <button className={`v2-subtab ${area === "buy" ? "v2-subtab-active" : ""}`} onClick={() => setArea("buy")}>买入机会 <b>{data.areas.buy.count}</b></button>
+        <span className="v2-muted">{current?.description}</span>
+      </div>
+      {area === "watch" && !rows.length && <div className="v2-card v2-empty">
+        <h3>按当前条件，潜力观察区没有股票</h3>
+        <p>条件：120 日回撤 ≥ {minDrawdown}%、值博率 ≥ {minOdds}、{allowMissingVal ? "估值分位不限" : `历史估值主口径分位 ≤ ${maxValuation}%`}{excludeRisk ? "、且未发现已确认重大风险" : ""}。</p>
         <div className="v2-actions">
-          {requireBuy && data.relaxHints.dropBuy > 0 && <button className="v2-primary" disabled={busy} onClick={() => void load({ requireBuy: false })}>先看其他条件都达标的 {data.relaxHints.dropBuy} 只（关闭「仅看后台质量买点」）</button>}
           {!allowMissingVal && data.relaxHints.valuationSteps.filter(step => step.count > 0 && step.maxValuation * 100 > maxValuation).map(step => <button key={step.maxValuation} disabled={busy} onClick={() => void load({ maxValuation: Math.round(step.maxValuation * 100) })}>把估值分位上限放到 {Math.round(step.maxValuation * 100)}% → {step.count} 只</button>)}
           {!allowMissingVal && data.relaxHints.dropValuation > 0 && <button disabled={busy} onClick={() => void load({ allowMissingVal: true })}>不限估值分位（含资料不足）→ {data.relaxHints.dropValuation} 只</button>}
           {data.relaxHints.oddsSteps.filter(step => step.count > 0 && step.minOdds < minOdds).map(step => <button key={step.minOdds} disabled={busy} onClick={() => void load({ minOdds: step.minOdds })}>把值博率降到 {step.minOdds.toFixed(1)} → {step.count} 只</button>)}
           {minOdds > 0 && data.relaxHints.dropOdds > 0 && <button disabled={busy} onClick={() => void load({ minOdds: 0 })}>不限值博率 → {data.relaxHints.dropOdds} 只</button>}
           {minDrawdown > 0 && data.relaxHints.dropDrawdown > 0 && <button disabled={busy} onClick={() => void load({ minDrawdown: 0 })}>不限回撤 → {data.relaxHints.dropDrawdown} 只</button>}
         </div>
-        <p className="v2-muted">系统不会自动放宽门槛；点按钮后门槛会同步改到上面的输入框，可随时改回默认值再筛选。</p>
+        <p className="v2-muted">系统不会自动放宽门槛；点按钮后新门槛会同步到上方输入框。</p>
       </div>}
-      {data.rows.length > 0 && <div className="v2-card">
-        <p className="v2-note">{data.odds.note}。{data.valuation.note}（{data.valuation.source}，统计日 {data.valuation.session || "—"}，缓存构建 {data.valuation.builtAt || "—"}）</p>
+      {area === "watch" && rows.length > 0 && <div className="v2-card">
+        <p className="v2-note">按「历史验证表现分位 + 值博率分位」排序。风险核查状态按个股判断：只有已取得该股完整近 180 天公告目录且无重大风险，才显示「已完成必要核查，暂未发现重大风险」；其余显示「资料不足，尚不能排除风险」，不会当作无风险。点击任意行进入个股研判。</p>
         <div className="v2-table-wrap">
           <table className="v2-table">
             <thead><tr>
-              <th>代码 / 名称</th><th>价格</th><th>120日回撤</th><th>近1年价格分位</th><th>值博率</th>
-              <th>全市场分位</th><th>历史估值分位</th><th>智能状态</th><th>V4历史验证</th><th>风险</th><th>十五五（仅信息）</th>
+              <th>代码 / 名称</th><th>行业</th><th>价格</th><th>120日回撤</th><th>估值分位（主口径）</th><th>辅助分位</th><th>值博率 / 全市场分位</th><th>旧算法正式买点</th><th>风险核查状态</th><th>十五五（仅信息）</th>
             </tr></thead>
             <tbody>
-              {data.rows.map(row => <tr key={row.code} className="v2-click-row" onClick={() => onOpen(row.code)}>
+              {rows.map(row => <tr key={row.code} className="v2-click-row" onClick={() => onOpen(row.code)}>
                 <td><b>{row.code}</b> {row.name}</td>
+                <td>{row.industry ?? <span className="v2-muted">行业未知</span>}</td>
                 <td>{price(row.price)}</td>
                 <td>{pct(row.drawdown120)}</td>
-                <td>{row.pricePercentile == null ? "—" : `${(row.pricePercentile * 100).toFixed(0)}%`}</td>
-                <td>{row.odds.toFixed(2)} <span className={`v2-badge ${row.oddsTier === "special" ? "v2-badge-special" : row.oddsTier === "key" ? "v2-badge-key" : "v2-badge-normal"}`}>{row.oddsTier === "special" ? "★★ ≥2" : row.oddsTier === "key" ? "★ ≥1.5" : "—"}</span></td>
-                <td>{pct(row.oddsPercentile, 0)}</td>
                 <td>
                   {row.valuationPercentile != null
-                    ? <><b>{pct(row.valuationPercentile, 0)}</b><div className="v2-muted">{row.valuationWindowYears}年 PE_TTM · {row.valuationAsOf}</div></>
-                    : row.peNegative
-                      ? <span className="v2-muted">当前 PE 为负<div>不作低估值优势{row.pbPercentile != null ? ` · PB 分位 ${pct(row.pbPercentile, 0)}` : ""}</div></span>
-                      : <span className="v2-muted" title={row.valuationNote}>资料不足</span>}
+                    ? <><b>{pct(row.valuationPercentile, 0)}</b><div className="v2-muted">{row.valuationWindowYears}年 {row.valuationMetric} · {row.valuationBasisLabel}</div></>
+                    : <span className="v2-muted" title={row.valuationNote}>资料不足{row.peNegative ? "（PE 为负）" : ""}</span>}
                 </td>
-                <td><span className="v2-state" style={{ color: stateColor(row.state) }}>{row.state}</span>{row.latestSignal && <div className="v2-muted">{kindLabel(row.latestSignal.kind)} · {row.latestSignal.confirm_date}</div>}</td>
-                <td>{row.v4Trades} 笔 / 均 {pct(row.v4MeanNet)} / 胜 {pct(row.v4WinRate, 0)}</td>
-                <td>
-                  {row.riskFlags.length ? row.riskFlags.join("；") : "无重大风险粗筛"}
-                  {(row.watchFlags?.length ?? 0) > 0 && <div className="v2-muted">关注：{row.watchFlags!.join("；")}</div>}
-                  {row.noticeTotal == null && <div className="v2-muted">{data.notices.usable ? "公告目录：资料不足" : "公告风险：资料不足（未参与过滤）"}</div>}
-                </td>
+                <td className="v2-muted">{row.valuationSecondaryMetric} {pct(row.valuationSecondaryPercentile, 0)}<div>PE {row.pe == null ? "—" : row.pe.toFixed(1)} / PB {row.pb == null ? "—" : row.pb.toFixed(2)}</div></td>
+                <td>{row.odds.toFixed(2)} <span className={`v2-badge ${row.oddsTier === "special" ? "v2-badge-special" : row.oddsTier === "key" ? "v2-badge-key" : "v2-badge-normal"}`}>{row.oddsTier === "special" ? "★★ ≥2" : row.oddsTier === "key" ? "★ ≥1.5" : "—"}</span><div className="v2-muted">分位 {pct(row.oddsPercentile, 0)}</div></td>
+                <td><span className={row.formalSignal.active ? "v2-red" : "v2-muted"}>{row.formalStatus}</span>{row.formalSignal.hasSignal && row.formalSignal.ceiling != null && <div className="v2-muted">旧算法上限 {price(row.formalSignal.ceiling)} / 失效价 {price(row.formalSignal.stop)}</div>}</td>
+                <td><span className={row.riskPassed ? "v2-green" : "v2-muted"}>{row.riskStatus}</span><div className="v2-muted">{row.noticeState}</div>{(row.riskFlags.length > 0 || (row.watchFlags?.length ?? 0) > 0) && <div className="v2-muted">{[...row.riskFlags, ...(row.watchFlags ?? [])].join("；")}</div>}</td>
                 <td className="v2-muted">{row.policyTag}</td>
               </tr>)}
             </tbody>
           </table>
         </div>
       </div>}
+      {area === "buy" && <div className="v2-card">
+        <p className="v2-note">{data.areas.buy.funnel?.note}</p>
+        <div className="v2-card v2-summary v2-funnel">
+          <span>观察候选 <b>{data.areas.buy.funnel?.pool}</b></span>
+          <span>有旧算法买入信号历史 <b>{data.areas.buy.funnel?.withFormalSignal}</b></span>
+          <span>当前仍有效且未失效 <b>{data.areas.buy.funnel?.withActiveSignal}</b></span>
+          <span>公告核查完整且无重大风险 <b>{data.areas.buy.funnel?.withRiskChecked}</b></span>
+          <span>无负PE资产质量待核查项 <b>{data.areas.buy.funnel?.withQualityOk}</b></span>
+          <span>最终买入机会 <b>{data.areas.buy.funnel?.final}</b></span>
+        </div>
+        {!rows.length && <p className="v2-note">
+          买入机会当前为 0 只属于正常结果，系统不会自动降低 1.2 门槛或跳过风险核查。主要卡点通常是：旧算法当前没有有效买点（已有买点多数已跌破失效价或超过 20 个交易日），或该股公告核查尚未完成（「买入机会」要求已完成必要核查）。
+          可点击上方「核查候选公告风险」补充候选股公告；核查完成后仍为 0 就保持 0，不凑数。
+        </p>}
+        {rows.length > 0 && <div className="v2-table-wrap">
+          <table className="v2-table">
+            <thead><tr>
+              <th>代码 / 名称</th><th>行业</th><th>价格 / 买入上限</th><th>值博率 / 分位</th><th>旧算法正式买点</th><th>估值分位（主口径）</th><th>风险核查</th><th>十五五（仅信息）</th>
+            </tr></thead>
+            <tbody>
+              {rows.map(row => <tr key={row.code} className="v2-click-row" onClick={() => onOpen(row.code)}>
+                <td><b>{row.code}</b> {row.name}</td>
+                <td>{row.industry ?? "行业未知"}</td>
+                <td>{price(row.price)} / <span className="v2-red">{price(row.formalSignal.ceiling)}</span><div className="v2-muted">失效价 {price(row.formalSignal.stop)}</div></td>
+                <td>{row.odds.toFixed(2)} <span className="v2-muted">（分位 {pct(row.oddsPercentile, 0)}）</span></td>
+                <td><span className="v2-red">{row.formalStatus}</span><div className="v2-muted">{row.formalSignal.reason}</div></td>
+                <td>{pct(row.valuationPercentile, 0)} <span className="v2-muted">{row.valuationMetric} · {row.valuationBasisLabel}</span></td>
+                <td><span className="v2-green">{row.riskStatus}</span><div className="v2-muted">{row.noticeState}</div></td>
+                <td className="v2-muted">{row.policyTag}</td>
+              </tr>)}
+            </tbody>
+          </table>
+        </div>}
+      </div>}
     </>}
   </section>
 }
 
-function SignalDetail({ signal, trades }: { signal: Signal; trades: Trade[] }) {
+function SignalDetail({ signal, trades, signalOdds }: { signal: Signal; trades: Trade[]; signalOdds?: Analysis["signalOdds"] }) {
   const related = trades.find(trade => trade.variant === signal.variant && trade.signal_date === signal.confirm_date)
   return <div className="v2-card v2-signal-detail">
     <h3><span style={{ color: kindColor(signal.kind) }}>{kindLabel(signal.kind)}</span> · {signal.confirm_date} · 收盘价 {signal.price.toFixed(2)}</h3>
@@ -236,6 +299,10 @@ function SignalDetail({ signal, trades }: { signal: Signal; trades: Trade[] }) {
       czsc_bottom: "CZSC 底部结构", weekly_trend: "已完成周线趋势", macd_momentum: "MACD 动能", volume_obv: "量价 / OBV",
       market_breadth: "市场环境宽度", relative_strength: "相对强弱", chandelier: "Chandelier Exit", structure_exit: "CZSC 结构退出", reobserve: "重新观察",
     } as Record<string, string>)[factor] ?? factor).join("、")}</p>}
+    {signal.kind === "buy" && (() => {
+      const item = signalOdds?.find(entry => entry.confirmDate === signal.confirm_date)
+      return item ? <p className="v2-muted">信号确认日值博率（同一公式在确认日重算，不是当前值博率）：{item.netAtSignal == null ? item.note : `${item.netAtSignal.toFixed(3)}（1.2 倍买入上限价 ${item.ceilingFor1_2?.toFixed(2) ?? "—"}，${item.reaches1_2 ? "达到" : "未达到"} 1.2）`}</p> : null
+    })()}
     {related && <p className="v2-muted">对应模拟交易：{related.status === "settled" ? `${related.entry_date ?? "—"} 买入 ${price(related.entry_price)} → ${related.exit_date ?? "—"} 卖出 ${price(related.exit_price)}，净收益 ${pct(related.net_return, 2)}（${related.exit_reason}）` : related.status === "unfilled" ? `未成交：${related.unfilled_reason ?? "—"}` : `持仓中 / 待执行：${related.exit_reason}`}</p>}
   </div>
 }
@@ -247,6 +314,9 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
   const [odds, setOdds] = useState<{ net: number; rank: number | null; price: number }>()
   const [saved, setSaved] = useState<SavedReport>()
   const [busy, setBusy] = useState(false)
+  const [noticeBusy, setNoticeBusy] = useState(false)
+  const [researchBusy, setResearchBusy] = useState(false)
+  const [fieldNote, setFieldNote] = useState("")
   const [error, setError] = useState("")
   const search = async (value?: string) => {
     const target = (value ?? code).trim()
@@ -265,6 +335,24 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
   const loadReport = async () => {
     if (!analysis) return
     try { setSaved(await invoke<SavedReport>("stock_v2_report", { code: analysis.code })) } catch (reason) { setError(String(reason)) }
+  }
+  const checkThisStock = async () => {
+    if (!analysis) return
+    setNoticeBusy(true); setFieldNote(""); setError("")
+    try {
+      const result = await invoke<{ checked: string[]; failed: { code?: string; error: string }[] }>("stock_v2_check_notices", { codes: [analysis.code] })
+      setFieldNote(result.checked.length ? `公告核查完成（近 180 天，${analysis.code}）` : `公告核查失败：${result.failed[0]?.error ?? "未知原因"}`)
+      if (result.checked.length) await search(analysis.code)
+    } catch (reason) { setError(String(reason)) } finally { setNoticeBusy(false) }
+  }
+  const runDeepResearch = async () => {
+    if (!analysis) return
+    setResearchBusy(true); setFieldNote(""); setError("")
+    try {
+      const result = await invoke<{ record: DeepResearch; documents: unknown[] }>("stock_v2_deep_research", { code: analysis.code })
+      setFieldNote(`AI 深度研判已生成（读取 ${result.record.docCount ?? 0} 条重要公告正文，模型 ${result.record.model ?? "—"}）`)
+      await search(analysis.code)
+    } catch (reason) { setError(String(reason)) } finally { setResearchBusy(false) }
   }
   const chartData = useMemo(() => analysis?.bars.map(bar => ({ ...bar, label: bar.time.slice(5) })) ?? [], [analysis])
   const signalsOnChart = useMemo(() => (analysis?.signals ?? []).filter(signal => signal.confirm_date >= (analysis?.bars[0]?.time ?? "")), [analysis])
@@ -288,6 +376,7 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
         {latest
           ? <p><b style={{ color: kindColor(latest.kind) }}>最新信号：{kindLabel(latest.kind)}</b>（{latest.confirm_date} 确认，收盘 {latest.price.toFixed(2)}）— {latest.reason}</p>
           : <p className="v2-muted">全库区间内没有形成已确认的观察信号。</p>}
+        {analysis.formalBuy && <p className="v2-note">正式算法（旧算法 structure-5-confirmed）买点状态：<b className={analysis.formalBuy.active ? "v2-red" : ""}>{analysis.formalBuy.status}</b>{analysis.formalBuy.hasSignal ? ` · 失效价 ${price(analysis.formalBuy.stop)} · 买入上限 ${price(analysis.formalBuy.ceiling)} · 目标 ${price(analysis.formalBuy.target)}` : ""}。新算法尚未通过验收，下方 K 线与信号只作后台研究，不代替正式买点。</p>}
         <p className="v2-note">正式状态：{analysis.production.startsWith("V4") ? "新算法已通过样本外验收（正式算法 V4）" : "新算法未通过样本外验收，旧算法仍为正式算法；本页展示新算法研究结果，不构成替换"}。</p>
       </div>
 
@@ -295,6 +384,7 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
         <div className="v2-card">
           <h3>价格吸引力区</h3>
           <ul className="v2-kv">
+            <li><span>行业 / 估值口径</span><b>{analysis.industry ?? "行业未知"} · {analysis.valuationPolicy?.label ?? "PE 为主"}</b></li>
             <li><span>120 日回撤</span><b>{pct(analysis.drawdown120)}</b></li>
             <li><span>250 日回撤</span><b>{pct(analysis.drawdown250)}</b></li>
             <li><span>近 1 年价格分位</span><b>{analysis.pricePercentile.samples ? `${(analysis.pricePercentile.below / analysis.pricePercentile.samples * 100).toFixed(0)}%（${analysis.pricePercentile.below}/${analysis.pricePercentile.samples}）` : "—"}</b></li>
@@ -319,7 +409,7 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
                 })}
               </tbody>
             </table>
-            <p className="v2-note">{analysis.valuation.primary?.note}。统计日 {analysis.valuation.asOf}，样本区间自 {analysis.valuation.from}，来源：{analysis.valuation.source}。估值分位只回答「价格贵不贵」，不改变上方买卖点。</p>
+            <p className="v2-note">{analysis.valuationPolicy?.reason ?? analysis.valuation.primary?.note}。统计日 {analysis.valuation.asOf}，样本区间自 {analysis.valuation.from}，来源：{analysis.valuation.source}。主口径只按行业规则选择 PE 或 PB 之一，辅助分位不单独作为通过条件；负 PE 不作低估值优势。</p>
           </> : <p className="v2-note">{analysis.valuation?.note ?? "资料不足"}</p>}
         </div>
         <div className="v2-card">
@@ -354,7 +444,7 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
             <span style={{ color: kindColor(signal.kind) }}>{kindLabel(signal.kind)}</span> {signal.confirm_date.slice(5)} · {signal.price.toFixed(2)}
           </button>)}
         </div>
-        {selected && <SignalDetail signal={selected} trades={analysis.trades} />}
+        {selected && <SignalDetail signal={selected} trades={analysis.trades} signalOdds={analysis.signalOdds} />}
       </div>
 
       <div className="v2-card">
@@ -415,13 +505,29 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
           </details>}
           <p className="v2-note">{analysis.notices.note}。来源：{analysis.notices.source}（构建 {analysis.notices.builtAt}）。</p>
         </> : <p className="v2-note">{analysis.notices.note}</p>}
+        <div className="v2-actions">
+          <button className="v2-button" disabled={noticeBusy} onClick={() => void checkThisStock()}>{noticeBusy ? "核查公告中…" : "按需核查该股公告（近 180 天）"}</button>
+          <button className="v2-primary" disabled={researchBusy || noticeBusy} onClick={() => void runDeepResearch()}>{researchBusy ? "AI 深度研判中…" : "获取公告正文并做 AI 深度研判"}</button>
+          <span className="v2-muted">第三级：仅对当前个股按需获取重要公告正文，与本地估值/行业/买点事实一起交给云端 AI；AI 只作解释，不改写买卖点。</span>
+        </div>
+        {fieldNote && <p className="v2-note">{fieldNote}</p>}
+        {analysis.deepResearch && <div className="v2-saved">
+          <h4>已保存的 AI 深度研判（{analysis.deepResearch.generatedAt} · {analysis.deepResearch.provider}/{analysis.deepResearch.model} · 读取 {analysis.deepResearch.docCount} 条公告正文）</h4>
+          <p className="v2-muted">{analysis.deepResearch.note}</p>
+          {analysis.deepResearch.documents && analysis.deepResearch.documents.length > 0 && <details className="v2-expert"><summary>本次读取的公告正文清单（{analysis.deepResearch.documents.length} 条）</summary>
+            <ul className="v2-list">{analysis.deepResearch.documents.map(doc => <li key={doc.art}><b>{doc.date}</b> [{doc.level === "major" ? "重大" : "关注"}] {doc.title}（正文 {doc.chars} 字）</li>)}</ul>
+          </details>}
+          <pre className="v2-markdown">{analysis.deepResearch.markdown}</pre>
+        </div>}
       </div>
 
       <div className="v2-card">
         <h3>行业 / 公司 / 十五五 深度研究</h3>
         <p className="v2-note">本地只做确定性计算与资料整理；行业前景 3-5 年判断、公司真实业务、区分「行业好 / 公司受益 / 价格值得」、十五五规划关联由主股票研判窗口的 AI 专家完成。这里引用主界面最近一次保存的研判结果，AI 结论不会改写本页的正式买卖点。</p>
         <p className="v2-note">公告标题风险已在上一张卡片由本地规则给出；公告正文与附件的深度分析仍需 AI 专家或人工核对，页面不机械显示「待核实」。</p>
-        <button className="v2-button" onClick={() => void loadReport()}>读取已保存的 AI 研判</button>
+        <div className="v2-actions">
+          <button className="v2-button" onClick={() => void loadReport()}>读取已保存的 AI 研判</button>
+        </div>
         {saved && (saved.found ? <div className="v2-saved">
           <p className="v2-muted">保存时间 {saved.observed ?? "—"} · 模式 {saved.run?.deep ? "专家深度" : saved.run?.mode ?? "—"} · 周期 {saved.run?.period ?? "—"}</p>
           {saved.sections && Object.entries(saved.sections).map(([name, text]) => <details key={name} className="v2-expert">

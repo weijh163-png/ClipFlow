@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1298,6 +1300,12 @@ pub fn run() {
             stock_research::stock_v2_analysis,
             stock_research::stock_v2_select,
             stock_research::stock_v2_report,
+            stock_research::stock_v2_data_status,
+            stock_research::stock_v2_refresh_industry,
+            stock_research::stock_v2_refresh_valuation,
+            stock_research::stock_v2_check_notices,
+            stock_research::stock_v2_deep_research,
+            stock_research::stock_v2_saved_research,
             stock_research::stock_odds_reference,
             stock_research::stock_screen_export,
             stock_research::stock_structure_chart,

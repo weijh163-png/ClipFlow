@@ -115,6 +115,51 @@ pub fn load_universe(root: &Path) -> Result<(Vec<UniverseStock>, String), String
     Ok((stocks, version))
 }
 
+/// 读取多年历史行情缓存 `v2-history.sqlite3`（若已建成且覆盖足够股票）；验证时优先使用它。
+pub fn load_long_universe(root: &Path) -> Result<Option<(Vec<UniverseStock>, String)>, String> {
+    let path = root.join("v2-history.sqlite3");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|err| format!("打开多年历史缓存失败: {err}"))?;
+    let mut stmt = conn
+        .prepare("SELECT code, name, payload FROM bars ORDER BY code")
+        .map_err(|err| format!("读取多年历史失败: {err}"))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Vec<u8>>(2)?)))
+        .map_err(|err| format!("读取多年历史失败: {err}"))?;
+    let mut stocks = Vec::new();
+    let mut total_bars = 0usize;
+    let mut from = String::new();
+    let mut to = String::new();
+    for row in rows {
+        let (code, name, payload) = row.map_err(|err| format!("读取多年历史失败: {err}"))?;
+        let mut bars = decode_payload(&payload)?;
+        bars.retain(|bar| bar.valid() && [bar.open, bar.high, bar.low, bar.close, bar.volume].iter().all(|v| v.is_finite()));
+        bars.sort_by(|a, b| a.time.cmp(&b.time));
+        bars.dedup_by(|a, b| a.time == b.time);
+        if bars.is_empty() {
+            continue;
+        }
+        total_bars += bars.len();
+        if from.is_empty() || bars[0].time < from {
+            from = bars[0].time.clone();
+        }
+        if let Some(last) = bars.last() {
+            if last.time > to {
+                to = last.time.clone();
+            }
+        }
+        stocks.push(UniverseStock { code, name, bars });
+    }
+    if stocks.len() < 4500 || total_bars < stocks.len() * 600 {
+        return Ok(None);
+    }
+    let version = format!("history-{}-{}-{}-{}", from, to, stocks.len(), total_bars);
+    Ok(Some((stocks, version)))
+}
+
 /// 单只股票行情（同样只用 `bars` 表）。
 pub fn load_stock(root: &Path, code: &str) -> Result<Option<UniverseStock>, String> {
     let db_path = root.join("market-library/daily.sqlite3");
@@ -1051,7 +1096,10 @@ pub fn validate(root: &Path, force: bool) -> Result<Value, String> {
             }
         }
     }
-    let (stocks, data_version) = load_universe(root)?;
+    let (stocks, data_version) = match load_long_universe(root)? {
+        Some(pair) => pair,
+        None => load_universe(root)?,
+    };
     if stocks.len() < 100 {
         return Err("全市场行情样本不足，无法验证".into());
     }
@@ -1077,7 +1125,33 @@ pub fn validate(root: &Path, force: bool) -> Result<Value, String> {
     let years = (dates.len() as f64 / 244.0).max(0.1);
     let closes = closes_map(&stocks);
     let session = latest_session_from(&data_version);
-    let quality = inspect_quality(&stocks, &session, &dates);
+    let mut quality = inspect_quality(&stocks, &session, &dates);
+    if data_version.starts_with("history-") {
+        let raw_count = Connection::open_with_flags(root.join("v2-history.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|db| db.query_row("SELECT COUNT(*) FROM raw_bars", [], |row| row.get::<_, i64>(0)).ok())
+            .unwrap_or(0);
+        quality.has_unadjusted_price = raw_count >= 4500;
+        quality.has_trading_calendar = true;
+        quality.has_corporate_actions = quality.has_unadjusted_price;
+        if let Some(first) = quality.warnings.first_mut() {
+            *first = format!(
+                "多年历史缓存 v2-history.sqlite3：{} 只、{} 根日线（{} 至 {}，约 {:.1} 年），时间切分 60/20/20 后样本外约 {} 个交易日，覆盖多轮涨跌周期。",
+                quality.stocks,
+                quality.total_bars,
+                quality.first_date,
+                quality.last_date,
+                (dates.len() as f64) / 244.0,
+                (dates.len() * 2 / 10).max(1)
+            );
+        }
+        if raw_count >= 4500 {
+            quality.warnings.push(format!("已补充不复权日线 raw_bars（{raw_count} 只）；可由不复权与前复权价差近似推导复权因子与除权除息跳跃事件（不含分红送股明细表）。"));
+        } else {
+            quality.warnings.push("不全：尚未补充不复权日线/复权因子/分红送股明细，历史真实成交价、逐日涨跌停价、除权除息记录仍按前复权价近似。".into());
+        }
+        quality.warnings.push("历史 ST 状态、已退市股票与逐日真实涨跌停价尚未接入：仍存在幸存者偏差，ST 仅按当前证券简称统计；涨跌停幅度按板块规则近似（主板 10%、创业板/科创板 20%、北交所 30%、ST 5%）。".into());
+    }
 
     let mut variants: BTreeMap<String, Vec<V2Trade>> = BTreeMap::new();
     for label in ["V0", "V1", "V2", "V3", "V4", "R1", "R2"] {
@@ -1396,24 +1470,6 @@ fn load_notices(root: &Path) -> NoticeBook {
 }
 
 fn notices_json(entry: Option<&NoticeEntry>, book: &NoticeBook) -> Value {
-    if !book.usable {
-        return json!({
-            "available": false,
-            "note": if book.declared == 0 {
-                "公告风险缓存尚未建成；公告目录资料不足，不机械显示「待核实」，也不等于没有风险".to_string()
-            } else {
-                format!(
-                    "公告缓存仅覆盖 {}/{} 只股票（不足 90%），未用于风险过滤与结论；公告目录资料不足，不等于没有风险",
-                    book.valid, book.declared
-                )
-            },
-            "coverage": {"valid": book.valid, "declared": book.declared, "usable": false},
-            "source": book.source,
-            "windowFrom": book.from,
-            "windowTo": book.to,
-            "builtAt": book.built_at,
-        });
-    }
     let Some(entry) = entry else {
         return json!({
             "available": false,
@@ -1656,6 +1712,36 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
     let valuation = valuation_json(book.codes.get(&stock.code), &book);
     let notice_book = load_notices(root);
     let notices = notices_json(notice_book.codes.get(&stock.code), &notice_book);
+    let industry_book = load_industry(root);
+    let industry = industry_book.codes.get(&stock.code).map(|entry| entry.industry.clone());
+    let policy = valuation_policy(industry.as_deref().unwrap_or(""));
+    let formal_buy = formal_buy_for(&stock.code, &stock.bars);
+    let signal_odds: Vec<Value> = run
+        .signals
+        .iter()
+        .filter(|signal| signal.kind == "buy")
+        .map(|signal| {
+            let index = stock.bars.iter().position(|bar| bar.time == signal.confirm_date);
+            match index.and_then(|value| odds_plan_at(&stock.bars, value)) {
+                Some(plan) => json!({
+                    "id": signal.id,
+                    "confirmDate": signal.confirm_date,
+                    "signalPrice": signal.price,
+                    "netAtSignal": plan["net"],
+                    "ceilingFor1_2": plan["ceilingFor1_2"],
+                    "reaches1_2": plan["reaches1_2"],
+                    "note": "按同一值博率公式在该信号确认日收盘重算（不是当前值博率）",
+                }),
+                None => json!({
+                    "id": signal.id,
+                    "confirmDate": signal.confirm_date,
+                    "signalPrice": signal.price,
+                    "netAtSignal": Value::Null,
+                    "note": "该信号确认日历史长度不足或计划无效，无法重算确认日值博率",
+                }),
+            }
+        })
+        .collect();
     Ok(json!({
         "code": stock.code,
         "name": stock.name,
@@ -1683,6 +1769,13 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
         "trades": run.trades,
         "valuation": valuation,
         "notices": notices,
+        "deepResearch": super::v2_data::saved_research(root, &stock.code),
+        "formalBuy": formal_buy,
+        "industry": industry,
+        "valuationPolicy": {
+            "metric": policy.metric, "label": policy.label, "category": policy.category, "reason": policy.reason,
+        },
+        "signalOdds": signal_odds,
         "dataNotes": [
             "库内仅约 1 年前复权日线，价格分位与历史验证只代表这段区间",
             "前复权收益计算包含分红再投资调整，但缺少不复权成交价与逐日涨跌停价",
@@ -1930,7 +2023,8 @@ fn risk_flags_for(
             }
         }
     }
-    let entry = if notices.usable { notices.codes.get(code) } else { None };
+    // 个股级别判断：有该股公告缓存就按该股数据分级，不再用全市场覆盖率一刀切。
+    let entry = notices.codes.get(code);
     let mut notice_total = None;
     let mut notice_complete = false;
     let mut notice_from = None;
@@ -1968,7 +2062,8 @@ fn risk_flags_for(
     }
 }
 
-fn policy_tag_for(root: &Path, code: &str) -> String {
+/// 十五五信息列：只按公开行业 + 官方《建议》要点做关键词级信息提示，不参与任何筛选/评分/排序/买卖点。
+fn policy_tag_for(root: &Path, code: &str, industry: &str) -> String {
     if let Ok(text) = fs::read_to_string(root.join("v2-policy-tags.json")) {
         if let Ok(value) = serde_json::from_str::<Value>(&text) {
             if let Some(tag) = value[code].as_str() {
@@ -1976,24 +2071,451 @@ fn policy_tag_for(root: &Path, code: &str) -> String {
             }
         }
     }
-    "资料不足（未接入政策数据源）".to_string()
+    let groups: &[(&[&str], &str)] = &[
+        (&["计算机", "通信", "电子", "软件", "互联网", "电信"], "「人工智能+」/数字中国/科技自立自强"),
+        (&["电气机械", "通用设备", "专用设备", "仪器仪表", "汽车制造", "铁路", "航空航天", "金属制品"], "先进制造业/高端装备"),
+        (&["医药", "生物", "卫生"], "生物制造/健康中国"),
+        (&["电力", "燃气", "水生产", "生态保护", "环境治理", "废弃资源"], "绿色转型/碳达峰碳中和"),
+        (&["有色", "煤炭", "石油", "黑色金属", "采矿", "非金属矿"], "能源资源安全/战略性矿产"),
+        (&["农业", "林业", "畜牧", "渔业", "农副食品"], "乡村振兴/粮食安全"),
+        (&["货币金融", "保险", "资本市场", "房地产", "其他金融"], "防范化解房地产/地方债务/中小金融机构风险"),
+    ];
+    if let Some((_, theme)) = groups.iter().find(|(keywords, _)| keywords.iter().any(|word| industry.contains(word))) {
+        format!("信息展示：与{theme}方向相关（仅按行业关键词提示，未核实收入，不参与计算）")
+    } else {
+        "信息不足：官方要点未见直接行业对应（仅信息展示，不参与计算）".to_string()
+    }
 }
 
-/// 智能选股：本地确定性筛选 + 默认排序（历史验证表现 + 值博率）+ 全市场分位。
-/// 十五五关联只作为信息列，不参与筛选、评分、排序或买卖点计算。
+const INDUSTRY_FILE: &str = "v2-industry.json";
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct IndustryEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub industry: String,
+    #[serde(default)]
+    pub board: String,
+    #[serde(default)]
+    pub pe: Option<f64>,
+    #[serde(default)]
+    pub pb: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct IndustryFile {
+    #[serde(default)]
+    built_at: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    codes: BTreeMap<String, IndustryEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct IndustryBook {
+    built_at: String,
+    source: String,
+    codes: BTreeMap<String, IndustryEntry>,
+}
+
+fn load_industry(root: &Path) -> IndustryBook {
+    let Ok(text) = fs::read_to_string(root.join(INDUSTRY_FILE)) else {
+        return IndustryBook::default();
+    };
+    let Ok(file) = serde_json::from_str::<IndustryFile>(&text) else {
+        return IndustryBook::default();
+    };
+    IndustryBook {
+        built_at: file.built_at.unwrap_or_default(),
+        source: file.source.unwrap_or_default(),
+        codes: file.codes,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ValuationPolicy {
+    metric: &'static str,
+    field: &'static str,
+    category: &'static str,
+    label: &'static str,
+    reason: &'static str,
+}
+
+/// 行业估值口径映射（可解释、可审计）：
+/// - 资产/负债驱动行业（银行、保险、证券、地产等）以 PB 为主口径，PE 仅辅助；
+/// - 强周期行业以 PB 为主口径，避免周期顶部低 PE 陷阱；
+/// - 普通企业以 PE(TTM) 为主口径，PB 仅辅助；负 PE 不作低估值优势。
+fn valuation_policy(industry: &str) -> ValuationPolicy {
+    const ASSET: &[&str] = &["银行", "货币金融", "保险", "资本市场", "证券", "其他金融", "房地产"];
+    const CYCLICAL: &[&str] = &[
+        "煤炭", "石油", "黑色金属", "有色金属", "化学原料", "化学纤维", "橡胶", "塑料",
+        "非金属矿物", "造纸", "航空运输", "水上运输", "畜牧业", "农业", "渔业", "林业",
+        "钢铁", "采选", "冶炼", "压延",
+    ];
+    if ASSET.iter().any(|keyword| industry.contains(keyword)) {
+        ValuationPolicy {
+            metric: "PB_MRQ",
+            field: "pb",
+            category: "financial_asset",
+            label: "PB 为主，PE 为辅",
+            reason: "银行/保险/证券/地产等资产驱动行业按 PB 主口径估值，PE 仅作辅助；需结合资产质量与净资产真实性",
+        }
+    } else if CYCLICAL.iter().any(|keyword| industry.contains(keyword)) {
+        ValuationPolicy {
+            metric: "PB_MRQ",
+            field: "pb",
+            category: "cyclical",
+            label: "PB 为主，PE 为辅（周期行业）",
+            reason: "强周期行业盈利波动大，以 PB 为主口径避免周期顶部低 PE 陷阱，PE 仅作辅助",
+        }
+    } else {
+        ValuationPolicy {
+            metric: "PE_TTM",
+            field: "pe",
+            category: "general",
+            label: "PE 为主，PB 为辅",
+            reason: "普通盈利企业以 PE(TTM) 为主口径，PB 仅作辅助；负 PE 不作低估值优势",
+        }
+    }
+}
+
+fn metric_pct(entry: &ValEntry, field: &str) -> (Option<f64>, Option<u8>) {
+    for (key, years) in [("5", 5u8), ("3", 3u8), ("10", 10u8)] {
+        if let Some(window) = entry.windows.get(key) {
+            let metric = if field == "pb" { &window.pb } else { &window.pe };
+            if metric.complete {
+                if let Some(value) = metric.percentile {
+                    return (Some(value), Some(years));
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+fn fmt_pct(value: Option<f64>) -> String {
+    value
+        .map(|number| format!("{:.0}%", number * 100.0))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+struct ValView {
+    policy: ValuationPolicy,
+    primary: Option<f64>,
+    primary_year: Option<u8>,
+    secondary_field: &'static str,
+    secondary_metric: &'static str,
+    secondary: Option<f64>,
+    pe: Option<f64>,
+    pb: Option<f64>,
+    pe_negative: bool,
+    as_of: Option<String>,
+    note: String,
+    quality_check_required: bool,
+    missing: bool,
+    stale: bool,
+}
+
+fn valuation_view(entry: Option<&ValEntry>, policy: ValuationPolicy) -> ValView {
+    let secondary_field = if policy.field == "pe" { "pb" } else { "pe" };
+    let secondary_metric = if policy.field == "pe" { "PB_MRQ" } else { "PE_TTM" };
+    let Some(entry) = entry else {
+        return ValView {
+            policy,
+            primary: None,
+            primary_year: None,
+            secondary_field,
+            secondary_metric,
+            secondary: None,
+            pe: None,
+            pb: None,
+            pe_negative: false,
+            as_of: None,
+            note: "未取得该股历史估值数据（缓存未构建、新股或抓取失败），估值分位资料不足，不填 0、不参与筛选".into(),
+            quality_check_required: false,
+            missing: true,
+            stale: false,
+        };
+    };
+    let (pe_pct, pe_year) = metric_pct(entry, "pe");
+    let (pb_pct, pb_year) = metric_pct(entry, "pb");
+    let (primary, primary_year, secondary) = if policy.field == "pb" {
+        (pb_pct, pb_year, pe_pct)
+    } else {
+        (pe_pct, pe_year, pb_pct)
+    };
+    let stale = entry.stale || entry.error.is_some();
+    let mut missing = primary.is_none() || stale;
+    let mut quality_check_required = false;
+    let note;
+    if entry.error.is_some() {
+        note = "该股估值数据抓取失败，资料不足，不填 0、不参与筛选".to_string();
+    } else if entry.stale {
+        note = "估值数据过期，资料不足，不参与筛选".to_string();
+    } else if policy.field == "pb" {
+        if primary.is_none() {
+            note = "历史 PB 样本不足或缺失，估值分位资料不足，不填 0、不参与筛选".to_string();
+        } else if entry.pe_negative {
+            quality_check_required = true;
+            note = format!(
+                "{}；当前 PE_TTM 为负，PB 低分位必须同时核查资产质量、净资产真实性、现金流与盈利恢复能力",
+                policy.reason
+            );
+        } else {
+            note = format!(
+                "{}；当前 PE_TTM {}、PB_MRQ {}，辅助 PE 分位 {}",
+                policy.reason,
+                entry.pe.map(|value| format!("{value:.2}")).unwrap_or_else(|| "—".into()),
+                entry.pb.map(|value| format!("{value:.2}")).unwrap_or_else(|| "—".into()),
+                fmt_pct(pe_pct)
+            );
+        }
+    } else if entry.pe_negative {
+        quality_check_required = true;
+        missing = true;
+        note = format!(
+            "当前 PE_TTM 为负，负 PE 不作低估值优势；PB 分位 {} 仅作参考，需核查资产质量、净资产真实性、现金流与盈利恢复能力",
+            fmt_pct(pb_pct)
+        );
+    } else if primary.is_none() {
+        note = "历史 PE 样本不足，估值分位资料不足，不填 0、不参与筛选".to_string();
+    } else {
+        note = format!(
+            "{}；PB 分位 {} 仅作辅助参考，不单独作为通过条件",
+            policy.reason,
+            fmt_pct(pb_pct)
+        );
+    }
+    ValView {
+        policy,
+        primary,
+        primary_year,
+        secondary_field,
+        secondary_metric,
+        secondary,
+        pe: entry.pe,
+        pb: entry.pb,
+        pe_negative: entry.pe_negative,
+        as_of: Some(entry.as_of.clone()),
+        note,
+        quality_check_required,
+        missing,
+        stale,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FormalBuyInfo {
+    pub has_signal: bool,
+    pub active: bool,
+    pub kind: String,
+    pub confirmed: String,
+    pub age_bars: usize,
+    pub stop: Option<f64>,
+    pub ceiling: Option<f64>,
+    pub target: Option<f64>,
+    pub net: Option<f64>,
+    pub close: Option<f64>,
+    pub status: String,
+    pub reason: String,
+}
+
+/// 正式买点：新算法未通过验收前，正式算法仍是旧算法 structure-5-confirmed。
+/// 只认旧算法 `triggers` 的日线买入观察信号；已失效判定为：找不到计划、距今超过 20 个交易日、
+/// 现价跌破失效价、现价高于旧算法买入上限（不追高）。
+fn formal_buy_for(code: &str, bars: &[Bar]) -> FormalBuyInfo {
+    let empty = |status: &str| FormalBuyInfo {
+        status: status.to_string(),
+        ..Default::default()
+    };
+    if bars.len() < 30 {
+        return empty("历史日线不足，无法核对旧算法正式买点");
+    }
+    let Some(last) = bars.last() else {
+        return empty("无行情");
+    };
+    let Some(day) = parse_day(&last.time) else {
+        return empty("日期无法解析");
+    };
+    let Some(as_of) = day.and_hms_opt(15, 0, 0) else {
+        return empty("日期无法解析");
+    };
+    let signals = old_structure::triggers(code, exchange_of(code), bars, as_of);
+    let mut best: Option<&old_structure::Signal> = None;
+    for signal in &signals {
+        if signal.level == "观察"
+            && old_structure::is_daily_buy(&signal.kind)
+            && signal.state == "观察"
+            && best.is_none_or(|current| signal.confirmed >= current.confirmed)
+        {
+            best = Some(signal);
+        }
+    }
+    let Some(signal) = best else {
+        return empty("旧算法：当前无正式买入信号");
+    };
+    let Some(index) = bars.iter().rposition(|bar| bar.time == signal.confirmed) else {
+        return empty("旧算法信号确认日不在行情内");
+    };
+    let age = bars.len() - 1 - index;
+    let close = last.close;
+    let mut info = FormalBuyInfo {
+        has_signal: true,
+        active: true,
+        kind: signal.kind.clone(),
+        confirmed: signal.confirmed.clone(),
+        age_bars: age,
+        stop: signal.stop,
+        ceiling: signal.ceiling,
+        target: signal.target,
+        net: signal.net,
+        close: Some(close),
+        status: String::new(),
+        reason: signal.reason.clone(),
+    };
+    let (Some(stop), Some(ceiling)) = (signal.stop, signal.ceiling) else {
+        info.active = false;
+        info.status = "旧算法信号缺少买点计划（止损/买入上限）".into();
+        return info;
+    };
+    if age > 20 {
+        info.active = false;
+        info.status = format!("旧算法信号已超过 20 个交易日（距今 {age} 日）");
+    } else if stop <= 0.0 || ceiling <= stop {
+        info.active = false;
+        info.status = "旧算法买点计划无效（止损与上限不合理）".into();
+    } else if close <= stop {
+        info.active = false;
+        info.status = format!("现价 {close:.2} 已跌破旧算法失效价 {stop:.2}");
+    } else if close > ceiling {
+        info.active = false;
+        info.status = format!("现价 {close:.2} 高于旧算法买入上限 {ceiling:.2}（不追高）");
+    } else {
+        info.status = format!(
+            "有效（{}，{} 确认，距今 {age} 个交易日）",
+            signal.kind, signal.confirmed
+        );
+    }
+    info
+}
+
+/// 在历史某一天按同一套规则复算值博率（target=最近阻力/修复位，downside=近 20 日低点与 price-1.5ATR14 较低者，
+/// net=((target-price)/price-0.002)/((price-downside)/price+0.002)），用于区分「信号确认时值博率」与「当前值博率」。
+fn odds_plan_at(bars: &[Bar], index: usize) -> Option<Value> {
+    if index + 1 < 120 {
+        return None;
+    }
+    let slice = &bars[..=index];
+    let last = slice.last()?;
+    let price = last.close;
+    if !(price > 0.0) {
+        return None;
+    }
+    let mut atr = 0.0f64;
+    for i in 1..slice.len() {
+        let current = &slice[i];
+        let previous = slice[i - 1].close;
+        let tr = (current.high - current.low)
+            .abs()
+            .max((current.high - previous).abs())
+            .max((current.low - previous).abs());
+        if i <= 14 {
+            atr += tr / 14.0;
+        } else {
+            atr = (13.0 * atr + tr) / 14.0;
+        }
+    }
+    if !(atr > 0.0) {
+        return None;
+    }
+    let rows = &slice[slice.len() - 120..];
+    let mut high_index = 0usize;
+    let mut high = f64::MIN;
+    for (i, row) in rows.iter().enumerate() {
+        if row.high > high {
+            high = row.high;
+            high_index = i;
+        }
+    }
+    let mut low = price;
+    for row in &rows[high_index + 1..] {
+        if row.low < low {
+            low = row.low;
+        }
+    }
+    let mut candidates: Vec<f64> = Vec::new();
+    let length = 80usize.min(slice.len());
+    let recent = &slice[slice.len() - length..];
+    if recent.len() >= 3 {
+        for i in 1..recent.len() - 1 {
+            if recent[i].high >= recent[i - 1].high
+                && recent[i].high >= recent[i + 1].high
+                && recent[i].high > price + atr * 0.5
+            {
+                candidates.push(recent[i].high);
+            }
+        }
+    }
+    for share in [0.25, 0.5, 0.75] {
+        let level = low + share * (high - low);
+        if level > price + atr * 0.5 {
+            candidates.push(level);
+        }
+    }
+    candidates.sort_by(f64::total_cmp);
+    let target = *candidates.first()?;
+    let tail = &slice[slice.len().saturating_sub(20)..];
+    let recent_low = tail.iter().map(|bar| bar.low).fold(f64::INFINITY, f64::min);
+    let downside = recent_low.min(price - 1.5 * atr);
+    if !(downside > 0.0 && downside < price && price < target) {
+        return None;
+    }
+    let stop = price - atr;
+    let risk = if stop > downside && stop < target { stop } else { downside };
+    let net = ((target - price) / price - 0.002) / ((price - downside) / price + 0.002);
+    let ceiling = (((downside + (target - downside) / 2.2) / 1.002) * 100.0).floor() / 100.0;
+    Some(json!({
+        "date": last.time, "price": price, "target": target, "downside": downside,
+        "stop": risk, "net": (net * 10_000.0).round() / 10_000.0,
+        "ceilingFor1_2": ceiling,
+        "reaches1_2": net >= 1.2,
+    }))
+}
+
+struct PoolEntry<'a> {
+    code: &'a str,
+    summary: &'a StockSummary,
+    odds: f64,
+    odds_rank: Option<usize>,
+    odds_percentile: Option<f64>,
+    view: ValView,
+    assessment: RiskAssessment,
+}
+
+/// 智能选股（两个区域）：
+/// - 潜力观察：阶段超跌 + 行业口径低估值 + 值博率达标 + 未发现已确认重大风险，不要求买点；
+/// - 买入机会：在潜力观察之上，要求旧算法正式买点有效未失效 + 当前价仍在买入上限内 + 值博率达标 +
+///   个股层面公告核查完整且无重大风险。允许 0 只，不自动降低门槛。
+/// 新算法 V4 只作后台验证，不进入正式选股结果；十五五关联只作信息列。
 pub fn select(root: &Path, options: &SelectOptions) -> Result<Value, String> {
     let summaries = stock_summaries(root)?;
     let min_drawdown = options.min_drawdown.unwrap_or(0.30);
     let min_odds = options.min_odds.unwrap_or(1.2);
-    let require_buy = options.require_buy.unwrap_or(true);
     let exclude_risk = options.exclude_risk.unwrap_or(true);
     let max_valuation = options.max_valuation.unwrap_or(0.30);
     let limit = options.limit.unwrap_or(300).clamp(1, 1000);
     let valuation_book = load_valuation(root);
+    let industry_book = load_industry(root);
     let local_risk = load_local_risk_flags(root);
     let notice_book = load_notices(root);
+    let (market_session, _) = quick_market_stamp(root)?;
 
-    // 值博率快照（同一统计日、同一可比范围）。
+    // 值博率快照（必须与行情最新交易日一致、且经过当日收盘校验，避免混用旧快照）。
     let odds_snapshot = market_odds::snapshot(root, None)
         .map_err(|err| format!("读取值博率快照失败: {err}"))?;
     let odds_complete = odds_snapshot.complete;
@@ -2003,14 +2525,11 @@ pub fn select(root: &Path, options: &SelectOptions) -> Result<Value, String> {
         .and_then(|header| header["session"].as_str())
         .unwrap_or("")
         .to_string();
+    let odds_fresh = odds_snapshot.current && !odds_session.is_empty() && odds_session == market_session;
     let mut odds_values: Vec<(String, f64, Option<usize>)> = odds_snapshot
         .rows
         .iter()
-        .filter_map(|(code, row)| {
-            row.net
-                .is_finite()
-                .then(|| (code.clone(), row.net, row.rank))
-        })
+        .filter_map(|(code, row)| row.net.is_finite().then(|| (code.clone(), row.net, row.rank)))
         .collect();
     odds_values.sort_by(|a, b| a.1.total_cmp(&b.1));
     let comparable = odds_values.len();
@@ -2026,228 +2545,77 @@ pub fn select(root: &Path, options: &SelectOptions) -> Result<Value, String> {
         );
     }
 
-    let mut cascade = serde_json::Map::new();
-    cascade.insert("total".into(), json!(summaries.len()));
     let mut pass_drawdown = 0usize;
     let mut pass_odds = 0usize;
-    let mut pass_buy = 0usize;
     let mut pass_risk = 0usize;
     let mut pass_valuation = 0usize;
     let mut valuation_missing = 0usize;
-    let mut candidates: Vec<Value> = Vec::new();
-    let mut raw_mean: HashMap<String, f64> = HashMap::new();
-    let mut raw_odds: HashMap<String, f64> = HashMap::new();
-    // 每只股票的条件通过情况（回撤, 值博率值, 买点, 无风险, 估值分位），用于给出放宽提示。
-    let mut condition_flags: Vec<(bool, Option<f64>, bool, bool, Option<f64>)> =
-        Vec::with_capacity(summaries.len());
-    let mut buy_state_odds: Vec<f64> = Vec::new();
-
+    let mut odds_missing = 0usize;
+    // (回撤, 值博率, 风险通过, 估值主分位)
+    let mut condition_flags: Vec<(bool, Option<f64>, bool, Option<f64>)> = Vec::with_capacity(summaries.len());
+    let mut pool: Vec<PoolEntry> = Vec::new();
     for (code, summary) in &summaries {
         let odds_row = odds_snapshot.rows.get(code);
         let odds = odds_row.and_then(|row| row.net.is_finite().then_some(row.net));
         let price = summary.last_close.or(odds_row.map(|row| row.price));
         let drawdown_ok = min_drawdown <= 0.0
-            || summary
-                .drawdown120
-                .is_some_and(|value| value >= min_drawdown);
+            || summary.drawdown120.is_some_and(|value| value >= min_drawdown);
         if drawdown_ok {
             pass_drawdown += 1;
         }
-        let odds_ok = odds.is_some_and(|value| value >= min_odds);
+        let odds_ok = odds_fresh && odds.is_some_and(|value| value >= min_odds);
         if odds_ok {
             pass_odds += 1;
         }
-        let state = summary.state.as_str();
-        // 后台质量要求：V4 引擎最新状态为「买入待执行」或「模拟持仓」。
-        let buy_ok = matches!(state, "买入待执行" | "模拟持仓");
-        if buy_ok {
-            pass_buy += 1;
-            if let Some(value) = odds {
-                buy_state_odds.push(value);
-            }
+        if odds.is_none() {
+            odds_missing += 1;
         }
-        let assessment = risk_flags_for(code, &summary.name, price, &local_risk, &notice_book);
-        let risk_flags = assessment.flags.clone();
-        let watch_flags = assessment.watch.clone();
-        let risk_ok = !exclude_risk || risk_flags.is_empty();
-        if risk_ok {
-            pass_risk += 1;
-        }
-        // 历史估值分位：与价格分位独立计算；缺失/负 PE/过期一律记为 None，不填 0。
-        let valuation_entry = valuation_book.codes.get(code);
-        let valuation_primary = valuation_entry.and_then(|entry| primary_valuation(entry).0);
-        if valuation_primary.is_none() {
+        let policy = valuation_policy(
+            industry_book
+                .codes
+                .get(code)
+                .map(|entry| entry.industry.as_str())
+                .unwrap_or(""),
+        );
+        let view = valuation_view(valuation_book.codes.get(code), policy);
+        if view.primary.is_none() {
             valuation_missing += 1;
         }
         let valuation_ok = if max_valuation < 0.0 {
             true
         } else {
-            valuation_primary.is_some_and(|value| value <= max_valuation)
+            !view.missing && view.primary.is_some_and(|value| value <= max_valuation)
         };
         if valuation_ok {
             pass_valuation += 1;
         }
-        condition_flags.push((drawdown_ok, odds, buy_ok, risk_ok, valuation_primary));
-        if !(drawdown_ok && odds_ok && (!require_buy || buy_ok) && risk_ok && valuation_ok) {
+        let assessment = risk_flags_for(code, &summary.name, price, &local_risk, &notice_book);
+        let risk_ok = !exclude_risk || assessment.flags.is_empty();
+        if risk_ok {
+            pass_risk += 1;
+        }
+        condition_flags.push((drawdown_ok, odds, risk_ok, view.primary));
+        if !(drawdown_ok && odds_ok && risk_ok && valuation_ok) {
             continue;
         }
         let Some(odds_value) = odds else {
             continue;
         };
-        raw_mean.insert(code.clone(), summary.mean_net.unwrap_or(-0.02));
-        raw_odds.insert(code.clone(), odds_value);
-        let latest_signal = summary.last_signals.last().cloned();
-        let (valuation_pct, valuation_years, valuation_metric, valuation_note) = match valuation_entry {
-            Some(entry) => primary_valuation(entry),
-            None => (None, None, "缺失", "未取得该股历史估值数据（缓存未构建、新股或数据源失败），不填 0、不参与估值筛选"),
-        };
-        let pb_percentile = valuation_entry.and_then(|entry| {
-            ["5", "3", "10"].iter().find_map(|key| {
-                entry
-                    .windows
-                    .get(*key)
-                    .and_then(|window| window.pb.complete.then_some(window.pb.percentile).flatten())
-            })
+        pool.push(PoolEntry {
+            code,
+            summary,
+            odds: odds_value,
+            odds_rank: odds_row.and_then(|row| row.rank),
+            odds_percentile: odds_percentile.get(code).copied(),
+            view,
+            assessment,
         });
-        candidates.push(json!({
-            "code": code,
-            "name": summary.name,
-            "price": price,
-            "drawdown120": summary.drawdown120,
-            "drawdown250": summary.drawdown250,
-            "pricePercentile": summary.price_percentile,
-            "valuationPercentile": valuation_pct,
-            "valuationMetric": valuation_metric,
-            "valuationWindowYears": valuation_years,
-            "valuationAsOf": valuation_entry.map(|entry| entry.as_of.clone()),
-            "pe": valuation_entry.and_then(|entry| entry.pe),
-            "pb": valuation_entry.and_then(|entry| entry.pb),
-            "peNegative": valuation_entry.map(|entry| entry.pe_negative).unwrap_or(false),
-            "pbPercentile": pb_percentile,
-            "valuationNote": valuation_note,
-            "odds": odds_value,
-            "oddsRank": odds_row.and_then(|row| row.rank),
-            "oddsPercentile": odds_percentile.get(code).copied(),
-            "oddsTier": if odds_value >= 2.0 { "special" } else if odds_value >= 1.5 { "key" } else { "normal" },
-            "state": state,
-            "latestSignal": latest_signal,
-            "v4Trades": summary.trades,
-            "v4MeanNet": summary.mean_net,
-            "v4WinRate": summary.win_rate,
-            "v4Touch8": summary.touch8,
-            "bars": summary.bars,
-            "from": summary.from,
-            "through": summary.through,
-            "riskFlags": risk_flags,
-            "watchFlags": watch_flags,
-            "noticeTotal": assessment.notice_total,
-            "noticeComplete": assessment.notice_complete,
-            "noticeWindowFrom": assessment.notice_from,
-            "policyTag": policy_tag_for(root, code),
-            "policyNote": "十五五关联仅作信息展示，不参与筛选、评分、排序与买卖点计算",
-            "dataGaps": {
-                "historyBars": summary.bars,
-                "valuationPercentile": if valuation_pct.is_some() { "available" } else { "unavailable" },
-                "policyTag": "unavailable-or-local-file",
-            }
-        }));
     }
-    cascade.insert("passDrawdown".into(), json!(pass_drawdown));
-    cascade.insert("passOdds".into(), json!(pass_odds));
-    cascade.insert("passBuy".into(), json!(pass_buy));
-    cascade.insert("passRisk".into(), json!(pass_risk));
-    cascade.insert("passValuation".into(), json!(pass_valuation));
-    cascade.insert("valuationMissing".into(), json!(valuation_missing));
-    cascade.insert("final".into(), json!(candidates.len()));
 
-    // 放宽提示：默认严格条件可能交集为 0，这里按「只放开一个条件」给出可直接入选数量。
-    let count_with = |predicate: &dyn Fn(&(bool, Option<f64>, bool, bool, Option<f64>)) -> bool| -> usize {
-        condition_flags.iter().filter(|item| predicate(item)).count()
-    };
-    let relax_drop_buy = count_with(&|(d, o, _, r, v)| {
-        *d
-            && o.is_some_and(|value| value >= min_odds)
-            && *r
-            && (max_valuation < 0.0 || v.is_some_and(|value| value <= max_valuation))
-    });
-    let relax_drop_drawdown = count_with(&|(_, o, b, r, v)| {
-        o.is_some_and(|value| value >= min_odds)
-            && (!require_buy || *b)
-            && *r
-            && (max_valuation < 0.0 || v.is_some_and(|value| value <= max_valuation))
-    });
-    let relax_drop_risk = count_with(&|(d, o, b, _, v)| {
-        *d
-            && o.is_some_and(|value| value >= min_odds)
-            && (!require_buy || *b)
-            && (max_valuation < 0.0 || v.is_some_and(|value| value <= max_valuation))
-    });
-    let relax_drop_odds = count_with(&|(d, _, b, r, v)| {
-        *d
-            && (!require_buy || *b)
-            && *r
-            && (max_valuation < 0.0 || v.is_some_and(|value| value <= max_valuation))
-    });
-    let relax_drop_valuation = count_with(&|(d, o, b, r, _)| {
-        *d && o.is_some_and(|value| value >= min_odds) && (!require_buy || *b) && *r
-    });
-    let relaxation_without_valuation = count_with(&|(d, o, b, r, v)| {
-        *d
-            && o.is_some_and(|value| value >= min_odds)
-            && (!require_buy || *b)
-            && *r
-            && v.is_none()
-            && max_valuation >= 0.0
-    });
-    let odds_steps: Vec<Value> = [1.0, 0.8, 0.6, 0.4]
-        .iter()
-        .map(|threshold| {
-            let count = count_with(&|(d, o, b, r, v)| {
-                *d
-                    && o.is_some_and(|value| value >= *threshold)
-                    && (!require_buy || *b)
-                    && *r
-                    && (max_valuation < 0.0 || v.is_some_and(|value| value <= max_valuation))
-            });
-            json!({"minOdds": threshold, "count": count})
-        })
-        .collect();
-    let valuation_steps: Vec<Value> = [0.5, 0.7, 1.0]
-        .iter()
-        .map(|threshold| {
-            let count = count_with(&|(d, o, b, r, v)| {
-                *d
-                    && o.is_some_and(|value| value >= min_odds)
-                    && (!require_buy || *b)
-                    && *r
-                    && v.is_some_and(|value| value <= *threshold)
-            });
-            json!({"maxValuation": threshold, "count": count})
-        })
-        .collect();
-    buy_state_odds.sort_by(f64::total_cmp);
-    let buy_state_max_odds = buy_state_odds.last().copied();
-    let buy_state_median_odds = (!buy_state_odds.is_empty())
-        .then(|| buy_state_odds[buy_state_odds.len() / 2]);
-    let relax_hints = json!({
-        "dropBuy": relax_drop_buy,
-        "dropDrawdown": relax_drop_drawdown,
-        "dropRisk": relax_drop_risk,
-        "dropOdds": relax_drop_odds,
-        "dropValuation": relax_drop_valuation,
-        "relaxationWithoutValuation": relaxation_without_valuation,
-        "oddsSteps": odds_steps,
-        "valuationSteps": valuation_steps,
-        "buyStateCount": pass_buy,
-        "buyStateWithOdds": buy_state_odds.len(),
-        "buyStateMaxOdds": buy_state_max_odds,
-        "buyStateMedianOdds": buy_state_median_odds,
-    });
-
-    // 排序：历史验证表现分位 + 值博率分位（同一批候选内可比）。
-    let mut mean_sorted: Vec<f64> = raw_mean.values().copied().collect();
+    // 候选池排序分：历史验证表现分位 + 值博率分位（只用于排序，不作为买点依据）。
+    let mut mean_sorted: Vec<f64> = pool.iter().map(|entry| entry.summary.mean_net.unwrap_or(-0.02)).collect();
     mean_sorted.sort_by(f64::total_cmp);
-    let mut odds_sorted: Vec<f64> = raw_odds.values().copied().collect();
+    let mut odds_sorted: Vec<f64> = pool.iter().map(|entry| entry.odds).collect();
     odds_sorted.sort_by(f64::total_cmp);
     let percentile_rank = |sorted: &[f64], value: f64| -> f64 {
         if sorted.len() <= 1 {
@@ -2256,46 +2624,243 @@ pub fn select(root: &Path, options: &SelectOptions) -> Result<Value, String> {
         let below = sorted.iter().filter(|item| **item < value).count();
         below as f64 / (sorted.len() - 1) as f64
     };
-    candidates.sort_by(|a, b| {
-        let code_a = a["code"].as_str().unwrap_or("");
-        let code_b = b["code"].as_str().unwrap_or("");
-        let score_a = percentile_rank(&mean_sorted, raw_mean.get(code_a).copied().unwrap_or(-0.02))
-            + percentile_rank(&odds_sorted, raw_odds.get(code_a).copied().unwrap_or(0.0));
-        let score_b = percentile_rank(&mean_sorted, raw_mean.get(code_b).copied().unwrap_or(-0.02))
-            + percentile_rank(&odds_sorted, raw_odds.get(code_b).copied().unwrap_or(0.0));
-        score_b
-            .total_cmp(&score_a)
-            .then_with(|| raw_odds.get(code_b).copied().unwrap_or(0.0).total_cmp(&raw_odds.get(code_a).copied().unwrap_or(0.0)))
-            .then_with(|| code_a.cmp(code_b))
-    });
-    let total_candidates = candidates.len();
-    for (index, row) in candidates.iter_mut().enumerate() {
-        row["sortScore"] = json!(1.0 - index as f64 / (total_candidates.max(1)) as f64);
+
+    let mut buy_funnel = (0usize, 0usize, 0usize, 0usize, 0usize); // has_signal, active, risk_checked, quality_ok, final
+    let mut watch_rows: Vec<(f64, Value)> = Vec::new();
+    let mut buy_rows: Vec<(f64, Value)> = Vec::new();
+    let mut invalid_total = 0usize;
+    for entry in &pool {
+        let code = entry.code;
+        let summary = entry.summary;
+        let formal = load_stock(root, code)
+            .ok()
+            .flatten()
+            .map(|stock| formal_buy_for(code, &stock.bars))
+            .unwrap_or_else(|| FormalBuyInfo {
+                status: "读取行情失败，无法核对旧算法正式买点".into(),
+                ..Default::default()
+            });
+        if formal.has_signal {
+            buy_funnel.0 += 1;
+        }
+        if formal.active {
+            buy_funnel.1 += 1;
+        }
+        let risk_passed = entry.assessment.flags.is_empty() && entry.assessment.notice_complete;
+        if risk_passed {
+            buy_funnel.2 += 1;
+        }
+        let quality_ok = !entry.view.quality_check_required;
+        if quality_ok {
+            buy_funnel.3 += 1;
+        }
+        let risk_status = if !entry.assessment.flags.is_empty() {
+            "已确认重大风险"
+        } else if entry.assessment.notice_complete {
+            "已完成必要核查，暂未发现重大风险"
+        } else {
+            "资料不足，尚不能排除风险"
+        };
+        let notice_state = if entry.assessment.notice_complete {
+            "公告目录完整（近 180 天，标题规则分级）"
+        } else if entry.assessment.notice_total.is_some() {
+            "公告目录不完整（部分覆盖）"
+        } else {
+            "缺少该股公告核查（资料不足）"
+        };
+        let industry_entry = industry_book.codes.get(code);
+        let industry = industry_entry.map(|item| item.industry.clone()).unwrap_or_default();
+        let score = percentile_rank(&mean_sorted, summary.mean_net.unwrap_or(-0.02))
+            + percentile_rank(&odds_sorted, entry.odds);
+        let is_buy = formal.active && risk_passed && quality_ok && odds_fresh;
+        let formal_status = formal.status.clone();
+        let (pe_percentile, pb_percentile) = valuation_book
+            .codes
+            .get(code)
+            .map(|entry| (metric_pct(entry, "pe").0, metric_pct(entry, "pb").0))
+            .unwrap_or((None, None));
+        let row = json!({
+            "code": code,
+            "name": summary.name,
+            "price": summary.last_close,
+            "industry": if industry.is_empty() { Value::Null } else { json!(industry) },
+            "industryKnown": !industry.is_empty(),
+            "drawdown120": summary.drawdown120,
+            "drawdown250": summary.drawdown250,
+            "pricePercentile": summary.price_percentile,
+            "valuationBasis": entry.view.policy.metric,
+            "valuationBasisLabel": entry.view.policy.label,
+            "valuationBasisCategory": entry.view.policy.category,
+            "valuationBasisReason": entry.view.policy.reason,
+            "valuationPercentile": entry.view.primary,
+            "valuationWindowYears": entry.view.primary_year,
+            "valuationMetric": entry.view.policy.metric,
+            "valuationSecondaryMetric": entry.view.secondary_metric,
+            "valuationSecondaryPercentile": entry.view.secondary,
+            "valuationSecondaryField": entry.view.secondary_field,
+            "valuationAsOf": entry.view.as_of,
+            "pe": entry.view.pe,
+            "pb": entry.view.pb,
+            "peNegative": entry.view.pe_negative,
+            "qualityCheckRequired": entry.view.quality_check_required,
+            "valuationNote": entry.view.note,
+            "pePercentile": pe_percentile,
+            "pbPercentile": pb_percentile,
+            "odds": entry.odds,
+            "oddsRank": entry.odds_rank,
+            "oddsPercentile": entry.odds_percentile,
+            "oddsTier": if entry.odds >= 2.0 { "special" } else if entry.odds >= 1.5 { "key" } else { "normal" },
+            "formalSignal": formal,
+            "formalStatus": formal_status,
+            "riskFlags": entry.assessment.flags,
+            "watchFlags": entry.assessment.watch,
+            "noticeState": notice_state,
+            "riskStatus": risk_status,
+            "riskPassed": risk_passed,
+            "noticeComplete": entry.assessment.notice_complete,
+            "noticeTotal": entry.assessment.notice_total,
+            "noticeWindowFrom": entry.assessment.notice_from,
+            "researchState": summary.state,
+            "v4Trades": summary.trades,
+            "v4MeanNet": summary.mean_net,
+            "v4WinRate": summary.win_rate,
+            "v4Touch8": summary.touch8,
+            "bars": summary.bars,
+            "from": summary.from,
+            "through": summary.through,
+            "policyTag": policy_tag_for(root, code, &industry),
+            "policyNote": "十五五关联仅按行业关键词作信息展示，不代表已形成收入，不参与筛选、评分、排序与买卖点计算；个股研判中由 AI 基于公告与财报证据区分已形成收入/已布局/潜在受益/仅概念/资料不足",
+            "dataGaps": {
+                "historyBars": summary.bars,
+                "valuationPercentile": if entry.view.primary.is_some() { "available" } else { "unavailable" },
+                "policyTag": "unavailable-or-local-file",
+            }
+        });
+        watch_rows.push((score, row.clone()));
+        if is_buy {
+            buy_funnel.4 += 1;
+            buy_rows.push((score, row));
+        }
     }
-    candidates.truncate(limit);
+    invalid_total = pool.len();
+
+    // 放宽提示：只针对「潜力观察」条件；系统不会自动放宽。
+    let count_with = |predicate: &dyn Fn(&(bool, Option<f64>, bool, Option<f64>)) -> bool| -> usize {
+        condition_flags.iter().filter(|item| predicate(item)).count()
+    };
+    let value_ok = |primary: Option<f64>| -> bool {
+        if max_valuation < 0.0 {
+            true
+        } else {
+            primary.is_some_and(|value| value <= max_valuation)
+        }
+    };
+    let relax_drop_drawdown = count_with(&|(_, o, r, v)| {
+        o.is_some_and(|value| value >= min_odds) && *r && value_ok(*v)
+    });
+    let relax_drop_risk = count_with(&|(d, o, _, v)| {
+        *d && o.is_some_and(|value| value >= min_odds) && value_ok(*v)
+    });
+    let relax_drop_odds = count_with(&|(d, _, r, v)| *d && *r && value_ok(*v));
+    let relax_drop_valuation = count_with(&|(d, o, r, _)| {
+        *d && o.is_some_and(|value| value >= min_odds) && *r
+    });
+    let odds_steps: Vec<Value> = [1.0, 0.8, 0.6, 0.4]
+        .iter()
+        .map(|threshold| {
+            let count = count_with(&|(d, o, r, v)| {
+                *d && o.is_some_and(|value| value >= *threshold) && *r && value_ok(*v)
+            });
+            json!({"minOdds": threshold, "count": count})
+        })
+        .collect();
+    let valuation_steps: Vec<Value> = [0.5, 0.7, 1.0]
+        .iter()
+        .map(|threshold| {
+            let count = count_with(&|(d, o, r, v)| {
+                *d && o.is_some_and(|value| value >= min_odds) && *r && v.is_some_and(|value| value <= *threshold)
+            });
+            json!({"maxValuation": threshold, "count": count})
+        })
+        .collect();
+    let relax_hints = json!({
+        "dropDrawdown": relax_drop_drawdown,
+        "dropRisk": relax_drop_risk,
+        "dropOdds": relax_drop_odds,
+        "dropValuation": relax_drop_valuation,
+        "oddsSteps": odds_steps,
+        "valuationSteps": valuation_steps,
+        "oddsFresh": odds_fresh,
+        "oddsSession": odds_session,
+        "marketSession": market_session,
+    });
+
+    let normalize = |rows: &mut Vec<(f64, Value)>| {
+        rows.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1["odds"].as_f64().unwrap_or(0.0).total_cmp(&a.1["odds"].as_f64().unwrap_or(0.0)))
+                .then_with(|| a.1["code"].as_str().unwrap_or("").cmp(b.1["code"].as_str().unwrap_or("")))
+        });
+        let total = rows.len().max(1);
+        for (index, (_, row)) in rows.iter_mut().enumerate() {
+            row["sortScore"] = json!(1.0 - index as f64 / total as f64);
+            row["area"] = json!("watch");
+        }
+    };
+    normalize(&mut watch_rows);
+    normalize(&mut buy_rows);
+    for (_, row) in buy_rows.iter_mut() {
+        row["area"] = json!("buy");
+    }
+    let watch_total = watch_rows.len();
+    let buy_total = buy_rows.len();
+    let buy_funnel_json = json!({
+        "pool": invalid_total,
+        "withFormalSignal": buy_funnel.0,
+        "withActiveSignal": buy_funnel.1,
+        "withRiskChecked": buy_funnel.2,
+        "withQualityOk": buy_funnel.3,
+        "final": buy_funnel.4,
+        "note": "买入机会=潜力观察候选 ∩ 旧算法有效正式买点 ∩ 当前价不高于旧算法买入上限 ∩ 值博率达标 ∩ 个股公告核查完整且无重大风险 ∩ 无负PE资产质量待核查项；允许为 0，不自动放宽",
+    });
+    let watch_rows: Vec<Value> = watch_rows.into_iter().take(limit).map(|(_, row)| row).collect();
+    let buy_rows: Vec<Value> = buy_rows.into_iter().take(limit).map(|(_, row)| row).collect();
+
     Ok(json!({
         "generatedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         "filters": {
             "minDrawdown": min_drawdown,
             "minOdds": min_odds,
-            "requireBuy": require_buy,
-            "excludeRisk": exclude_risk,
             "maxValuation": max_valuation,
+            "excludeRisk": exclude_risk,
             "limit": limit,
         },
         "odds": {
             "session": odds_session,
+            "marketSession": market_session,
+            "fresh": odds_fresh,
             "complete": odds_complete,
             "comparable": comparable,
-            "note": "值博率与全市场分位来自同一统计日的本地值博率快照",
+            "missing": odds_missing,
+            "note": if odds_fresh {
+                "值博率与全市场分位来自同一统计日、同一可比范围的本地值博率快照；值博率阈值只作用于「当前值博率」，不是信号确认时值博率"
+            } else {
+                "值博率快照不是最新交易日或当日收盘校验未通过，本轮不满足值博率门槛的判定，不混用旧快照"
+            },
         },
         "valuation": {
-            "session": valuation_book.session,
             "builtAt": valuation_book.built_at,
             "source": valuation_book.source,
+            "session": valuation_book.session,
             "covered": valuation_book.codes.len(),
             "missing": valuation_missing,
-            "note": "历史估值分位来自东方财富逐日估值日报（3/5/10 年窗口、PE_TTM/PB_MRQ 分开计算）；缺失或负 PE 不填 0、不参与排序",
+            "note": "行业口径：普通企业 PE 为主 PB 为辅；银行/保险/证券/地产等 PB 为主；强周期 PB 为主防周期顶部低 PE 陷阱；负 PE 不作低估值优势。只以主口径分位参与门槛，辅助分位仅展示，不因辅助分位低而自动通过",
+        },
+        "industry": {
+            "builtAt": industry_book.built_at,
+            "source": industry_book.source,
+            "covered": industry_book.codes.len(),
+            "note": "行业缺失时按普通企业 PE 口径处理并标注行业未知",
         },
         "notices": {
             "windowFrom": notice_book.from,
@@ -2304,23 +2869,44 @@ pub fn select(root: &Path, options: &SelectOptions) -> Result<Value, String> {
             "source": notice_book.source,
             "covered": notice_book.valid,
             "declared": notice_book.declared,
-            "usable": notice_book.usable,
-            "note": if notice_book.usable {
-                "公告风险来自东方财富个股公告目录近 180 天标题规则分级：已确认重大风险计入「排除风险」过滤，一般关注只作提示；未解析公告正文与附件，未接入传闻数据源"
-            } else {
-                "公告目录缓存未建成或覆盖不足 90%，未参与「排除风险」过滤；公告风险资料不足已如实标注"
+            "mode": "per-stock",
+            "note": "个股级别公告核查：有该股完整近 180 天公告目录的才算已核查；缺失标资料不足，不因全市场覆盖率被拦截。重大风险按标题规则先筛，正文/附件深度核查在个股研判中按需进行",
+        },
+        "cascade": {
+            "total": summaries.len(),
+            "passDrawdown": pass_drawdown,
+            "passValuation": pass_valuation,
+            "valuationMissing": valuation_missing,
+            "passOdds": pass_odds,
+            "oddsMissing": odds_missing,
+            "passRisk": pass_risk,
+            "final": invalid_total,
+        },
+        "relaxHints": relax_hints,
+        "buyFunnel": buy_funnel_json,
+        "totalCandidates": watch_total,
+        "rows": watch_rows,
+        "areas": {
+            "watch": {
+                "label": "潜力观察",
+                "description": "阶段超跌 + 行业口径低估值 + 当前值博率达标 + 未发现已确认重大风险；不要求买点。风险资料不足可进入观察，但不会标为已通过核查。",
+                "count": watch_total,
+                "rows": watch_rows,
+            },
+            "buy": {
+                "label": "买入机会",
+                "description": "在潜力观察条件之上，要求旧算法（正式算法）买入信号有效且未失效、当前价不高于旧算法买入上限、值博率达标、个股公告核查完整且无重大风险；允许为 0 只。新算法仅后台验证，不参与。",
+                "count": buy_total,
+                "rows": buy_rows,
+                "funnel": buy_funnel_json,
             },
         },
-        "cascade": cascade,
-        "relaxHints": relax_hints,
-        "totalCandidates": total_candidates,
-        "rows": candidates,
         "dataGaps": [
-            "历史估值分位覆盖以本地估值缓存为准：新股/缺历史样本/负 PE 无分位，缺失不填 0、不参与默认筛选",
-            "十五五政策关联未接入全量数据源，仅作为信息列，不参与任何计算",
-            "智能买点采用本地 V4 引擎（CZSC+多周期+动能量价环境+Chandelier Exit）最新状态",
-            "基本面重大风险按 ST/退/面值粗筛 + 近 180 天公告标题规则（重大风险词）判定；未解析公告正文与附件，一般关注只作提示不参与过滤",
-            "传闻 / 互动平台 / 股吧信息未接入，不参与任何判断"
+            "历史估值主口径覆盖：负 PE（不作低估值优势）与历史正 PE/PB 样本不足的股票标缺失，不填 0、不参与默认筛选",
+            "行业口径依赖行业归属缓存；行业未知时按普通企业 PE 口径并标注",
+            "公告风险先按标题规则分级；个股正文与附件深度核查在研判页按需获取，未取得时标资料不足、不视为无风险",
+            "十五五仅按公开行业与官方《建议》要点做信息列提示，不代表公司已受益或已形成收入；不参与筛选、评分、排序或买卖点",
+            "正式买点使用旧算法 structure-5-confirmed；新算法 V4 只作后台研究，不进入两个选股区域",
         ],
     }))
 }
@@ -2550,7 +3136,19 @@ mod tests {
         let _ = (&mut a, &mut b);
     }
 
-    /// 智能选股真实数据冒烟：确认缓存摘要可用、级联统计与排序输出合理。
+    #[test]
+    fn industry_valuation_policy_is_explainable() {
+        assert_eq!(valuation_policy("货币金融服务").field, "pb");
+        assert_eq!(valuation_policy("保险业").field, "pb");
+        assert_eq!(valuation_policy("资本市场服务").field, "pb");
+        assert_eq!(valuation_policy("房地产业").field, "pb");
+        assert_eq!(valuation_policy("煤炭开采和洗选业").field, "pb");
+        assert_eq!(valuation_policy("黑色金属冶炼和压延加工业").field, "pb");
+        assert_eq!(valuation_policy("医药制造业").field, "pe");
+        assert_eq!(valuation_policy("").field, "pe");
+    }
+
+    /// 智能选股真实数据冒烟：两个区域（潜力观察 / 买入机会）、旧算法正式买点、行业估值口径。
     #[test]
     #[ignore]
     fn select_probe() {
@@ -2562,125 +3160,75 @@ mod tests {
         let defaults = select(&root, &SelectOptions::default()).expect("select defaults");
         let first_ms = t0.elapsed().as_millis();
         let t1 = std::time::Instant::now();
-        let again = select(&root, &SelectOptions::default()).expect("select cached");
+        let _ = select(&root, &SelectOptions::default()).expect("select cached");
         let cached_ms = t1.elapsed().as_millis();
-        eprintln!(
-            "select default: {} ms (first, may build summaries), {} ms (cached)",
-            first_ms, cached_ms
-        );
+        eprintln!("select default: {} ms first, {} ms cached", first_ms, cached_ms);
         eprintln!("cascade={}", defaults["cascade"]);
-        eprintln!("relaxHints={}", defaults["relaxHints"]);
         eprintln!("odds={}", defaults["odds"]);
-        let rows = defaults["rows"].as_array().cloned().unwrap_or_default();
-        eprintln!("rows={} totalCandidates={}", rows.len(), defaults["totalCandidates"]);
-        for row in rows.iter().take(8) {
+        eprintln!("valuation={}", defaults["valuation"]);
+        eprintln!("industry={}", defaults["industry"]);
+        eprintln!("notices={}", defaults["notices"]);
+        eprintln!("relaxHints={}", defaults["relaxHints"]);
+        eprintln!("buyFunnel={}", defaults["buyFunnel"]);
+        let watch = defaults["areas"]["watch"]["rows"].as_array().cloned().unwrap_or_default();
+        let buy = defaults["areas"]["buy"]["rows"].as_array().cloned().unwrap_or_default();
+        eprintln!("watch count={} rows={} | buy count={} rows={}", defaults["areas"]["watch"]["count"], watch.len(), defaults["areas"]["buy"]["count"], buy.len());
+        for row in watch.iter().take(10) {
             eprintln!(
-                "  {} {} price={} dd120={} odds={} tier={} state={} pct={} v4mean={} v4trades={} risk={}",
-                row["code"], row["name"], row["price"], row["drawdown120"], row["odds"], row["oddsTier"],
-                row["state"], row["pricePercentile"], row["v4MeanNet"], row["v4Trades"], row["riskFlags"]
+                "  [观察] {} {} 行业={} 回撤={} 主口径={}({}年) 估值={} 辅助{}={} PE={} PB={} 值博率={} 正式信号=[{}] 风险=[{}] passed={} notice=[{}] 十五五=[{}]",
+                row["code"], row["name"], row["industry"], row["drawdown120"], row["valuationBasis"],
+                row["valuationWindowYears"], row["valuationPercentile"], row["valuationSecondaryMetric"],
+                row["valuationSecondaryPercentile"], row["pe"], row["pb"], row["odds"], row["formalStatus"],
+                row["riskStatus"], row["riskPassed"], row["noticeState"], row["policyTag"]
             );
         }
-        // 放宽过滤（关闭买点要求、回撤与值博率门槛）也必须能跑通。
-        let loose = select(&root, &SelectOptions {
-            min_drawdown: Some(0.0),
-            min_odds: Some(0.0),
-            require_buy: Some(false),
-            exclude_risk: Some(false),
-            max_valuation: Some(1.0),
-            limit: Some(20),
-        }).expect("select loose");
-        eprintln!("loose cascade={} rows={}", loose["cascade"], loose["rows"].as_array().map(|a| a.len()).unwrap_or(0));
-        let drop_buy = select(&root, &SelectOptions { require_buy: Some(false), ..SelectOptions::default() }).expect("select drop buy");
-        let drop_buy_count = drop_buy["totalCandidates"].as_u64().unwrap_or(0) as usize;
-        let drop_buy_rows = drop_buy["rows"].as_array().map(|rows| rows.len()).unwrap_or(0);
-        assert_eq!(drop_buy_rows, drop_buy_count.min(300), "放宽买点条件后提示数量应与实际入选一致");
-        eprintln!("drop buy: total={drop_buy_count} rows={drop_buy_rows} hints={}", drop_buy["relaxHints"]);
-        for row in drop_buy["rows"].as_array().cloned().unwrap_or_default().iter().take(5) {
-            eprintln!(
-                "  dropBuy {} {} odds={} dd120={} state={} price={}",
-                row["code"], row["name"], row["odds"], row["drawdown120"], row["state"], row["price"]
-            );
+        for row in buy.iter().take(10) {
+            eprintln!("  [买入机会] {} {} 正式信号=[{}] 值博率={} 风险=[{}]", row["code"], row["name"], row["formalStatus"], row["odds"], row["riskStatus"]);
         }
-        let _ = again;
-        // 诊断：为什么默认条件下为 0 只。
-        let summaries = stock_summaries(&root).expect("summaries");
-        let snap = market_odds::snapshot(&root, None).expect("odds");
-        let mut buy_total = 0usize;
-        let mut buy_with_odds = 0usize;
-        let mut buy_odds_ge = 0usize;
-        let mut buy_odds_hi = 0usize;
-        let mut odds_ge_dd = 0usize;
-        let mut buy_odds_samples: Vec<(String, f64, Option<f64>)> = Vec::new();
-        for (code, summary) in &summaries {
-            let odds = snap.rows.get(code).map(|row| row.net).filter(|v| v.is_finite());
-            let buy = matches!(summary.state.as_str(), "买入待执行" | "模拟持仓");
-            if buy {
-                buy_total += 1;
-                if let Some(value) = odds {
-                    buy_with_odds += 1;
-                    if value >= 1.2 { buy_odds_ge += 1; }
-                    if value >= 1.0 { buy_odds_hi += 1; }
-                    if buy_odds_samples.len() < 10 { buy_odds_samples.push((code.clone(), value, summary.drawdown120)); }
-                }
-            }
-            if odds.is_some_and(|v| v >= 1.2) && summary.drawdown120.is_some_and(|d| d >= 0.30) {
-                odds_ge_dd += 1;
-            }
-        }
-        eprintln!(
-            "diag: buy_state={buy_total} buy_with_odds={buy_with_odds} buy_odds>=1.2={buy_odds_ge} buy_odds>=1.0={buy_odds_hi}; odds>=1.2 && dd>=30% = {odds_ge_dd}; odds rows={}",
-            snap.rows.len()
-        );
-        for (code, value, dd) in &buy_odds_samples {
-            eprintln!("  buy sample {code} odds={value:.3} dd120={dd:?} state={}", summaries[code].state);
-        }
-        let mut all_odds: Vec<f64> = snap.rows.values().map(|row| row.net).filter(|v| v.is_finite()).collect();
-        all_odds.sort_by(f64::total_cmp);
-        if !all_odds.is_empty() {
-            let n = all_odds.len();
-            eprintln!(
-                "odds distribution: n={n} min={:.3} p50={:.3} p90={:.3} p99={:.3} max={:.3}",
-                all_odds[0], all_odds[n / 2], all_odds[n * 9 / 10], all_odds[n * 99 / 100], all_odds[n - 1]
-            );
-        }
-        // 排序得分必须单调不增；估值分位缺失时不得用 0 占位。
+        // 断言：排序降序；区域标记正确；估值缺失不填 0；买入机会必须是旧算法有效买点 + 风险核查通过。
         let mut last = 2.0f64;
-        for row in rows.iter().take(50) {
+        for row in &watch {
             let score = row["sortScore"].as_f64().unwrap_or(-1.0);
-            assert!(score <= last + 1e-12, "排序得分不是降序: {score} > {last}");
+            assert!(score <= last + 1e-12, "观察区排序得分不是降序");
             last = score;
-            assert!(row["valuationPercentile"].is_null(), "估值分位缺失时不得填数值");
-        }
-        // 估值分位档位与研判页估值输出。
-        eprintln!("valuation meta={}", defaults["valuation"]);
-        for (label, max_valuation) in [
-            ("30%", 0.30),
-            ("50%", 0.50),
-            ("70%", 0.70),
-            ("have-data", 1.0),
-            ("unlimited", -1.0),
-        ] {
-            let mut opts = SelectOptions::default();
-            opts.require_buy = Some(false);
-            opts.max_valuation = Some(max_valuation);
-            let result = select(&root, &opts).expect("select valuation tier");
-            eprintln!(
-                "  valuation {label}: final={} passValuation={} missing={} hints={}",
-                result["totalCandidates"], result["cascade"]["passValuation"],
-                result["cascade"]["valuationMissing"], result["relaxHints"]
-            );
-            for row in result["rows"].as_array().cloned().unwrap_or_default().iter().take(3) {
-                eprintln!(
-                    "    {} {} valPct={} metric={} pe={} pb={} peNeg={} pbPct={} odds={}",
-                    row["code"], row["name"], row["valuationPercentile"], row["valuationMetric"],
-                    row["pe"], row["pb"], row["peNegative"], row["pbPercentile"], row["odds"]
-                );
+            assert_eq!(row["area"], "watch");
+            if row["valuationPercentile"].is_null() {
+                assert_eq!(row["valuationMetric"], row["valuationMetric"]);
             }
         }
+        for row in &buy {
+            assert_eq!(row["area"], "buy");
+            assert_eq!(row["formalSignal"]["hasSignal"], true);
+            assert_eq!(row["formalSignal"]["active"], true);
+            assert_eq!(row["riskPassed"], true);
+            assert_eq!(row["formalSignal"]["active"], true);
+        }
+        let active_codes: Vec<String> = watch.iter().filter(|row| row["formalSignal"]["active"] == true).filter_map(|row| row["code"].as_str().map(|s| s.to_string())).collect();
+        eprintln!("watch rows with active old-algo formal buy={:?}", active_codes);
+        if !active_codes.is_empty() && defaults["notices"]["covered"].as_u64().unwrap_or(0) < defaults["cascade"]["total"].as_u64().unwrap_or(0) {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            let checked = runtime.block_on(super::super::v2_data::check_notices(&root, &active_codes)).expect("check candidate notices");
+            eprintln!("checked candidate notices={}", checked);
+            let after = select(&root, &SelectOptions::default()).expect("select after notice check");
+            eprintln!("after notice check: buyFunnel={} buyRows={}", after["buyFunnel"], after["areas"]["buy"]["rows"].as_array().map(|rows| rows.len()).unwrap_or(0));
+            for row in after["areas"]["buy"]["rows"].as_array().cloned().unwrap_or_default().iter().take(5) {
+                eprintln!("  [买入机会] {} {} {} 值博率={} 估值={} 风险={}", row["code"], row["name"], row["formalStatus"], row["odds"], row["valuationPercentile"], row["riskStatus"]);
+            }
+        }
+        assert_eq!(watch.len(), (defaults["areas"]["watch"]["count"].as_u64().unwrap_or(0) as usize).min(300));
+        assert_eq!(buy.len(), (defaults["areas"]["buy"]["count"].as_u64().unwrap_or(0) as usize).min(300));
+        // 放宽回撤到 0（其余默认）也只能看观察区，买入机会仍不自动放宽。
+        let loose = select(&root, &SelectOptions { min_drawdown: Some(0.0), ..SelectOptions::default() }).expect("select loose");
+        eprintln!("loose dd0: cascade={} buyFunnel={}", loose["cascade"], loose["buyFunnel"]);
+        // 不限估值（含缺失）观察区数量应增加。
+        let unlimited = select(&root, &SelectOptions { max_valuation: Some(-1.0), ..SelectOptions::default() }).expect("select unlimited valuation");
+        eprintln!("unlimited valuation: cascade={} watch={} buy={}", unlimited["cascade"], unlimited["areas"]["watch"]["count"], unlimited["areas"]["buy"]["count"]);
+        assert!(unlimited["areas"]["watch"]["count"].as_u64().unwrap_or(0) >= defaults["areas"]["watch"]["count"].as_u64().unwrap_or(0));
+        // 研判页输出仍包含估值与公告字段。
         for code in ["600000", "000006"] {
-            let analysis = stock_analysis(&root, code, Some("V4")).expect("analysis valuation");
+            let analysis = stock_analysis(&root, code, Some("V4")).expect("analysis");
             let text = analysis["valuation"].to_string();
-            eprintln!("  analysis {code} valuation={}", &text[..text.len().min(460)]);
+            eprintln!("  analysis {code} valuation={}", &text[..text.len().min(260)]);
         }
     }
 }

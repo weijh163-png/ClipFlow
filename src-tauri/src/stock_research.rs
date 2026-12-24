@@ -19,6 +19,7 @@ mod czsc_engine;
 mod v2_indicators;
 mod v2_signal;
 mod v2_backtest;
+mod v2_data;
 mod model_matching;
 mod market_index;
 mod market_odds;
@@ -1244,6 +1245,52 @@ pub async fn stock_v2_report(window: WebviewWindow, code: String) -> Result<Valu
     tauri::async_runtime::spawn_blocking(move || v2_backtest::latest_report(&dir, &code))
         .await
         .map_err(err)
+}
+
+#[tauri::command]
+pub async fn stock_v2_data_status(window: WebviewWindow) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    Ok(v2_data::data_status(&dir))
+}
+
+#[tauri::command]
+pub async fn stock_v2_refresh_industry(window: WebviewWindow) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    v2_data::refresh_industry(&dir).await
+}
+
+#[tauri::command]
+pub async fn stock_v2_refresh_valuation(window: WebviewWindow, limit: Option<usize>) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    v2_data::refresh_valuation(&dir, limit).await
+}
+
+#[tauri::command]
+pub async fn stock_v2_check_notices(window: WebviewWindow, codes: Vec<String>) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    v2_data::check_notices(&dir, &codes).await
+}
+
+#[tauri::command]
+pub async fn stock_v2_deep_research(window: WebviewWindow, code: String) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let code = code.trim().to_string();
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("请输入 6 位 A 股代码。".into());
+    }
+    let dir = root(window.app_handle())?;
+    v2_data::deep_research(&dir, &code).await
+}
+
+#[tauri::command]
+pub async fn stock_v2_saved_research(window: WebviewWindow, code: String) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    Ok(v2_data::saved_research(&dir, &code))
 }
 
 #[tauri::command]

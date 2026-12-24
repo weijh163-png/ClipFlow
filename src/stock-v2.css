@@ -112,3 +112,12 @@
 .v2-actions button:disabled { opacity: .55; cursor: default; }
 .v2-notice-group { margin-top: 8px; }
 .v2-notice-group h4 { margin: 0 0 2px; font-size: 13px; color: #27435f; }
+.v2-subtabs { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.v2-subtab {
+  border: 1px solid #cfdae5; background: #fff; color: #27435f; border-radius: 999px; padding: 7px 16px;
+  font-size: 14px; font-weight: 650; cursor: pointer;
+}
+.v2-subtab b { margin-left: 4px; }
+.v2-subtab-active { background: #365e87; border-color: #365e87; color: #fff; }
+.v2-subtab-active b { color: #fff; }
+.v2-funnel { margin: 8px 0; background: #f8fafc; box-shadow: none; }

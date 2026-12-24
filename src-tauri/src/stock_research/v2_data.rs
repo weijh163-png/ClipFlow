@@ -1,0 +1,913 @@
+//! V2 运行时数据维护（Rust 负责，不依赖用户安装 Python）：
+//! - 行业归属刷新（新浪行业板块）；
+//! - 历史估值分位刷新（东方财富逐日估值日报，增量、断点续传）；
+//! - 候选个股公告核查（东方财富个股公告目录，近 180 天，标题规则分级）；
+//! - 个股公告正文获取与云端 AI 深度研判（使用现有 AI 配置，不改写正式买卖点）。
+//!
+//! 这些能力替代了开发期一次性 Python 脚本；Python 脚本仅保留为离线批量构建工具。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
+use serde_json::{json, Value};
+use tokio::task::JoinSet;
+
+const INDUSTRY_FILE: &str = "v2-industry.json";
+const VALUATION_FILE: &str = "v2-valuation.json";
+const NOTICES_FILE: &str = "v2-notices.json";
+const RESEARCH_FILE: &str = "v2-deep-research.json";
+const EM_VALUATION_URL: &str = "https://datacenter-web.eastmoney.com/api/data/v1/get";
+const EM_NOTICE_URL: &str = "https://np-anotice-stock.eastmoney.com/api/security/ann";
+const EM_CONTENT_URL: &str = "https://np-cnotice-stock.eastmoney.com/api/content/ann";
+const SINA_INDUSTRY_LIST: &str = "https://money.finance.sina.com.cn/q/view/newFLJK.php?param=industry";
+const SINA_NODE_URL: &str = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData";
+const RISK_TERMS: &[&str] = &["立案调查", "立案告知书", "财务造假", "终止上市", "强制退市", "债务违约", "无法表示意见", "否定意见", "破产重整", "重大违法"];
+const WATCH_TERMS: &[&str] = &["诉讼", "仲裁", "监管问询", "重大风险", "重大亏损", "业绩预亏", "业绩下修", "股权质押", "商誉减值", "资产减值", "持续经营", "审计意见", "冻结"];
+const MITIGATION_TERMS: &[&str] = &["不涉及", "不存在", "风险解除", "撤销退市风险", "撤回", "已结案"];
+
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("Mozilla/5.0")
+        .build()
+        .map_err(|err| format!("创建网络客户端失败: {err}"))
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|err| err.to_string())?;
+    let staged = path.with_extension("json.tmp");
+    fs::write(&staged, text).map_err(|err| format!("写入缓存失败: {err}"))?;
+    fs::rename(&staged, path).map_err(|err| format!("替换缓存失败: {err}"))
+}
+
+fn today_east8() -> NaiveDate {
+    (Utc::now() + ChronoDuration::hours(8)).date_naive()
+}
+
+fn latest_session(root: &Path) -> String {
+    let path = root.join("market-library/daily.sqlite3");
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()
+        .and_then(|db| {
+            db.query_row("SELECT value FROM meta WHERE key='latest_session'", [], |row| row.get::<_, String>(0)).ok()
+        })
+        .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
+        .unwrap_or_default()
+}
+
+fn universe_codes(root: &Path) -> Result<Vec<String>, String> {
+    let path = root.join("market-library/daily.sqlite3");
+    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|err| format!("读取行情库失败: {err}"))?;
+    let mut statement = db.prepare("SELECT DISTINCT code FROM bars ORDER BY code").map_err(|err| err.to_string())?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(|err| err.to_string())?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+#[derive(Clone)]
+struct IndustryRow {
+    code: String,
+    name: String,
+    industry: String,
+    board: String,
+    price: Option<f64>,
+    pe: Option<f64>,
+    pb: Option<f64>,
+    mktcap: Option<f64>,
+    nmc: Option<f64>,
+}
+
+fn opt_num(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+async fn fetch_sina_board(client: &reqwest::Client, board: &str, page: u32, delay: Duration) -> Result<Vec<IndustryRow>, String> {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let url = format!("{SINA_NODE_URL}?node={board}&page={page}&num=100&sort=symbol&asc=1");
+    let response = client.get(&url).header("Referer", "https://vip.stock.finance.sina.com.cn/").send().await.map_err(|err| err.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("板块 {board} 第 {page} 页 HTTP {}", response.status()));
+    }
+    let text = response.text().await.map_err(|err| err.to_string())?;
+    let items: Vec<Value> = serde_json::from_str(&text).unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|item| {
+            let code = item["code"].as_str().unwrap_or("").to_string();
+            if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let code_clone = code.clone();
+            let _ = code_clone;
+            Some(IndustryRow {
+                code,
+                name: item["name"].as_str().unwrap_or("").to_string(),
+                industry: String::new(),
+                board: board.to_string(),
+                price: opt_num(&item["trade"]),
+                pe: opt_num(&item["per"]),
+                pb: opt_num(&item["pb"]),
+                mktcap: opt_num(&item["mktcap"]),
+                nmc: opt_num(&item["nmc"]),
+            })
+        })
+        .collect())
+}
+
+/// 拉取行业归属并写入用户数据目录的 v2-industry.json（运行时可直接刷新，不依赖 Python）。
+pub async fn refresh_industry(root: &Path) -> Result<Value, String> {
+    let client = client()?;
+    let raw = client
+        .get(SINA_INDUSTRY_LIST)
+        .header("Referer", "https://vip.stock.finance.sina.com.cn/")
+        .send()
+        .await
+        .map_err(|err| format!("获取行业板块失败: {err}"))?
+        .bytes()
+        .await
+        .map_err(|err| err.to_string())?;
+    let (decoded, _, _) = encoding_rs::GB18030.decode(&raw);
+    let text = decoded.to_string();
+    let start = text.find('{').ok_or("行业板块返回格式异常")?;
+    let end = text.rfind('}').ok_or("行业板块返回格式异常")?;
+    let boards_json: Value = serde_json::from_str(&text[start..=end]).map_err(|err| format!("行业板块解析失败: {err}"))?;
+    let mut boards: Vec<(String, String)> = Vec::new();
+    if let Some(map) = boards_json.as_object() {
+        for (key, value) in map {
+            if !key.starts_with("hangye_") {
+                continue;
+            }
+            let record = value.as_str().unwrap_or("");
+            let fields: Vec<&str> = record.split(',').collect();
+            if fields.len() >= 2 && !fields[1].is_empty() {
+                boards.push((key.clone(), fields[1].to_string()));
+            }
+        }
+    }
+    boards.sort();
+    let delay = Duration::from_millis(120);
+    let mut stocks: BTreeMap<String, Value> = BTreeMap::new();
+    for (index, (board, name)) in boards.iter().enumerate() {
+        let mut page = 1u32;
+        loop {
+            let items = match fetch_sina_board(&client, board, page, delay).await {
+                Ok(items) => items,
+                Err(error) => return Err(format!("行业刷新在第 {} 个板块中断: {error}（已完成 {} 只，可重试）", index + 1, stocks.len())),
+            };
+            if items.is_empty() {
+                break;
+            }
+            let count = items.len();
+            for item in items {
+                stocks.insert(
+                    item.code,
+                    json!({
+                        "name": item.name,
+                        "industry": name,
+                        "board": board,
+                        "price": item.price,
+                        "pe": item.pe,
+                        "pb": item.pb,
+                        "mktcapWan": item.mktcap,
+                        "nmcWan": item.nmc,
+                    }),
+                );
+            }
+            if count < 100 || page >= 30 {
+                break;
+            }
+            page += 1;
+        }
+        if (index + 1) % 15 == 0 {
+            eprintln!("industry boards {}/{} stocks={}", index + 1, boards.len(), stocks.len());
+        }
+    }
+    let payload = json!({
+        "builtAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "source": "新浪财经行业板块（84 个行业）成分快照（Rust 运行时刷新）",
+        "count": stocks.len(),
+        "codes": stocks,
+    });
+    write_json(&root.join(INDUSTRY_FILE), &payload)?;
+    Ok(json!({"builtAt": payload["builtAt"], "count": stocks.len(), "boards": boards.len()}))
+}
+
+/// 读取/更新个股公告缓存（个股级别判断，不再用全市场覆盖率门槛）。
+pub fn load_notices_doc(root: &Path) -> Value {
+    fs::read_to_string(root.join(NOTICES_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({"count": 0, "codes": {}}))
+}
+
+fn classify(title: &str) -> Option<&'static str> {
+    let mut level = if RISK_TERMS.iter().any(|word| title.contains(word)) {
+        Some("major")
+    } else if WATCH_TERMS.iter().any(|word| title.contains(word)) {
+        Some("watch")
+    } else {
+        None
+    };
+    if level == Some("major") && MITIGATION_TERMS.iter().any(|word| title.contains(word)) {
+        level = Some("watch");
+    }
+    level
+}
+
+fn valid_date_prefix(value: Option<&str>) -> Option<String> {
+    let text = value?.trim();
+    let head = text.get(..10)?;
+    NaiveDate::parse_from_str(head, "%Y-%m-%d").ok()?;
+    Some(head.to_string())
+}
+
+async fn fetch_notices_one(client: &reqwest::Client, code: &str, start: &str, end: &str) -> Result<Value, String> {
+    let mut findings: BTreeMap<String, Value> = BTreeMap::new();
+    let mut total = 0i64;
+    let mut scanned = 0usize;
+    let mut complete = true;
+    for page in 1..=6u32 {
+        let params = [
+            ("sr", "-1"), ("page_size", "100"), ("page_index", &page.to_string()), ("ann_type", "A"),
+            ("client_source", "web"), ("f_node", "0"), ("s_node", "0"), ("stock_list", code),
+            ("begin_time", start), ("end_time", end),
+        ];
+        let response = client
+            .get(EM_NOTICE_URL)
+            .query(&params)
+            .header("Referer", "https://data.eastmoney.com/")
+            .send()
+            .await
+            .map_err(|err| format!("公告查询失败: {err}"))?;
+        if !response.status().is_success() {
+            return Err(format!("公告接口 HTTP {}", response.status()));
+        }
+        let payload: Value = response.json().await.map_err(|err| format!("公告解析失败: {err}"))?;
+        let data = &payload["data"];
+        let items = data["list"].as_array().cloned().unwrap_or_default();
+        total = data["total_hits"].as_i64().unwrap_or(0);
+        if items.is_empty() {
+            if total == 0 {
+                break;
+            }
+            complete = false;
+            break;
+        }
+        scanned += items.len();
+        for item in &items {
+            let stamp = match valid_date_prefix(item["notice_date"].as_str()) {
+                Some(stamp) if stamp.as_str() >= start && stamp.as_str() <= end => stamp,
+                _ => continue,
+            };
+            let title = item["title_ch"].as_str().or_else(|| item["title"].as_str()).unwrap_or("").trim().to_string();
+            let art = item["art_code"].as_str().unwrap_or("").to_string();
+            if title.is_empty() || art.is_empty() {
+                continue;
+            }
+            let belongs = item["codes"].as_array().is_some_and(|list| {
+                list.iter().any(|entry| entry["stock_code"].as_str() == Some(code))
+            });
+            if !belongs {
+                continue;
+            }
+            let Some(level) = classify(&title) else { continue };
+            findings.insert(
+                art.clone(),
+                json!({
+                    "date": stamp,
+                    "title": title.chars().take(180).collect::<String>(),
+                    "level": level,
+                    "art": art,
+                    "link": format!("https://data.eastmoney.com/notices/detail/{code}/{art}.html"),
+                }),
+            );
+        }
+        if (page * 100) as i64 >= total {
+            break;
+        }
+        if page == 6 {
+            complete = false;
+        }
+    }
+    let mut ordered: Vec<Value> = findings.into_values().collect();
+    ordered.sort_by(|a, b| {
+        let major_a = a["level"] == "major";
+        let major_b = b["level"] == "major";
+        major_b.cmp(&major_a).then_with(|| b["date"].as_str().cmp(&a["date"].as_str()))
+    });
+    let major = ordered.iter().filter(|item| item["level"] == "major").count();
+    let watch = ordered.iter().filter(|item| item["level"] == "watch").count();
+    ordered.truncate(60);
+    Ok(json!({
+        "from": start, "to": end, "total": total.max(0) as usize, "scanned": scanned,
+        "complete": complete && total > 0 && scanned > 0,
+        "fetchedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "counts": {"major": major, "watch": watch},
+        "findings": ordered,
+    }))
+}
+
+async fn check_notice_with_retry(client: &reqwest::Client, code: String, start: String, end: String) -> (String, Result<Value, String>) {
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let mut last = String::new();
+    for attempt in 0..3u32 {
+        match fetch_notices_one(client, &code, &start, &end).await {
+            Ok(value) => return (code, Ok(value)),
+            Err(error) => {
+                last = error;
+                tokio::time::sleep(Duration::from_secs(2 + u64::from(attempt) * 4)).await;
+            }
+        }
+    }
+    (code, Err(last))
+}
+
+/// 第二级：对候选股票按需核查近 180 天公告（东方财富个股公告目录），写入 v2-notices.json。
+pub async fn check_notices(root: &Path, codes: &[String]) -> Result<Value, String> {
+    let mut unique: Vec<String> = Vec::new();
+    for code in codes {
+        let code = code.trim().to_string();
+        if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) && !unique.contains(&code) {
+            unique.push(code);
+        }
+    }
+    unique.truncate(80);
+    if unique.is_empty() {
+        return Err("没有可核查的 6 位股票代码".into());
+    }
+    let client = client()?;
+    let today = today_east8();
+    let end = today.format("%Y-%m-%d").to_string();
+    let start = (today - ChronoDuration::days(180)).format("%Y-%m-%d").to_string();
+    let allowed: std::collections::HashSet<String> = universe_codes(root)?.into_iter().collect();
+    let session = latest_session(root);
+    let mut doc = load_notices_doc(root);
+    if !doc["codes"].is_object() {
+        doc["codes"] = json!({});
+    }
+    let mut checked = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    // 分 4 并发批次，遵守数据源访问限制。
+    let mut join = JoinSet::new();
+    let mut pending = unique.into_iter();
+    let mut in_flight = 0usize;
+    loop {
+        while in_flight < 4 {
+            let Some(code) = pending.next() else { break };
+            if !allowed.contains(&code) {
+                failed.push(json!({"code": code, "error": "行情库没有该代码"}));
+                continue;
+            }
+            let client = client.clone();
+            let start = start.clone();
+            let end = end.clone();
+            join.spawn(async move { check_notice_with_retry(&client, code, start, end).await });
+            in_flight += 1;
+        }
+        let Some(result) = join.join_next().await else { break };
+        in_flight = in_flight.saturating_sub(1);
+        match result {
+            Ok((code, Ok(entry))) => {
+                doc["codes"][&code] = entry;
+                checked.push(code);
+            }
+            Ok((code, Err(error))) => failed.push(json!({"code": code, "error": error})),
+            Err(error) => failed.push(json!({"error": format!("任务失败: {error}")})),
+        }
+    }
+    let count = universe_codes(root).map(|list| list.len()).unwrap_or(0);
+    let valid = doc["codes"].as_object().map(|map| map.values().filter(|entry| entry["error"].is_null()).count()).unwrap_or(0);
+    doc["builtAt"] = json!(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    doc["source"] = json!("东方财富个股公告目录（按候选/研判个股按需核查，近 180 天，标题规则分级）");
+    doc["session"] = json!(session);
+    doc["from"] = json!(start);
+    doc["to"] = json!(end);
+    doc["count"] = json!(count);
+    write_json(&root.join(NOTICES_FILE), &doc)?;
+    Ok(json!({"checked": checked, "failed": failed, "covered": valid, "declared": count, "windowFrom": start, "windowTo": end}))
+}
+
+fn strip_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn fetch_notice_content(client: &reqwest::Client, art: &str) -> Result<String, String> {
+    let response = client
+        .get(EM_CONTENT_URL)
+        .query(&[("art_code", art), ("client_source", "web"), ("page_index", "1")])
+        .header("Referer", "https://data.eastmoney.com/")
+        .send()
+        .await
+        .map_err(|err| err.to_string())?;
+    let payload: Value = response.json().await.map_err(|err| err.to_string())?;
+    let html = payload["data"]["notice_content"].as_str().unwrap_or("");
+    let text = strip_tags(html);
+    if text.is_empty() {
+        return Err("公告正文为空或需要查看附件 PDF".into());
+    }
+    Ok(text.chars().take(2600).collect())
+}
+
+/// 十五五政策参考（本地整理自官方公开文件，用于约束 AI 的政策关联分析，仅作信息展示）。
+pub const POLICY_REFERENCE: &str = "《中共中央关于制定国民经济和社会发展第十五个五年规划的建议》（2025-10-23 二十届四中全会通过，2025-10-28 新华社受权全文播发，中国政府网 https://www.gov.cn/zhengce/202510/content_7046050.htm）。官方公开要点：1) 建设现代化产业体系，坚持把发展经济着力点放在实体经济上，坚持智能化、绿色化、融合化，保持制造业合理比重，构建以先进制造业为骨干的现代化产业体系；2) 培育壮大新兴产业和未来产业：着力打造新兴支柱产业，推动量子科技、生物制造、氢能和核聚变能、脑机接口、具身智能、第六代移动通信等成为新的经济增长点；3) 全面实施「人工智能+」行动，以人工智能引领科研范式变革、赋能千行百业；4) 加快高水平科技自立自强，提升国家创新体系整体效能，催生新质生产力；5) 建设强大国内市场，坚持扩大内需，建设全国统一大市场；6) 加快经济社会发展全面绿色转型（碳达峰碳中和、降碳减污扩绿增长）；7) 统筹发展和安全，保障粮食、能源资源、重要产业链供应链、重大基础设施安全，加强战略性矿产资源勘探开发储备，有序化解房地产、地方政府债务、中小金融机构风险；8) 加快农业农村现代化与乡村全面振兴；9) 促进区域协调发展、以人为本的新型城镇化；10) 建设文化强国、提升民生保障。注意：以上为公开要点摘录，不含具体行业补贴/订单金额，也不代表任何上市公司已受益；判断公司关联时必须区分已形成收入/已布局/潜在受益/仅概念/资料不足。";
+
+async fn fetch_financial_reports(client: &reqwest::Client, code: &str) -> Value {
+    let fetch = |report_name: &'static str| {
+        let client = client.clone();
+        let code = code.to_string();
+        async move {
+            let filter = format!("(SECURITY_CODE=\"{code}\")");
+            let params = [
+                ("reportName", report_name), ("columns", "ALL"), ("pageSize", "12"), ("pageNumber", "1"),
+                ("source", "WEB"), ("client", "WEB"), ("sortColumns", "REPORT_DATE"), ("sortTypes", "-1"), ("filter", filter.as_str()),
+            ];
+            let response = client.get(EM_VALUATION_URL).query(&params).header("Referer", "https://data.eastmoney.com/").send().await.map_err(|err| err.to_string())?;
+            let payload: Value = response.json().await.map_err(|err| err.to_string())?;
+            Ok::<Vec<Value>, String>(payload["result"]["data"].as_array().cloned().unwrap_or_default())
+        }
+    };
+    let (income, cashflow) = tokio::join!(fetch("RPT_DMSK_FN_INCOME"), fetch("RPT_DMSK_FN_CASHFLOW"));
+    let income = income.unwrap_or_default();
+    let cashflow = cashflow.unwrap_or_default();
+    let mut cash_by_date: BTreeMap<String, &Value> = BTreeMap::new();
+    for row in &cashflow {
+        if let Some(stamp) = valid_date_prefix(row["REPORT_DATE"].as_str()) {
+            cash_by_date.insert(stamp, row);
+        }
+    }
+    let mut periods: Vec<Value> = Vec::new();
+    for row in income.iter().take(8) {
+        let Some(stamp) = valid_date_prefix(row["REPORT_DATE"].as_str()) else { continue };
+        let cash = cash_by_date.get(&stamp);
+        periods.push(json!({
+            "reportDate": stamp,
+            "noticeDate": valid_date_prefix(row["NOTICE_DATE"].as_str()),
+            "totalOperatingIncome": row["TOTAL_OPERATE_INCOME"].as_f64(),
+            "parentNetProfit": row["PARENT_NETPROFIT"].as_f64(),
+            "netProfitYoYPercent": row["PARENT_NETPROFIT_RATIO"].as_f64(),
+            "operatingCashFlowNet": cash.and_then(|item| item["NETCASH_OPERATE"].as_f64()),
+            "cashFlowYoYPercent": cash.and_then(|item| item["NETCASH_OPERATE_RATIO"].as_f64()),
+            "unit": "元（原始金额，未做同比口径换算；请按报告期类型解读，一季报/中报/三季报为累计数）",
+        }));
+    }
+    json!({
+        "source": "东方财富数据中心 RPT_DMSK_FN_INCOME / RPT_DMSK_FN_CASHFLOW（最近 8 期）",
+        "periods": periods,
+        "note": if periods.is_empty() { "未取得财务报表数据，资料不足" } else { "按报告期倒序；仅含营业收入、归母净利润、经营现金流净额及同比字段，不含资产负债表明细" },
+    })
+}
+
+/// 第三级：个股深度研究资料 —— 拉取重要公告正文（真实资料），连同本地估值/行业/买点事实交给云端 AI。
+pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
+    let code = code.trim().to_string();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err("请输入 6 位股票代码".into());
+    }
+    let client = client()?;
+    // 确保该股公告已核查（个股级别）。
+    let _ = check_notices(root, std::slice::from_ref(&code)).await?;
+    let doc = load_notices_doc(root);
+    let entry = doc["codes"][&code].clone();
+    if entry.is_null() || !entry["error"].is_null() {
+        return Err("该股公告目录获取失败，资料不足，暂不能做深度研判".into());
+    }
+    let findings = entry["findings"].as_array().cloned().unwrap_or_default();
+    let mut docs: Vec<Value> = Vec::new();
+    for item in findings.iter().take(4) {
+        let art = item["art"].as_str().unwrap_or("");
+        if art.is_empty() {
+            continue;
+        }
+        let content = fetch_notice_content(&client, art).await.unwrap_or_default();
+        docs.push(json!({
+            "date": item["date"], "title": item["title"], "level": item["level"],
+            "art": art, "link": item["link"],
+            "content": if content.is_empty() { "（仅取得标题，正文需打开链接查看原文/附件）".to_string() } else { content },
+        }));
+    }
+    let financials = fetch_financial_reports(&client, &code).await;
+    let analysis = crate::stock_research::v2_backtest::stock_analysis(root, &code, None)?;
+    let industry = fs::read_to_string(root.join(INDUSTRY_FILE)).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value["codes"].get(code.as_str()).cloned());
+    let quote = json!({
+        "name": analysis["name"], "lastClose": analysis["lastClose"], "through": analysis["through"],
+        "drawdown120": analysis["drawdown120"], "drawdown250": analysis["drawdown250"],
+        "pricePercentile": analysis["pricePercentile"],
+        "valuation": analysis["valuation"],
+        "notices": analysis["notices"],
+        "researchState": analysis["finalState"],
+        "productionAlgorithm": analysis["production"],
+    });
+    let cfg = crate::deepseek_client::load_ai_config();
+    if cfg.api_key.trim().is_empty() {
+        return Err("尚未配置云端 AI 密钥，已取得公告资料但无法生成 AI 深度研判".into());
+    }
+    let system = "你是严谨的 A 股基本面与政策研究助手。只能依据用户提供的真实资料与本地事实作答；资料不足必须明确写「资料不足」，不得编造收入、利润、现金流、政策文件或公告内容。不得给出新的买卖点，不得改写正式历史买卖点；十五五关联必须区分「已形成收入 / 已布局 / 潜在受益 / 仅概念 / 资料不足」，并说明依据。输出中文 Markdown，总篇幅控制在 900~1300 字，使用简洁条目；结构固定为：1 行业前景（3-5年）2 公司真实业务 3 行业好/公司受益/价格值得三分法 4 十五五关联与依据 5 收入利润现金流质量（资料不足要写）6 夕阳行业或技术替代风险 7 公告重大风险核查（区分已确认重大风险/已完成必要核查暂未发现重大风险/资料不足尚不能排除风险）8 关键跟踪指标与失效条件。";
+    let user_payload = json!({
+        "code": code,
+        "quote_and_local_facts": quote,
+        "industry": industry,
+        "announcement_documents": docs,
+        "financial_reports": financials,
+        "policy_reference": POLICY_REFERENCE,
+        "notice_catalog_complete": entry["complete"],
+        "notice_window": {"from": entry["from"], "to": entry["to"]},
+        "instruction": "请基于以上真实公告正文摘录与本地估值/行情事实做深度研究；公告正文只是摘录，若需附件/完整原文请注明资料不足。十五五部分必须只依据 policy_reference 的官方要点摘录 + 公司公告/财报公开信息判断，区分已形成收入/已布局/潜在受益/仅概念/资料不足并给出依据；没有证据就写资料不足，不得把概念当作业绩。"
+    });
+    let body = json!({
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_payload.to_string()},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 1600,
+    });
+    let reply = crate::ai_provider::chat(&cfg, body, 150).await?;
+    let markdown = reply["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    if markdown.trim().is_empty() {
+        return Err("云端 AI 未返回有效内容".into());
+    }
+    let mut cache = fs::read_to_string(root.join(RESEARCH_FILE)).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({"codes": {}}));
+    if !cache["codes"].is_object() {
+        cache["codes"] = json!({});
+    }
+    let record = json!({
+        "code": code,
+        "markdown": markdown,
+        "model": cfg.model,
+        "provider": cfg.provider,
+        "generatedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "documents": docs.iter().map(|doc| json!({"date": doc["date"], "title": doc["title"], "level": doc["level"], "art": doc["art"], "link": doc["link"], "chars": doc["content"].as_str().map(|t| t.chars().count()).unwrap_or(0)})).collect::<Vec<_>>(),
+        "docCount": docs.len(),
+        "noticeComplete": entry["complete"],
+        "noticeCounts": entry["counts"],
+        "note": "AI 深度研判只作基本面/政策/公告解释，不生成或改写买卖点，不计入选股评分与排序",
+    });
+    cache["codes"][&code] = record;
+    cache["updatedAt"] = json!(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    write_json(&root.join(RESEARCH_FILE), &cache)?;
+    Ok(json!({"code": code, "markdown": cache["codes"][&code]["markdown"], "record": cache["codes"][&code], "documents": docs}))
+}
+
+pub fn saved_research(root: &Path, code: &str) -> Value {
+    fs::read_to_string(root.join(RESEARCH_FILE)).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|cache| cache["codes"][code].clone())
+        .filter(|value| !value.is_null())
+        .unwrap_or(Value::Null)
+}
+
+// ---------- 估值分位刷新（Rust 端口，与开发脚本同一口径） ----------
+
+fn parse_date(value: &str) -> Option<NaiveDate> {
+    let head = value.get(..10)?;
+    NaiveDate::parse_from_str(head, "%Y-%m-%d").ok()
+}
+
+fn x_years(day: NaiveDate, years: i32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(day.year() - years, day.month(), day.day())
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(day.year() - years, day.month(), 28).unwrap_or(day))
+}
+
+fn percentile_center(series: &[f64], value: Option<f64>) -> Option<f64> {
+    let value = value?;
+    if series.is_empty() || !value.is_finite() || !(value > 0.0) {
+        return None;
+    }
+    let mut sorted = series.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let low = sorted.partition_point(|item| *item < value - 1e-8);
+    let high = sorted.partition_point(|item| *item <= value + 1e-8);
+    Some((low as f64 + high as f64) / (2.0 * sorted.len() as f64))
+}
+
+fn median(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    Some(if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 })
+}
+
+fn round4(value: Option<f64>) -> Value {
+    match value {
+        Some(number) if number.is_finite() => json!((number * 10_000.0).round() / 10_000.0),
+        _ => Value::Null,
+    }
+}
+
+fn positive(value: Option<f64>) -> Option<f64> {
+    value.filter(|number| number.is_finite() && *number > 0.0)
+}
+
+fn summarize_valuation(_code: &str, rows: &[(String, Option<f64>, Option<f64>, Option<f64>, Option<f64>)], session: &str) -> Value {
+    let Some((last_date, _last_pe, _last_pb, _last_ps, last_price)) = rows.last() else {
+        return json!({"error": "估值日报为空"});
+    };
+    let as_of = parse_date(last_date).unwrap_or_else(|| today_east8());
+    let last = rows.last().unwrap();
+    let pe_now = last.1;
+    let pb_now = last.2;
+    let pe_negative = pe_now.is_some_and(|value| value <= 0.0);
+    let stale = parse_date(session).is_some_and(|day| (day - as_of).num_days() > 10);
+    let prior = &rows[..rows.len().saturating_sub(1)];
+    let mut windows = serde_json::Map::new();
+    for years in [3i32, 5, 10] {
+        let cutoff = x_years(as_of, years);
+        let window: Vec<&(String, Option<f64>, Option<f64>, Option<f64>, Option<f64>)> = prior
+            .iter()
+            .filter(|row| {
+                parse_date(&row.0).is_some_and(|day| day >= cutoff && day < as_of)
+            })
+            .collect();
+        let first_ok = window.first().and_then(|row| parse_date(&row.0)).is_some_and(|day| day <= cutoff + ChronoDuration::days(14));
+        let mut entry = serde_json::Map::new();
+        for (field, index, current) in [("pe", 1usize, pe_now), ("pb", 2usize, pb_now)] {
+            let values: Vec<f64> = window
+                .iter()
+                .filter_map(|row| positive(match index { 1 => row.1, _ => row.2 }))
+                .collect();
+            let complete = first_ok && values.len() >= (years as usize) * 150;
+            let pct = if current.is_some_and(|value| value > 0.0) {
+                percentile_center(&values, current)
+            } else {
+                None
+            };
+            entry.insert(
+                field.to_string(),
+                json!({
+                    "percentile": round4(pct),
+                    "samples": values.len(),
+                    "complete": complete,
+                    "median": round4(median(&values)),
+                }),
+            );
+        }
+        windows.insert(years.to_string(), Value::Object(entry));
+    }
+    json!({
+        "asOf": as_of.format("%Y-%m-%d").to_string(),
+        "stale": stale,
+        "pe": round4(pe_now),
+        "pb": round4(pb_now),
+        "ps": round4(last.3),
+        "price": round4(*last_price),
+        "peNegative": pe_negative,
+        "rows": rows.len(),
+        "from": rows.first().map(|row| row.0.clone()).unwrap_or_default(),
+        "windows": windows,
+    })
+}
+
+type ValuationRow = (String, Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+async fn fetch_valuation_one(client: &reqwest::Client, code: String) -> (String, Result<Vec<ValuationRow>, String>) {
+    let mut rows: Vec<ValuationRow> = Vec::new();
+    let mut last_error = String::new();
+    for attempt in 0..3u32 {
+        rows.clear();
+        let mut ok = true;
+        for page in 1..=2u32 {
+            let filter = format!("(SECURITY_CODE=\"{code}\")(TRADE_DATE>='2016-01-01')");
+            let params = [
+                ("reportName", "RPT_VALUEANALYSIS_DET"),
+                ("columns", "SECURITY_CODE,TRADE_DATE,PE_TTM,PB_MRQ,PS_TTM,CLOSE_PRICE,TOTAL_MARKET_CAP"),
+                ("sortColumns", "TRADE_DATE"), ("sortTypes", "-1"), ("source", "WEB"), ("client", "WEB"),
+                ("pageSize", "5000"), ("pageNumber", &page.to_string()), ("filter", &filter),
+            ];
+            let response = match client.get(EM_VALUATION_URL).query(&params).header("Referer", "https://data.eastmoney.com/").send().await {
+                Ok(response) => response,
+                Err(error) => { last_error = error.to_string(); ok = false; break; }
+            };
+            if !response.status().is_success() {
+                last_error = format!("HTTP {}", response.status());
+                ok = false;
+                break;
+            }
+            let payload: Value = match response.json().await {
+                Ok(value) => value,
+                Err(error) => { last_error = error.to_string(); ok = false; break; }
+            };
+            let result = &payload["result"];
+            let records = result["data"].as_array().cloned().unwrap_or_default();
+            let pages = result["pages"].as_i64().unwrap_or(1).clamp(1, 3);
+            if records.is_empty() {
+                last_error = "估值日报为空".into();
+                ok = false;
+                break;
+            }
+            for record in records {
+                if record["SECURITY_CODE"].as_str() != Some(code.as_str()) {
+                    continue;
+                }
+                let Some(stamp) = valid_date_prefix(record["TRADE_DATE"].as_str()) else { continue };
+                rows.push((
+                    stamp,
+                    record["PE_TTM"].as_f64(),
+                    record["PB_MRQ"].as_f64(),
+                    record["PS_TTM"].as_f64(),
+                    record["CLOSE_PRICE"].as_f64(),
+                ));
+            }
+            if i64::from(page) >= pages {
+                break;
+            }
+        }
+        if ok && !rows.is_empty() {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows.dedup_by(|a, b| a.0 == b.0);
+            return (code, Ok(rows));
+        }
+        tokio::time::sleep(Duration::from_secs(1 + u64::from(attempt) * 2)).await;
+    }
+    (code, Err(if last_error.is_empty() { "估值日报抓取失败".into() } else { last_error }))
+}
+
+/// 增量刷新全市场历史估值分位缓存：只补缺失/过期的股票，单次最多处理 limit 只（默认 150），可多次调用直至 remaining=0。
+pub async fn refresh_valuation(root: &Path, limit: Option<usize>) -> Result<Value, String> {
+    let limit = limit.unwrap_or(150).clamp(1, 400);
+    let codes = universe_codes(root)?;
+    let session = latest_session(root);
+    let mut doc = fs::read_to_string(root.join(VALUATION_FILE)).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({"source": "东方财富逐日估值日报 RPT_VALUEANALYSIS_DET（Rust 运行时刷新）", "codes": {}}));
+    if !doc["codes"].is_object() {
+        doc["codes"] = json!({});
+    }
+    let session_day = parse_date(&session);
+    let mut todo: Vec<String> = Vec::new();
+    for code in &codes {
+        let entry = &doc["codes"][code.as_str()];
+        let fresh_entry = entry.is_object()
+            && entry["windows"].is_object()
+            && !entry["stale"].as_bool().unwrap_or(false)
+            && entry["error"].is_null()
+            && entry["asOf"].as_str().and_then(parse_date).is_some_and(|as_of| {
+                session_day.map(|day| (day - as_of).num_days() <= 5).unwrap_or(true)
+            });
+        if !fresh_entry {
+            todo.push(code.clone());
+        }
+    }
+    let total_todo = todo.len();
+    todo.truncate(limit);
+    let client = client()?;
+    let mut processed = 0usize;
+    let mut failed = 0usize;
+    let mut join = JoinSet::new();
+    let mut pending = todo.into_iter();
+    let mut in_flight = 0usize;
+    loop {
+        while in_flight < 6 {
+            let Some(code) = pending.next() else { break };
+            let client = client.clone();
+            join.spawn(async move { fetch_valuation_one(&client, code).await });
+            in_flight += 1;
+        }
+        let Some(result) = join.join_next().await else { break };
+        in_flight = in_flight.saturating_sub(1);
+        match result {
+            Ok((code, Ok(rows))) => {
+                doc["codes"][&code] = summarize_valuation(&code, &rows, &session);
+                processed += 1;
+            }
+            Ok((code, Err(error))) => {
+                doc["codes"][&code] = json!({"error": error, "failedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()});
+                failed += 1;
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    doc["builtAt"] = json!(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    doc["source"] = json!("东方财富逐日估值日报 RPT_VALUEANALYSIS_DET（Rust 运行时刷新）");
+    doc["session"] = json!(session);
+    doc["count"] = json!(codes.len());
+    write_json(&root.join(VALUATION_FILE), &doc)?;
+    Ok(json!({"processed": processed, "failed": failed, "remaining": total_todo.saturating_sub(processed + failed), "totalToRefresh": total_todo, "covered": doc["codes"].as_object().map(|map| map.len()).unwrap_or(0)}))
+}
+
+/// 供选股/研判读取的只读快照（不触发网络）。
+pub fn data_status(root: &Path) -> Value {
+    let valuation = fs::read_to_string(root.join(VALUATION_FILE)).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|doc| json!({"builtAt": doc["builtAt"], "count": doc["codes"].as_object().map(|map| map.len()).unwrap_or(0)}))
+        .unwrap_or_else(|| json!({"count": 0}));
+    let industry = fs::read_to_string(root.join(INDUSTRY_FILE)).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|doc| json!({"builtAt": doc["builtAt"], "count": doc["codes"].as_object().map(|map| map.len()).unwrap_or(0)}))
+        .unwrap_or_else(|| json!({"count": 0}));
+    let notices = load_notices_doc(root);
+    let notice_valid = notices["codes"].as_object().map(|map| map.values().filter(|entry| entry["error"].is_null() && entry["findings"].is_array()).count()).unwrap_or(0);
+    let mut research_count = 0usize;
+    let research = fs::read_to_string(root.join(RESEARCH_FILE)).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|doc| {
+            research_count = doc["codes"].as_object().map(|map| map.len()).unwrap_or(0);
+            doc
+        });
+    let _ = research;
+    json!({
+        "valuation": valuation,
+        "industry": industry,
+        "notices": {"builtAt": notices["builtAt"], "covered": notice_valid, "mode": "per-stock"},
+        "research": {"count": research_count},
+    })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn data_root() -> Option<PathBuf> {
+        let base = std::env::var("STOCK_RESEARCH_ROOT").ok().map(PathBuf::from).or_else(|| {
+            std::env::var("LOCALAPPDATA").ok().map(|value| PathBuf::from(value).join("com.xiaomishu.efficiency-tools/stock-research"))
+        })?;
+        base.join("market-library/daily.sqlite3").is_file().then_some(base)
+    }
+
+    #[test]
+    fn strip_tags_removes_markup() {
+        assert_eq!(strip_tags("<p>立案<b>调查</b>&nbsp;公告</p>"), "立案 调查 公告");
+        assert_eq!(classify("关于公司被立案调查的公告"), Some("major"));
+        assert_eq!(classify("关于收到监管问询函的公告"), Some("watch"));
+        assert_eq!(classify("关于诉讼进展暨已结案的公告"), Some("watch"));
+        assert_eq!(classify("年度利润分配公告"), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn runtime_data_probe() {
+        let Some(root) = data_root() else {
+            eprintln!("skip: market db not found");
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            let client = client().expect("client");
+            let rows = fetch_sina_board(&client, "hangye_ZA01", 1, Duration::from_millis(100)).await.expect("sina board");
+            eprintln!("sina board sample={} first={:?}", rows.len(), rows.first().map(|row| (row.code.clone(), row.name.clone())));
+            assert!(!rows.is_empty());
+            let (code, valuation) = fetch_valuation_one(&client, "600000".into()).await;
+            let valuation = valuation.expect("valuation");
+            let summary = summarize_valuation(&code, &valuation, "2026-12-23");
+            eprintln!("rust valuation {} rows={} summary={}", code, valuation.len(), &summary.to_string()[..summary.to_string().len().min(280)]);
+            assert!(valuation.len() > 1000);
+            let result = check_notices(&root, &["600000".into(), "000001".into()]).await.expect("check notices");
+            eprintln!("check_notices={}", result);
+            let doc = load_notices_doc(&root);
+            let entry = &doc["codes"]["600000"];
+            eprintln!("600000 notice entry total={} complete={} counts={} findings={}", entry["total"], entry["complete"], entry["counts"], entry["findings"].as_array().map(|a| a.len()).unwrap_or(0));
+            assert!(entry["complete"].as_bool().unwrap_or(false));
+            let status = data_status(&root);
+            eprintln!("data_status={}", status);
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn deep_research_probe() {
+        let Some(root) = data_root() else { eprintln!("skip"); return; };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            let result = deep_research(&root, "000006").await;
+            match result {
+                Ok(value) => {
+                    let text = value["markdown"].as_str().unwrap_or("");
+                    eprintln!("deep research ok docs={} chars={} head={}", value["record"]["docCount"], text.chars().count(), text.chars().take(160).collect::<String>());
+                    assert!(!text.is_empty());
+                }
+                Err(error) => eprintln!("deep research error: {error}"),
+            }
+        });
+    }
+}
