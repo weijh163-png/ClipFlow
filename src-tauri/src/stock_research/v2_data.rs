@@ -1081,6 +1081,110 @@ pub fn data_status(root: &Path) -> Value {
 }
 
 
+fn tx_symbol(code:&str)->String{ if code.starts_with('6'){format!("sh{code}")} else if code.starts_with('0')||code.starts_with('3'){format!("sz{code}")} else {format!("bj{code}")} }
+
+async fn tx_get_json(client:&reqwest::Client,path:&str,query:&[(&str,&str)])->Result<Value,String>{
+    let mut last=String::new();
+    for base in ["https://proxy.finance.qq.com/ifzqgtimg/appstock/app/","https://ifzq.gtimg.cn/appstock/app/","https://web.ifzq.gtimg.cn/appstock/app/"]{
+        let url=format!("{base}{path}");
+        let req=client.get(&url).query(query).header("Referer","https://gu.qq.com/").timeout(Duration::from_secs(12));
+        match req.send().await{
+            Ok(r) if r.status().is_success()=>match r.json::<Value>().await{Ok(v)=>return Ok(v),Err(e)=>last=e.to_string()},
+            Ok(r)=>{last=format!("HTTP {}",r.status())},
+            Err(e)=>{last=e.to_string()}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Err(last)
+}
+
+/// T08 分时走势（独立缓存，不阻塞K线/历史行情）：腾讯分时接口，含价格、均价、昨收、分钟量、时间。
+pub async fn intraday(root:&Path, code:&str, force:bool)->Result<Value,String>{
+    let code=code.trim(); if code.len()!=6||!code.bytes().all(|b|b.is_ascii_digit()){return Err("请输入 6 位股票代码".into());}
+    let cache_path=root.join(format!("v2-intraday-{code}.json"));
+    let client=client()?; let symbol=tx_symbol(code);
+    match tx_get_json(&client,"minute/query",&[("code",&symbol)]).await{
+        Ok(v)=>{
+            let block=&v["data"][&symbol]; let lines=block["data"]["data"].as_array().cloned().unwrap_or_default();
+            let qt=&block["qt"][&symbol]; let name=qt[1].as_str().unwrap_or("").to_string();
+            let prev=qt[4].as_str().and_then(|s|s.parse::<f64>().ok());
+            let last=qt[3].as_str().and_then(|s|s.parse::<f64>().ok());
+            let mut points=Vec::new(); let mut prev_vol=0f64;
+            for line in lines{ let parts:Vec<&str>=line.as_str().unwrap_or("").split_whitespace().collect(); if parts.len()<4{continue}
+                let raw=parts[0]; if raw.len()<4{continue}; let hhmm=format!("{}:{}",&raw[..2],&raw[2..]);
+                let price=parts[1].parse::<f64>().unwrap_or(0.0); let cum_vol=parts[2].parse::<f64>().unwrap_or(0.0); let cum_amt=parts[3].parse::<f64>().unwrap_or(0.0);
+                let vol=(cum_vol-prev_vol).max(0.0); prev_vol=cum_vol;
+                let avg=if cum_vol>0.0{cum_amt/(cum_vol*100.0)}else{price};
+                points.push(json!({"time":hhmm,"price":price,"avg":avg,"volume":vol,"amount":cum_amt}));
+            }
+            let d=block["data"]["date"].as_str().unwrap_or("");
+            let date=if d.len()==8{format!("{}-{}-{}",&d[..4],&d[4..6],&d[6..])}else{"".to_string()};
+            let updated=qt[30].as_str().unwrap_or("").to_string();
+            let out=json!({"available":!points.is_empty(),"code":code,"name":name,"date":date,"prevClose":prev,"lastPrice":last,"updatedAt":updated,"points":points,"source":"腾讯分时（代理域名）","fetchedAt":chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),"cached":false});
+            let _=write_json(&cache_path,&out);
+            Ok(out)
+        }
+        Err(error)=>{
+            if let Ok(text)=fs::read_to_string(&cache_path){ if let Ok(mut cached)=serde_json::from_str::<Value>(&text){ cached["cached"]=json!(true); cached["note"]=json!(format!("网络失败，使用上次缓存分时：{error}")); return Ok(cached);} }
+            let _=force;
+            Err(format!("分时获取失败且无本地缓存：{error}"))
+        }
+    }
+}
+
+/// T09 历史行情按代码首次补齐 / 增量更新（前复权口径核对后再追加；不一致拒绝混拼）。
+pub async fn refresh_history(root:&Path, code:&str, force_full:bool)->Result<Value,String>{
+    let code=code.trim(); if code.len()!=6||!code.bytes().all(|b|b.is_ascii_digit()){return Err("请输入 6 位股票代码".into());}
+    let path=root.join("v2-history.sqlite3"); let symbol=tx_symbol(code);
+    let db=rusqlite::Connection::open(&path).map_err(|e|format!("打开历史缓存失败：{e}"))?;
+    db.execute("CREATE TABLE IF NOT EXISTS bars(code TEXT PRIMARY KEY, payload BLOB NOT NULL, rows INTEGER NOT NULL, from_date TEXT, to_date TEXT, name TEXT, fetched_at TEXT NOT NULL)",[]).map_err(|e|e.to_string())?;
+    let existing:Option<Vec<u8>>=db.query_row("SELECT payload FROM bars WHERE code=?",[code],|r|r.get(0)).ok();
+    let mut old_bars=existing.as_deref().map(|b|decode_payload_for_history(b)).transpose().map_err(|e|e.to_string())?.unwrap_or_default();
+    let client=client()?;
+    let chunks:Vec<(&str,&str)>=if old_bars.is_empty()||force_full{vec![("2021-01-01","2023-12-31"),("2024-01-01","2026-12-31")]}else{vec![(old_bars.last().map(|b|b.0.as_str()).unwrap_or("2021-01-01"),"2026-12-31")]};
+    let mut fetched:BTreeMap<String,(f64,f64,f64,f64,f64)>=BTreeMap::new(); let mut name=String::new();
+    for (start,end) in chunks{
+        let param=format!("{symbol},day,{start},{end},800,qfq");
+        let v=tx_get_json(&client,"newfqkline/get",&[("param",&param)]).await?;
+        let block=&v["data"][&symbol]; if name.is_empty(){name=block["qt"].as_object().and_then(|o|o.get(&symbol)).and_then(|a|a.get(1)).and_then(|x|x.as_str()).unwrap_or("").to_string();}
+        let rows=block["qfqday"].as_array().or_else(||block["day"].as_array()).cloned().unwrap_or_default();
+        for row in rows{ let arr=row.as_array().cloned().unwrap_or_default(); if arr.len()<6{continue} let Some(t)=arr[0].as_str()else{continue};
+            let f=|i:usize|arr[i].as_str().and_then(|x|x.parse::<f64>().ok()).unwrap_or(0.0);
+            fetched.insert(t.to_string(),(f(1),f(3),f(4),f(2),f(5)));
+        }
+    }
+    let mut adjusted_note=""; let mut basis_ok=true;
+    if !old_bars.is_empty()&&!force_full{
+        let check:Vec<_>=old_bars.iter().rev().take(5).filter_map(|b|fetched.get(&b.0).map(|n|(b.1,n.0))).collect();
+        let mismatch=check.iter().any(|(o,n)|(*o-*n).abs()>0.01);
+        if mismatch{basis_ok=false;adjusted_note="新旧前复权价格重叠部分不一致（可能除权除息），拒绝直接追加，需定向重建";}
+    }
+    if force_full||old_bars.is_empty(){ old_bars.clear(); }
+    let mut added=0usize;
+    if basis_ok{
+        let last=old_bars.last().map(|b|b.0.clone()).unwrap_or_default();
+        for (t,v) in &fetched{
+            if force_full||old_bars.is_empty()||t.as_str()>last.as_str(){old_bars.push((t.clone(),v.0,v.1,v.2,v.3,v.4));added+=1;}
+        }
+        old_bars.sort_by(|a,b|a.0.cmp(&b.0)); old_bars.dedup_by(|a,b|a.0==b.0);
+        if added>0||force_full{
+            let payload:Vec<Value>=old_bars.iter().map(|b|json!({"time":b.0,"open":b.1,"high":b.2,"low":b.3,"close":b.4,"volume":b.5})).collect();
+            let comp=compress_json(&json!(payload))?; let now=chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            db.execute("INSERT OR REPLACE INTO bars(code,payload,rows,from_date,to_date,name,fetched_at) VALUES (?,?,?,?,?,?,?)",rusqlite::params![code,comp,old_bars.len(),old_bars.first().map(|b|b.0.clone()),old_bars.last().map(|b|b.0.clone()),name,now]).map_err(|e|e.to_string())?;
+        }
+    }
+    Ok(json!({"code":code,"basisConsistent":basis_ok,"note":adjusted_note,"added":added,"rows":old_bars.len(),"from":old_bars.first().map(|b|b.0.clone()),"to":old_bars.last().map(|b|b.0.clone()),"incremental":!force_full&&!old_bars.is_empty(),"cache":"v2-history.sqlite3"}))
+}
+
+fn decode_payload_for_history(bytes:&[u8])->Result<Vec<(String,f64,f64,f64,f64,f64)>,String>{
+    use std::io::Read; let mut out=Vec::new(); flate2::read::ZlibDecoder::new(bytes).take(64*1024*1024).read_to_end(&mut out).map_err(|e|e.to_string())?;
+    let rows:Vec<Value>=serde_json::from_slice(&out).map_err(|e|e.to_string())?;
+    Ok(rows.into_iter().filter_map(|r|Some((r["time"].as_str()?.to_string(),r["open"].as_f64()?,r["high"].as_f64()?,r["low"].as_f64()?,r["close"].as_f64()?,r["volume"].as_f64()?))).collect())
+}
+fn compress_json(v:&Value)->Result<Vec<u8>,String>{
+    use std::io::Write; let raw=serde_json::to_vec(v).map_err(|e|e.to_string())?; let mut enc=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::fast()); enc.write_all(&raw).map_err(|e|e.to_string())?; enc.finish().map_err(|e|e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,6 +1262,23 @@ mod tests {
             match refresh_notice_index(&root, Some(1)).await {
                 Ok(value) => eprintln!("notice index ok {}", value),
                 Err(error) => eprintln!("notice index error: {error}"),
+            }
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn intraday_and_history_probe() {
+        let Some(root) = data_root() else { eprintln!("skip"); return; };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            match intraday(&root, "600000", true).await {
+                Ok(v) => eprintln!("intraday ok date={} points={} last={} prev={} updated={}", v["date"], v["points"].as_array().map(|a|a.len()).unwrap_or(0), v["lastPrice"], v["prevClose"], v["updatedAt"]),
+                Err(e) => eprintln!("intraday err {e}"),
+            }
+            match refresh_history(&root, "600000", false).await {
+                Ok(v) => eprintln!("history refresh {v}"),
+                Err(e) => eprintln!("history err {e}"),
             }
         });
     }

@@ -1269,6 +1269,20 @@ pub async fn stock_v2_refresh_valuation(window: WebviewWindow, limit: Option<usi
 }
 
 #[tauri::command]
+pub async fn stock_v2_intraday(window: WebviewWindow, code: String, force: Option<bool>) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    v2_data::intraday(&dir, &code, force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn stock_v2_refresh_history(window: WebviewWindow, code: String, force_full: Option<bool>) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    v2_data::refresh_history(&dir, &code, force_full.unwrap_or(false)).await
+}
+
+#[tauri::command]
 pub async fn stock_v2_check_notices(window: WebviewWindow, codes: Vec<String>) -> Result<Value, String> {
     require_v2_window(&window)?;
     let dir = root(window.app_handle())?;

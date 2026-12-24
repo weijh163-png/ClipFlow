@@ -135,3 +135,38 @@ export function KlineChart({ bars, signals, selectedId, onSelect }: Props) {
     </svg>
   </div>
 }
+
+type MinutePoint = { time: string; price: number; avg: number; volume: number; amount: number }
+export function IntradayChart({ data }: { data?: { available?: boolean; name?: string; date?: string; prevClose?: number | null; lastPrice?: number | null; updatedAt?: string; points?: MinutePoint[]; cached?: boolean; note?: string } }) {
+  const [hover, setHover] = useState<number | null>(null)
+  const pts = data?.points ?? []
+  if (!data || !data.available || !pts.length) return <div className="v2-muted">{data?.note ?? "暂无分时数据（非交易日可手动刷新获取最近交易日分时）"}</div>
+  const W = 900, H = 360, PL = 46, PR = 12, PT = 18, PH = 232, VG = 10, VH = 58
+  const prev = data.prevClose ?? pts[0].price
+  const maxDev = Math.max(...pts.map(p => Math.abs(p.price - prev)), Math.abs(pts[0].avg - prev), prev * 0.01)
+  const lo = prev - maxDev * 1.05, hi = prev + maxDev * 1.05
+  const maxVol = Math.max(...pts.map(p => p.volume), 1)
+  const x = (i: number) => PL + i / Math.max(1, pts.length - 1) * (W - PL - PR)
+  const y = (p: number) => PT + (hi - p) / (hi - lo) * PH
+  const path = pts.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.price).toFixed(1)}`).join(" ")
+  const avgPath = pts.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.avg).toFixed(1)}`).join(" ")
+  const last = pts[pts.length - 1]
+  const hp = hover != null ? pts[hover] : null
+  const ticks = ["09:30", "10:30", "11:30", "14:00", "15:00"]
+  return <div className="v2-kline">
+    <div className="v2-kline-tools">
+      <span className="v2-muted">{data.date} 分时 · 昨收 {prev.toFixed(2)} · 最新 {data.lastPrice?.toFixed(2) ?? last.price.toFixed(2)} · 更新时间 {data.updatedAt || "—"}{data.cached ? "（缓存）" : ""}</span>
+    </div>
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: 360, display: "block", userSelect: "none" }} onMouseMove={e => { const r = e.currentTarget.getBoundingClientRect(); const px = (e.clientX - r.left) / r.width * W; setHover(Math.max(0, Math.min(pts.length - 1, Math.round((px - PL) / (W - PL - PR) * (pts.length - 1))))) }} onMouseLeave={() => setHover(null)}>
+      {[hi, prev, lo].map(p => <g key={p}><line x1={PL} x2={W - PR} y1={y(p)} y2={y(p)} stroke={p === prev ? "#9aa8b6" : "#e5eaf0"} strokeDasharray={p === prev ? "4 4" : undefined} /><text x={4} y={y(p) + 4} fontSize={10} fill={p === prev ? "#5b6b7c" : "#7b8a9a"}>{p.toFixed(2)}</text></g>)}
+      <line x1={PL} x2={W - PR} y1={PT + PH + VG} y2={PT + PH + VG} stroke="#cfdae5" />
+      <path d={`${path} L${x(pts.length - 1)},${PT + PH} L${PL},${PT + PH} Z`} fill="#365e87" opacity={0.08} />
+      <path d={path} fill="none" stroke="#365e87" strokeWidth={1.5} />
+      <path d={avgPath} fill="none" stroke="#d99a00" strokeWidth={1.2} />
+      {pts.map((p, i) => { const up = p.price >= (i ? pts[i - 1].price : prev); const h = p.volume / maxVol * VH; return <rect key={p.time} x={x(i) - 0.8} y={PT + PH + VG + VH - h} width={1.8} height={Math.max(0.3, h)} fill={up ? "#c0392b" : "#1e8449"} opacity={0.7} /> })}
+      {ticks.map(t => { const idx = pts.findIndex(p => p.time >= t); return idx >= 0 ? <text key={t} x={x(idx)} y={H - 6} fontSize={10} fill="#7b8a9a" textAnchor="middle">{t}</text> : null })}
+      <text x={W - 70} y={PT + 12} fontSize={10} fill="#365e87">价格</text><text x={W - 70} y={PT + 26} fontSize={10} fill="#d99a00">均价</text>
+      {hp && <g pointerEvents="none"><line x1={x(hover!)} x2={x(hover!)} y1={PT} y2={H - 20} stroke="#9aa8b6" strokeDasharray="3 3" /><text x={Math.min(W - 260, x(hover!) + 6)} y={PT + 12} fontSize={10.5} fill="#27435f">{hp.time} 价 {hp.price.toFixed(2)} 均 {hp.avg.toFixed(2)} 量 {hp.volume.toFixed(0)} 手</text></g>}
+    </svg>
+  </div>
+}

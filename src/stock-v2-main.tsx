@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client"
 import { useEffect, useMemo, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { KlineChart } from "./stock-kline"
+import { IntradayChart, KlineChart } from "./stock-kline"
 import "./stock-v2.css"
 
 type Signal = {
@@ -136,6 +136,7 @@ function SelectTab({ onOpen }: { onOpen: (code: string) => void }) {
   const [maxValuation, setMaxValuation] = useState(30)
   const [allowMissingVal, setAllowMissingVal] = useState(false)
   const [excludeRisk, setExcludeRisk] = useState(true)
+  const [signalFilter, setSignalFilter] = useState("all")
   const [area, setArea] = useState<"watch" | "buy">("watch")
   const [data, setData] = useState<SelectResult>()
   const [busy, setBusy] = useState(false)
@@ -177,15 +178,27 @@ function SelectTab({ onOpen }: { onOpen: (code: string) => void }) {
     } catch (reason) { setChecking(""); setError(String(reason)) }
   }
   const current = data ? (area === "watch" ? data.areas.watch : data.areas.buy) : undefined
-  const rows = current?.rows ?? []
+  const allRows = current?.rows ?? []
+  const rows = allRows.filter(row => signalFilter === "all" ? true : signalFilter === "active" ? row.formalSignal.active : signalFilter === "none" ? !row.formalSignal.active : false)
   return <section className="v2-section">
     <div className="v2-card v2-filters">
       <label>阶段回撤 ≥ <input type="number" min={0} max={90} value={minDrawdown} onChange={event => setMinDrawdown(Number(event.target.value))} />%</label>
       <label>值博率 ≥ <input type="number" min={0} max={5} step={0.1} value={minOdds} onChange={event => setMinOdds(Number(event.target.value))} /></label>
       <label>历史估值分位 ≤ <input type="number" min={0} max={100} step={5} disabled={allowMissingVal} value={maxValuation} onChange={event => setMaxValuation(Number(event.target.value))} />%</label>
-      <label><input type="checkbox" checked={allowMissingVal} onChange={event => setAllowMissingVal(event.target.checked)} /> 估值资料不足也可入选</label>
-      <label><input type="checkbox" checked={excludeRisk} onChange={event => setExcludeRisk(event.target.checked)} /> 排除 ST / 退市 / 面值 / 已确认重大风险</label>
+      <label>信号状态
+        <select value={signalFilter} onChange={event => setSignalFilter(event.target.value)}>
+          <option value="all">全部</option>
+          <option value="active">有有效旧算法 B 点（研究）</option>
+          <option value="none">无有效旧算法 B 点</option>
+          <option value="original" disabled>原始 B/S/观察信号（原始算法受限，暂不可用）</option>
+        </select>
+      </label>
       <button className="v2-primary" disabled={busy} onClick={() => void load()}>{busy ? "筛选中…" : "重新选股"}</button>
+      <button className="v2-button" disabled={busy} onClick={() => { setMinDrawdown(30); setMinOdds(1.2); setMaxValuation(30); setAllowMissingVal(false); setExcludeRisk(true); setSignalFilter("all"); void load({ minDrawdown: 30, minOdds: 1.2, maxValuation: 30, allowMissingVal: false, excludeRisk: true }) }}>恢复默认</button>
+      <details className="v2-expert"><summary>更多选项（估值缺失、风险排除）</summary>
+        <label><input type="checkbox" checked={allowMissingVal} onChange={event => setAllowMissingVal(event.target.checked)} /> 估值资料不足也可入选</label>
+        <label><input type="checkbox" checked={excludeRisk} onChange={event => setExcludeRisk(event.target.checked)} /> 排除 ST / 退市 / 面值 / 已确认重大风险</label>
+      </details>
       <button className="v2-button" disabled={busy || !!checking || !data?.areas.watch.rows.some(row => !row.noticeComplete)} onClick={() => void checkNotices()}>核查候选公告风险</button>
     </div>
     <p className="v2-note">
@@ -320,6 +333,10 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
   const [busy, setBusy] = useState(false)
   const [noticeBusy, setNoticeBusy] = useState(false)
   const [researchBusy, setResearchBusy] = useState(false)
+  const [chartMode, setChartMode] = useState<"kline" | "intraday">("kline")
+  const [intraday, setIntraday] = useState<Parameters<typeof IntradayChart>[0]["data"]>()
+  const [intradayBusy, setIntradayBusy] = useState(false)
+  const [historyBusy, setHistoryBusy] = useState(false)
   const [fieldNote, setFieldNote] = useState("")
   const [error, setError] = useState("")
   const search = async (value?: string) => {
@@ -336,6 +353,23 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
     } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
   }
   useEffect(() => { if (initialCode) void search(initialCode) }, [initialCode])
+  const loadIntraday = async (target?: string) => {
+    if (!target) return
+    setIntradayBusy(true)
+    try { setIntraday(await invoke("stock_v2_intraday", { code: target, force: true })) }
+    catch (reason) { setIntraday({ available: false, note: String(reason) }) }
+    finally { setIntradayBusy(false) }
+  }
+  useEffect(() => { if (analysis && chartMode === "intraday" && !intraday) void loadIntraday(analysis.code) }, [analysis, chartMode])
+  const refreshHistory = async () => {
+    if (!analysis) return
+    setHistoryBusy(true)
+    try {
+      const result = await invoke<{ added: number; rows: number; basisConsistent: boolean; note: string }>("stock_v2_refresh_history", { code: analysis.code, forceFull: false })
+      setFieldNote(`行情增量更新：新增 ${result.added} 根，当前 ${result.rows} 根${result.basisConsistent ? "" : `；${result.note}`}`)
+      await search(analysis.code)
+    } catch (reason) { setError(String(reason)) } finally { setHistoryBusy(false) }
+  }
   const loadReport = async () => {
     if (!analysis) return
     try { setSaved(await invoke<SavedReport>("stock_v2_report", { code: analysis.code })) } catch (reason) { setError(String(reason)) }
@@ -434,8 +468,14 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
       </div>
 
       <div className="v2-card">
-        <h3>K 线与历史信号 <span className="v2-muted">（黄=观察，红=买入，绿=卖出 · 点击圆点或下方标签查看详情）</span></h3>
-        <KlineChart bars={analysis.bars} signals={signalsOnChart.map(s => ({ id: s.id, kind: s.kind, confirm_date: s.confirm_date, price: s.price }))} selectedId={selected?.id} onSelect={id => { const hit = signalsOnChart.find(s => s.id === id); if (hit) setSelected(hit) }} />
+        <div className="v2-kline-tools">
+          <button className={chartMode === "kline" ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => setChartMode("kline")}>专业K线 / 历史信号</button>
+          <button className={chartMode === "intraday" ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => setChartMode("intraday")}>分时走势</button>
+          {chartMode === "intraday" && <button className="v2-chip" disabled={intradayBusy} onClick={() => void loadIntraday(analysis.code)}>{intradayBusy ? "刷新中…" : "刷新分时"}</button>}
+          <button className="v2-chip" disabled={historyBusy} onClick={() => void refreshHistory()}>{historyBusy ? "更新行情中…" : "更新行情（增量）"}</button>
+          <span className="v2-muted">{chartMode === "kline" ? "黄=观察，红=买入，绿=卖出 · 点击圆点或下方标签看详情" : "独立分时缓存 · 不阻塞历史K线"}</span>
+        </div>
+        {chartMode === "kline" ? <KlineChart bars={analysis.bars} signals={signalsOnChart.map(s => ({ id: s.id, kind: s.kind, confirm_date: s.confirm_date, price: s.price }))} selectedId={selected?.id} onSelect={id => { const hit = signalsOnChart.find(s => s.id === id); if (hit) setSelected(hit) }} /> : <IntradayChart data={intraday} />}
         <div className="v2-signal-list">
           {signalsOnChart.slice().reverse().map(signal => <button key={signal.id} className={`v2-chip ${selected?.id === signal.id ? "v2-chip-active" : ""}`}
             style={{ borderColor: kindColor(signal.kind) }} onClick={() => setSelected(signal)}>
