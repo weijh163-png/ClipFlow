@@ -1,3 +1,4 @@
+import { copyHistoryImage } from "@/lib/image-actions"
 import { useState, useEffect, useRef, useCallback } from "react"
 import { motion, AnimatePresence } from "framer-motion"
 import { Copy, Trash2, Pin, Clock, X } from "lucide-react"
@@ -113,7 +114,8 @@ export function ClipboardPicker() {
   const handlePasteAndClose = async (item: ClipboardItem) => {
     try {
       // 写入系统剪切板
-      if (item.type === "text") {
+      if (item.type === "image") await copyHistoryImage(item.id)
+      else {
         await invoke("set_clipboard_text", { text: item.content })
       }
       // 延迟后模拟粘贴快捷键

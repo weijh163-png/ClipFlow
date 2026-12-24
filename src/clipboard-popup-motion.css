@@ -14,3 +14,9 @@
   .clipboard-popup-surface button:not(:disabled):active { transform: none; }
 }
 @keyframes clipboard-popup-fade { from { opacity: 0; } to { opacity: 1; } }
+
+@media (prefers-reduced-motion:no-preference) {
+  .clipboard-popup-row { transition:background-color 100ms ease-out,border-color 100ms ease-out }
+  .clipboard-popup-row img { transition:scale 150ms ease-out }
+  .clipboard-popup-row:hover img { scale:1.05 }
+}

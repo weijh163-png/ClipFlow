@@ -2,6 +2,9 @@ import { memo, useMemo, useState } from "react"
 import { assessPrice, calculate, defaultNetOdds, historicalPosition, historicalTouches, historyWindows, horizons, isNumber, level, marketActivity, neutralOdds, referenceParams,
   type Evidence, type PlanKey, type ValueData, type ValueParams } from "./stock-value-engine"
 
+import type { ScreenRow } from "./stock-screening"
+import { OddsAmount } from "./stock-odds"
+
 type Overrides = Partial<Record<keyof ValueParams, number | null>>
 type Manual = Partial<Record<PlanKey, { values: Overrides; asOf?: string; savedAt?: string }>>
 const planLabels = { conservative: "保守", base: "基准", optimistic: "乐观" } as const
@@ -81,11 +84,12 @@ const History = memo(function History({ data }: { data: ValueData }) {
   const spec = window === "custom"
     ? { label: "自定义", sessions: Math.min(3000, Math.max(1, Math.trunc(Number(custom) || 250))) }
     : historyWindows[Number(window)]
-  const row = historicalPosition(history, spec, reference)
+  const closeReference = history.position?.price ?? reference
+  const row = historicalPosition(history, spec, spec.all ? closeReference : reference)
   return <section><h3>历史位置</h3>
     <div className="sr-value-window-grid">
       {[{label:"上市以来",all:true},...([1,3,5].map(years=>({label:`近 ${years} 年`,years})))].map(windowSpec => {
-        const info = historicalPosition(history, windowSpec, reference)
+        const info = historicalPosition(history, windowSpec, "all" in windowSpec ? closeReference : reference)
         return <div key={windowSpec.label}><strong>{windowSpec.label} · {pct(info?.percentile)}</strong>
           <progress max={1} value={info?.percentile ?? 0} aria-label={`${windowSpec.label}价格分位`} />
           <small>{info?.percentile != null ? level(info.percentile) : info?.complete ? "行情基准待核对" : "完整覆盖待核对"} · {info?.rows ?? 0} 根{info?.complete ? "" : " · 样本期不足"}</small>
@@ -114,92 +118,133 @@ const History = memo(function History({ data }: { data: ValueData }) {
   </section>
 })
 
-export function ValueSummary({ data, period, asOf, live, cached=false, minimum=defaultNetOdds, risk, onOpen, onReview, onWatch }: {
-  data?: ValueData; period: string; asOf: string; live: boolean; cached?: boolean; minimum?: number
-  risk?: "clear" | "watch" | "major" | "unknown"; onOpen: () => void; onReview?: () => void; onWatch?: () => void
+export function ValueSummary({ data, screen, name, code, period, asOf, archived, live, pending, minimum=defaultNetOdds, onOpen, onWatch }: {
+  data?: ValueData; screen?: ScreenRow; name?: string; code: string; period: string; asOf: string
+  archived: boolean; live: boolean; pending: boolean; minimum?: number; onOpen: () => void; onWatch?: () => void
 }) {
-  if (!data) return null
-  const base = data.plans.base
-  const plan = referenceParams(base)
-  const quote = usablePrice(data.price) ? data.price : undefined
+  const base = data?.plans.base
+  const quote = usablePrice(data?.price) ? data.price : undefined
   const horizon = horizons[period as keyof typeof horizons]
-  const entry = quote ?? (usablePrice(plan.entry) ? plan.entry : undefined)
-  const review = assessPrice(plan, entry, minimum)
-  const { params, result:computed, ceiling, gap } = review
-  const third = data.history && data.sameBasis ? historicalPosition(data.history, {label:"",years:3}, quote) : undefined
-  const stale = cached || !(Date.now() - Date.parse(asOf) < 7 * 86400000)
-  const atDownside = quote != null && usablePrice(params.downside) && quote <= params.downside
-  const atStop = quote != null && review.risk != null && quote <= review.risk
-  const atTarget = quote != null && usablePrice(params.target) && quote >= params.target
-  const decision = risk==="major" ? "出现重大风险线索，暂停方案"
-    : atDownside ? "行情已触及或跌破下行参考价，需重新研判"
-    : atStop ? "行情已触及止损观察价，需核对方案是否失效"
-    : atTarget ? "行情已达到目标价，需重新估算上行空间"
-    : quote == null ? "等待有效行情，比较达标价"
-    : review.state==="缺价位依据" ? "请核对目标价与下行参考价"
-    : review.state==="无有效买入区" && ceiling != null && review.risk != null
-      ? `达标价已落在风险线 ${price(review.risk)} 以内，当前没有有效买入区`
-    : gap == null ? "暂未算出满足设定赔率的买入上限"
-    : gap > 0 ? `行情参考价高于上限 ${format(gap, 1, 3)} 元`
-    : gap < 0 ? `行情参考价低于上限 ${format(-gap, 1, 3)} 元，待复核`
-    : "行情参考价刚好达到上限，待复核"
-  return <section className="sr-panel sr-value-summary" aria-label="值博率核心结论">
-    <div className="sr-heading"><h2>这个价格值不值</h2>
-      <div className="sr-actions">
-        {onWatch && <button className="sr-button" type="button" onClick={onWatch}>锁定上限并观察</button>}
-        {onReview && <button className="sr-button" type="button" onClick={onReview}>AI 更新参考价位</button>}
-        <button className="sr-button" type="button" onClick={onOpen}>查看计算并调整</button>
-      </div>
-    </div>
-    <p className="sr-meta">
-      {stale ? "历史情景" : period === "intraday" && !live ? "非实时观察" : base?.source || "等待价位依据"}
-      {horizon && ` · ${horizon.label}`}
-      {" · "}{quote != null ? `按行情参考价 ${price(quote)} 测算` : entry != null ? `按方案买入价 ${price(entry)} 测算` : "缺少测算价"}
-      {data.priceTime && quote != null && ` · ${data.priceTime}`}
-    </p>
-    <div className="sr-value-limit">
-      <strong>{decision}</strong>
-      {ceiling != null && <span>达到 {times(params.minimum)} 净值博率的买入上限为 <b>{price(ceiling)}</b></span>}
-    </div>
+  const review = assessPrice(referenceParams(base), quote, minimum)
+  const { params, result, ceiling, gap, risk: riskLine, state } = review
+  const risk = screen?.risk
+  const quoteTime = data?.priceTime
+  const quoteDay = quoteTime?.slice(0, 10)
+  const clock = Date.now()
+  const quoteAge = quoteDay == null ? NaN : clock - Date.parse(quoteDay + "T00:00:00+08:00")
+  const freshDay = quoteAge >= 0 && quoteAge < 8 * 86400000
+  const stale = !freshDay || !!screen?.stale || !!screen?.cached || !(clock - Date.parse(asOf) < 7 * 86400000)
+    || (period === "intraday" && !live)
+
+  let title: string
+  let buy: string
+  let tone: "wait" | "risk" | "review" = "wait"
+  if (archived) {
+    title = "历史研判快照"
+    buy = "这里显示当时的价格和计划。要做今天的决定，请重新分析。"
+  } else if (risk === "major") {
+    title = "有重大风险线索，先暂停买入"
+    buy = "先查公告正文和处理进展，再决定原来的方案能否继续用。"
+    tone = "risk"
+  } else if (pending && !base) {
+    title = "正在核对价格与买卖依据"
+    buy = "等目标价和下行参考价都拿到，再算现在买划不划算。"
+  } else if (quote == null || stale) {
+    title = "先核对最新行情"
+    buy = "用更新的报价和同口径价位重算，再比较买入上限。"
+  } else if (state === "方案失效") {
+    title = "已到风险线，原买入计划失效"
+    buy = "暂停加仓，先弄清价格下跌的原因，再重算。"
+    tone = "risk"
+  } else if (state === "到目标复核") {
+    title = "已到目标价，先重算还有多少赚头"
+    buy = "原计划的上涨空间已经用完，想新买要先有新的目标价依据。"
+  } else if (state === "缺价位依据") {
+    title = "价位依据不足，暂时判断不了贵不贵"
+    buy = "先核对目标价和下行参考价，再用两者算买入上限。"
+  } else if (state === "无有效买入区") {
+    title = "这套计划没有合适的买入区"
+    buy = ceiling != null && riskLine != null
+      ? `达到要求值博率的价格已低于或等于风险线 ${price(riskLine)}，先放下这套计划。`
+      : "现有目标价、下行价和费用算不出有效上限，先复核这些数字。"
+  } else if (state === "价高继续等") {
+    title = "按这套计划，参考价偏贵，先等"
+    buy = `参考价比买入上限高 ${format(gap, 1, 3)} 元。等到 ${price(ceiling)} 或以下，再核对风险和买入理由。`
+  } else {
+    title = risk === "clear" ? "价格达标，可以复核买入方案" : "价格达标，先查清风险"
+    buy = risk === "clear"
+      ? "下单前再看最新公告，确认目标价和风险线还能用。"
+      : "查清公告或盈利情况，确认目标价还能用，再考虑买入。"
+    tone = risk === "clear" ? "review" : "wait"
+  }
+
+  const historical = archived || stale || quote == null
+  const hold = archived ? "用最新行情重算，再决定是否继续持有。"
+    : risk === "major" ? "先核对重大事项是否改变买入理由，再按原计划复核是否退出。"
+    : historical ? "先核对最新报价，再看目标价或风险线是否触及。"
+    : state === "方案失效" ? "先按原计划复核是否减仓或退出。"
+    : state === "到目标复核" ? "用今天的价重算剩余收益，再考虑是否兑现一部分。"
+    : riskLine != null && usablePrice(params.target)
+      ? `到 ${price(params.target)} 重算剩余收益。跌到 ${price(riskLine)} 或买入理由变了，复核退出计划。`
+      : "先补齐目标价和风险线，再判断继续持有是否划算。"
+
+  const pe = screen?.valuation?.windows?.pe5
+  const pb = screen?.valuation?.windows?.pb5
+  const peRank = pe?.complete && isNumber(pe.percentile) ? pe.percentile : undefined
+  const pbRank = pb?.complete && isNumber(pb.percentile) ? pb.percentile : undefined
+  const valuation = [
+    peRank != null ? `市盈率分位 ${pct(peRank)}` : "",
+    pbRank != null ? `市净率分位 ${pct(pbRank)}` : "",
+  ].filter(Boolean).join("、")
+  const riskNote = risk === "clear" ? "已查的公告标题暂未发现重大线索"
+    : risk === "major" ? "发现重大风险线索"
+    : risk === "watch" ? "有公告或盈利情况需要核查"
+    : "公告风险尚未核实"
+
+  return <section className="sr-panel sr-value-summary" aria-label="个股决策结论">
+    <div className="sr-heading"><h2>{name || code}{name && name !== code && <small> {code}</small>}</h2>
+      <span className="sr-meta">{horizon?.label || "研判快照"}{archived && " · 历史快照"}</span></div>
+    <div className="sr-value-limit" data-tone={tone}><strong>{title}</strong></div>
     <dl className="sr-value-questions">
-      <div><dt>涨到目标能赚多少</dt>
-        <dd><strong>{computed.gains != null ? `+${pct(computed.gains)}` : "—"}</strong>
-          <small>{computed.gains != null && entry != null && params.target != null
-            ? `到 ${price(params.target)}，每股约赚 ${price(params.target - entry)}，未扣费`
-            : !usablePrice(params.target) ? "缺少有依据的目标价" : entry == null ? "缺少测算价" : `测算价已达到目标价 ${price(params.target)}`}</small></dd></div>
-      <div><dt>跌到风险位会亏多少</dt>
-        <dd><strong>{computed.loss != null ? `−${pct(computed.loss)}` : "—"}</strong>
-          <small>{computed.loss != null && entry != null && params.downside != null
-            ? `到 ${price(params.downside)}，每股约亏 ${price(entry - params.downside)}，未扣费`
-            : !usablePrice(params.downside) ? "缺少有依据的下行参考价" : entry == null ? "缺少测算价" : `测算价已触及下行参考价 ${price(params.downside)}`}</small></dd></div>
-      <div><dt>扣费后值博率</dt>
-        <dd><strong>{times(computed.netWeighted)}</strong>
-          <small>{computed.netWeighted == null ? "需有效的测算价、目标价、下行价及成本"
-            : computed.netWeighted <= 0 ? "上行情景收益已被交易成本抵消"
-            : `每承担 1 元下行损失，对应 ${price(computed.netWeighted)} 上行收益`}</small></dd></div>
-      <div><dt>扣费后期望收益</dt>
-        <dd><strong>{pct(computed.netEV)}</strong>
-          <small>{computed.netEV != null ? expectationInYuan(computed.netEV) : "价位与成本齐全后显示"}</small></dd></div>
+      <div><dt>测算用的参考价</dt><dd><strong>{price(quote)}</strong>
+        <small>{quoteTime || "价格或时间待核对"}</small></dd></div>
+      <div><dt>买入上限</dt><dd><strong>{price(ceiling != null && riskLine != null && ceiling > riskLine ? ceiling : undefined)}</strong>
+        <small>要求净值博率至少 {times(minimum)}</small></dd></div>
+      <div><dt>当前测算 · 扣费后值博率</dt><dd><strong><OddsAmount value={result.netWeighted}/></strong>
+        <small>{result.netWeighted == null ? "有效价位和费用齐全后计算" : result.netWeighted < minimum ? "低于要求" : "达到设定要求"}</small></dd></div>
+      <div><dt>目标价 / 风险线</dt><dd><strong>{price(params.target)} / {price(riskLine)}</strong>
+        <small>到目标重算，触及风险线复核退出</small></dd></div>
     </dl>
-    <p className="sr-meta">按上涨 50%、下跌 50% 的情景测算{isNumber(params.cost) && ` · 双向综合成本 ${pct(params.cost)}`}
-      {data.priceIssue && ` · ${data.priceIssue}`}</p>
-    {risk && risk!=="clear" && risk!=="major" && <p className="sr-meta">公告或基本面还有风险待核查。价格达标后先复核。</p>}
-    <details className="sr-value-summary-details">
+    {quote != null && (result.gains != null || result.loss != null) && <p className="sr-meta">
+      {result.gains != null && `到目标约涨 ${pct(result.gains)}`}
+      {result.gains != null && result.loss != null && " · "}
+      {result.loss != null && `到下行参考价 ${price(params.downside)} 约跌 ${pct(result.loss)}`}
+      {"（未扣交易费用）"}
+    </p>}
+    <dl className="sr-decision-actions">
+      <div><dt>还没买</dt><dd>{buy}</dd></div>
+      <div><dt>已经持有</dt><dd>{hold}</dd></div>
+      {screen && <div><dt>公司与风险</dt><dd>{valuation && `近 5 年${valuation}。分位越低，越靠近自己的历史估值低位。`}
+        {riskNote}。{risk === "major" && screen.riskReason && ` ${screen.riskReason}。`}</dd></div>}
+    </dl>
+    <p className="sr-meta">按涨跌各 50% 比较两种情景。{data?.priceIssue && ` ${data.priceIssue}`}</p>
+    <div className="sr-actions">
+      {onWatch && !historical && <button className="sr-button" type="button" onClick={onWatch}>锁定上限并观察</button>}
+      {data && <button className="sr-button" type="button" onClick={onOpen}>查看计算并调整</button>}
+    </div>
+    {base && <details className="sr-value-summary-details">
       <summary>查看价位依据与计算</summary>
       <dl className="sr-value-metrics">
-        <div><dt>方案买入价</dt><dd>{price(plan.entry)}</dd><Basis evidence={base?.fields.entry}/></div>
-        <div><dt>目标价</dt><dd>{price(params.target)}</dd><Basis evidence={base?.fields.target}/></div>
-        <div><dt>下行参考价</dt><dd>{price(params.downside)}</dd><Basis evidence={base?.fields.downside}/></div>
-        <div><dt>止损观察价</dt><dd>{price(params.stop)}</dd><Basis evidence={base?.fields.stop}/></div>
-        <div><dt>近 3 年股价分位</dt><dd>{pct(third?.percentile)}</dd>
-          {third && !third.complete && <small>按已取得的历史样本计算</small>}</div>
+        <div><dt>方案买入价</dt><dd>{price(base.fields.entry?.value)}</dd><Basis evidence={base.fields.entry}/></div>
+        <div><dt>目标价</dt><dd>{price(params.target)}</dd><Basis evidence={base.fields.target}/></div>
+        <div><dt>下行参考价</dt><dd>{price(params.downside)}</dd><Basis evidence={base.fields.downside}/></div>
+        <div><dt>止损观察价</dt><dd>{price(params.stop)}</dd><Basis evidence={base.fields.stop}/></div>
       </dl>
-      {base?.invalidation && <p className="sr-meta">方案失效条件 · {base.invalidation}</p>}
-      <CalculationSteps params={params} result={computed} />
-    </details>
+      {base.invalidation && <p className="sr-meta">{base.invalidation}</p>}
+      <CalculationSteps params={params} result={result} />
+    </details>}
   </section>
 }
-
 function CalculationSteps({ params, result }: { params: ValueParams; result: ReturnType<typeof calculate> }) {
   const { entry, target, downside, win, cost } = params
   const { gains, loss, basic, weighted, netEV, netWeighted, scenarios, breakeven, lose } = result
@@ -230,7 +275,7 @@ function CalculationSteps({ params, result }: { params: ValueParams; result: Ret
           <td>{pct(row.chance)}</td><td>{pct(row.fees)}</td><td>{pct(row.net)}</td><td>{pct(row.contribution)}</td></tr>)}</tbody></table>
       <p className="sr-meta">各情景净收益 =（退出价 − 买入价）÷ 买入价 − 该情景成本</p>
       <p>各情景贡献相加 ≈ <strong>{pct(netEV)}</strong> 净期望收益</p>
-      <p>正贡献合计 ÷ 负贡献绝对值合计 ≈ <strong>{times(netWeighted)}</strong> 净加权值博率</p>
+      <p>正贡献合计 ÷ 负贡献绝对值合计 ≈ <strong><OddsAmount value={netWeighted}/></strong> 净加权值博率</p>
     </div>}
   </section>
 }

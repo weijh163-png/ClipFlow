@@ -48,7 +48,15 @@ export default function ModelScanPanel() {
         <button className="cv-btn mt-2" disabled={state.running||applying} onClick={()=>void apply(strategy)}>应用并固定此方案</button>
       </details>)}
     </>}
-    {state.selected&&<details><summary>当前固定方案：{state.selected.strategy==='speed'?'速度优先':'按角色智能分工'}（只有再次应用才替换）</summary>{Object.entries(state.selected.roles).map(([role,model])=><div key={role}><p>{roles.find(r=>r.id===role)?.name||role} → {model}</p><small className="text-muted-foreground">{state.selected.role_options?.[role]?.reason}{state.selected.role_options?.[role]?.candidates?.length?`；完整候补 ${state.selected.role_options[role].candidates.slice(1).join(' → ')||'无'}`:''}</small></div>)}</details>}
+    {state.selected&&<details>
+      <summary>当前固定方案：{state.selected.strategy==='speed'?'速度优先':'按角色智能分工'}（只有再次应用才替换）</summary>
+      {Object.entries(state.selected.roles).map(([role,model])=>{
+        const option=state.selected?.role_options?.[role]
+        return <div key={role}><p>{roles.find(r=>r.id===role)?.name||role} → {model}</p>
+          <small className="text-muted-foreground">{option?.reason}{option?.candidates?.length?`；完整候补 ${option.candidates.slice(1).join(' → ')||'无'}`:''}</small>
+        </div>
+      })}
+    </details>}
     <p className="text-muted-foreground">已运行会话保留原来的模型快照；方案用于后续新会话。刷新测试本身不会替换方案。{paid?'DeepSeek 调用按你的官方账户计费；未在 AI 设置中明确选中 Pro 时，Pro 不会进入任何专家的候补链。':'动态路由不进入固定方案。'}</p>
   </section>
 }

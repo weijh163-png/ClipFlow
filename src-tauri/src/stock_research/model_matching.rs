@@ -289,30 +289,35 @@ pub(super) async fn test_models(
         .filter(|id| eligible.iter().any(|entry| entry.as_str() == *id))
         .collect();
     let mut stop = false;
-    for batch in candidates.chunks(3) {
-        operation.check()?;
-        if stop {
-            break;
-        }
-        let mut tasks = tokio::task::JoinSet::new();
-        for &id in batch {
-            let config = config.clone();
-            tasks.spawn(async move { test_model(&config, id).await });
-        }
-        while !tasks.is_empty() {
-            tokio::select! {
-                item = tasks.join_next() => {
-                    let (result, stop_account) = item.ok_or("免费模型测试已中断")?
-                        .map_err(|_| "免费模型测试已中断")?;
-                    results.push(result);
-                    stop |= stop_account;
-                    progress(window, json!({"kind":"progress","text":format!("免费模型已测 {} / {}", results.len(), candidates.len())}));
+    let mut pending = candidates.iter().copied();
+    let mut tasks = tokio::task::JoinSet::new();
+    let spawn = |tasks: &mut tokio::task::JoinSet<_>, id| {
+        let config = config.clone();
+        tasks.spawn(async move { test_model(&config, id).await });
+    };
+    for id in pending.by_ref().take(3) {
+        spawn(&mut tasks, id);
+    }
+    while !tasks.is_empty() {
+        tokio::select! {
+            item = tasks.join_next() => {
+                operation.check()?;
+                let (result, stop_account) = item.ok_or("免费模型测试已中断")?
+                    .map_err(|_| "免费模型测试已中断")?;
+                results.push(result);
+                stop |= stop_account;
+                progress(window, json!({"kind":"progress","text":format!("免费模型已测 {} / {}", results.len(), candidates.len())}));
+                if !stop {
+                    if let Some(id) = pending.next() {
+                        spawn(&mut tasks, id);
+                    }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(250)) => operation.check()?,
             }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => operation.check()?,
         }
     }
     operation.check()?;
+    let complete = !stop && results.len() == candidates.len() && !results.is_empty();
     let plan = match_roles(&results);
     results = STOCK_MODELS
         .into_iter()
@@ -334,7 +339,7 @@ pub(super) async fn test_models(
             }
         })
         .collect();
-    Ok(json!({"tested_at": chrono::Utc::now().to_rfc3339(), "models": results, "roles": plan}))
+    Ok(json!({"tested_at": chrono::Utc::now().to_rfc3339(), "models": results, "roles": plan, "complete": complete}))
 }
 
 #[cfg(test)]

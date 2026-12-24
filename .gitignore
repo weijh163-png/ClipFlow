@@ -18,3 +18,17 @@ target/
 *.db-wal
 ai_config.json
 ai_profile_*.json
+
+# Large generated data, local study material, caches and internal agent scratch
+/outputs/
+/CICPA-Learning/
+*.obj
+__pycache__/
+/tmp-ai-check.mjs
+/.workbuddy/backups/
+/.workbuddy/tmp/
+/.workbuddy/snapshots/
+/.workbuddy/tools/
+/.workbuddy/v*
+/deliverables/*backup*/
+/deliverables/*evidence*/

@@ -1,0 +1,34 @@
+.biz {height:100vh;display:flex;flex-direction:column;background:#f5f7f5;color:#203933;font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;padding:18px 22px;gap:14px}
+.biz header,.biz nav,.biz h1,.biz button,.biz-search,.biz-pair,.biz-ops,.biz article,.biz footer {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.biz svg {width:16px;height:16px;flex:none}
+.biz h1 {font-size:20px;font-weight:650;margin-right:auto}
+.biz h1 svg {width:22px;height:22px}
+.biz button,.biz input,.biz select {font-size:13px;background:white;border:1px solid #d5e1da;padding:7px 12px;border-radius:8px;cursor:pointer;color:inherit}
+.biz button:hover {background:#e4efe9}
+.biz button:disabled{opacity:.5}
+.biz button.solid {background:#176456;color:white;border-color:#176456}
+.biz-search {border:1px solid #cadcd4;box-shadow:0 2px 6px #19362b07;border-radius:12px;background:white;padding:7px 12px;flex-wrap:nowrap}
+.biz-search:focus-within {border-color:#328477}
+.biz input {cursor:text}
+.biz-search input {font-size:15px;flex:1;min-width:0;outline:none;border:0}
+.biz-search select {max-width:32%}
+.biz nav button,.biz-pair button {border:0;background:none;padding:5px 9px}
+.biz nav button[aria-pressed=true] {background:#d8ebe3;color:#155549;font-weight:600}
+.biz small,.biz summary,.biz p {font-size:12px;color:#647b73}
+.biz nav small {margin-left:auto}
+.biz-scroll {overflow:auto;min-height:0;background:white;border-radius:12px;border:1px solid #dfe8e2;flex:1}
+.biz article {padding:14px 16px;justify-content:space-between;border-bottom:1px solid #eef1ee}
+.biz-pair button {font-size:15px;font-weight:600;color:#193e36;padding:2px 0;text-align:left;overflow-wrap:anywhere}
+.biz-pair span {font-size:12px;color:#207463;background:#e8f5f0;padding:2px 6px;border-radius:5px}
+.biz-info {flex:1;min-width:min(300px,100%);overflow-wrap:anywhere}
+.biz summary {margin-top:5px;cursor:pointer;color:#176456}
+.biz details p {padding:4px;background:#f6f8f6;margin-top:3px;user-select:text}
+.biz b,.biz [role=alert],.biz [role=status]{color:#925319;font-size:12px}
+.biz-modal,.print-modal {position:fixed;inset:0;display:grid;place-items:center;background:#14272366;z-index:100;padding:18px}
+.biz-modal section {background:white;width:min(440px,95vw);max-height:88vh;overflow:auto;padding:22px;border-radius:15px}
+.biz h2 {font-size:17px;font-weight:600;margin-bottom:12px}
+.biz label {display:flex;flex-direction:column;margin-bottom:10px;gap:4px}
+.biz footer {justify-content:flex-end;margin-top:16px;position:sticky;bottom:0;background:white}
+.biz-empty,.biz-scroll>p {padding:55px 25px;text-align:center}
+.biz-empty button{margin:16px auto}
+@media(max-width:720px){.biz{padding:10px;gap:8px}.biz h1{font-size:16px}.biz header button,.biz nav button{padding:5px 7px;font-size:12px}.biz header button svg{display:none}}

@@ -3,11 +3,14 @@ import type { Task } from "@/components/task-card"
 import { suggestClipboardTask, clipboardTaskKey, type ClipboardTaskSource } from "@/lib/clipboard-task"
 import { emit } from "@tauri-apps/api/event"
 import { listNotes } from "@/lib/notes"
+import { invoke } from "@tauri-apps/api/core"
+import { createClipboardReader, type ClipboardRecord } from "@/lib/clipboard-sync"
 
 let db: Database | null = null
 let initialized = false
 let dbPromise: Promise<Database> | null = null
 let maintenanceScheduled = false
+const readClipboard = createClipboardReader()
 
 function scheduleIdleTask(task: () => void, delay = 1500) {
   if (typeof window === "undefined") {
@@ -277,19 +280,6 @@ export async function createTaskFromClipboard(source: ClipboardTaskSource, overr
   return { task: deserializeTask(rows[0]), created: rows[0].id === id }
 }
 
-export async function saveAllTasks(tasks: Task[]): Promise<void> {
-  const d = await getDb()
-  await d.execute("DELETE FROM tasks")
-  for (const t of tasks) {
-    const s = serializeTask(t)
-    await d.execute(
-      `INSERT INTO tasks (id, title, description, deadline, completed, category, priority, created_at, links, images, repeat_cfg, reminder_cfg, is_important, is_urgent, is_tax_task, tax_id, source_key, deadline_date_only)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
-      [s.id, s.title, s.description, s.deadline, s.completed, s.category, s.priority, s.created_at, s.links, s.images, s.repeat_cfg, s.reminder_cfg, s.is_important, s.is_urgent, s.is_tax_task, s.tax_id, s.source_key, s.deadline_date_only]
-    )
-  }
-}
-
 // === Clipboard ===
 
 interface ClipboardItem {
@@ -297,11 +287,12 @@ interface ClipboardItem {
   filePath?: string; fileName?: string; fileSize?: number; smartForm?: string
 }
 
-export async function loadClipboard(): Promise<ClipboardItem[]> {
-  const d = await getDb()
+export async function loadClipboard(originals = false): Promise<ClipboardItem[]> {
   const maxItems = Math.max(10, Math.min(1000, parseInt(localStorage.getItem("app-clipboard-max-items") || "100")))
-  const rows: any[] = await d.select(`SELECT * FROM clipboard_items ORDER BY timestamp DESC LIMIT ${maxItems}`)
-  return rows.map(r => ({ ...r, pinned: r.pinned === 1, filePath: r.file_path, fileName: r.file_name, fileSize: r.file_size, smartForm: r.smart_form }))
+  const limit = Number.isFinite(maxItems) ? maxItems : 100
+  const rows = originals ? await invoke<ClipboardRecord[]>("get_clipboard_records", { limit }) : await readClipboard(limit)
+  return rows.map(r => ({ ...r, filePath: r.file_path ?? undefined, fileName: r.file_name ?? undefined,
+    fileSize: r.file_size ?? undefined, smartForm: r.smart_form ?? undefined }))
 }
 
 export async function loadClipboardIds(): Promise<string[]> {
@@ -316,11 +307,13 @@ export async function saveClipboardItem(item: ClipboardItem): Promise<void> {
     "INSERT OR REPLACE INTO clipboard_items (id, content, type, timestamp, pinned, file_path, file_name, file_size, smart_form) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     [item.id, item.content, item.type, item.timestamp, item.pinned ? 1 : 0, item.filePath || null, item.fileName || null, item.fileSize || null, item.smartForm || null]
   )
+  await emit("clipboard-recorded")
 }
 
 export async function deleteClipboardItem(id: string): Promise<void> {
   const d = await getDb()
   await d.execute("DELETE FROM clipboard_items WHERE id = $1", [id])
+  await emit("clipboard-recorded")
 }
 
 export async function deleteClipboardItems(ids: string[]): Promise<void> {
@@ -329,6 +322,7 @@ export async function deleteClipboardItems(ids: string[]): Promise<void> {
     const chunk = ids.slice(start, start + 400)
     await d.execute(`DELETE FROM clipboard_items WHERE id IN (${chunk.map(() => "?").join(",")})`, chunk)
   }
+  if (ids.length) await emit("clipboard-recorded")
 }
 
 export async function toggleClipboardPins(ids: string[]): Promise<void> {
@@ -337,27 +331,19 @@ export async function toggleClipboardPins(ids: string[]): Promise<void> {
     const chunk = ids.slice(start, start + 400)
     await d.execute(`UPDATE clipboard_items SET pinned = 1 - pinned WHERE id IN (${chunk.map(() => "?").join(",")})`, chunk)
   }
+  if (ids.length) await emit("clipboard-recorded")
 }
 
 export async function clearClipboardHistory(): Promise<void> {
   const d = await getDb()
   await d.execute("DELETE FROM clipboard_items")
+  await emit("clipboard-recorded")
 }
 
 export async function deleteClipboardItemByContent(content: string): Promise<void> {
   const d = await getDb()
   await d.execute("DELETE FROM clipboard_items WHERE content = $1", [content])
-}
-
-export async function saveAllClipboard(items: ClipboardItem[]): Promise<void> {
-  const d = await getDb()
-  await d.execute("DELETE FROM clipboard_items")
-  for (const item of items) {
-    await d.execute(
-      "INSERT INTO clipboard_items (id, content, type, timestamp, pinned, file_path, file_name, file_size, smart_form) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-      [item.id, item.content, item.type, item.timestamp, item.pinned ? 1 : 0, (item as any).filePath || null, (item as any).fileName || null, (item as any).fileSize || null, (item as any).smartForm || null]
-    )
-  }
+  await emit("clipboard-recorded")
 }
 
 // === Snippets ===
@@ -389,7 +375,7 @@ export async function deleteSnippet(id: string): Promise<void> {
 
 export async function exportAllData(): Promise<string> {
   const tasks = await loadTasks()
-  const clipboardItems = await loadClipboard()
+  const clipboardItems = await loadClipboard(true)
   const snippets = await loadSnippets()
   const notes = await listNotes()
   return JSON.stringify({ version: 2, exportedAt: new Date().toISOString(), tasks, clipboardItems, snippets, notes }, null, 2)
@@ -397,42 +383,40 @@ export async function exportAllData(): Promise<string> {
 
 export async function importAllData(json: string): Promise<void> {
   const data = JSON.parse(json)
-  if (data.notes != null && !Array.isArray(data.notes)) throw new Error("便签备份格式不正确")
-  if (data.snippets != null && !Array.isArray(data.snippets)) throw new Error("旧短语备份格式不正确")
-  if (Array.isArray(data.notes)) await listNotes() // Mark legacy migration before importing the backup's old snippets.
-  if (data.tasks) await saveAllTasks(data.tasks.map((task: any) => ({
-    ...task,
-    deadline: task.deadline ? new Date(task.deadline) : null,
-    createdAt: task.createdAt ? new Date(task.createdAt) : new Date(),
-    reminder: task.reminder?.time ? { ...task.reminder, time: new Date(task.reminder.time) } : task.reminder,
-  })))
-  if (data.clipboardItems) await saveAllClipboard(data.clipboardItems)
-  if (data.snippets) {
-    const d = await getDb()
-    await d.execute("DELETE FROM snippets")
-    for (const s of data.snippets) await saveSnippet(s)
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("备份格式不正确")
+  for (const [key, label] of [["tasks", "任务"], ["clipboardItems", "剪贴板"], ["snippets", "旧短语"], ["notes", "便签"]]) {
+    if (data[key] != null && !Array.isArray(data[key])) throw new Error(`${label}备份格式不正确`)
   }
-  if (data.notes || data.snippets) {
-    await listNotes() // Rust initializes the new table and runs the one-time migration.
-    const d = await getDb()
-    const source = Array.isArray(data.notes) ? data.notes : data.snippets
-    for (const n of source) {
-      if (!n || typeof n.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(n.id) || typeof n.content !== "string") continue
-      await d.execute(`INSERT OR ${Array.isArray(data.notes) ? "REPLACE" : "IGNORE"} INTO sticky_notes
-        (id,title,content,category,created_at,updated_at,pinned,auto_hide,detached,x,y,width,height,color,opacity)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,$9,$10,$11,$12,$13,$14)`, [
-        n.id, typeof n.title === "string" ? n.title : "未命名便签", n.content,
-        typeof n.category === "string" ? n.category : null,
-        Number(n.created_at ?? n.createdAt) || Date.now(), Number(n.updated_at) || Number(n.created_at ?? n.createdAt) || Date.now(),
-        n.pinned ? 1 : 0, n.auto_hide ? 1 : 0,
-        Number.isFinite(n.x) ? n.x : null, Number.isFinite(n.y) ? n.y : null,
-        Number.isFinite(n.width) ? n.width : null, Number.isFinite(n.height) ? n.height : null,
-        ["yellow", "pink", "blue", "green", "purple"].includes(n.color) ? n.color : "yellow",
-        Number.isFinite(n.opacity) && n.opacity >= 0.4 && n.opacity <= 1 ? n.opacity : 1,
-      ])
-    }
-    await emit("notes-changed", "*")
-  }
-  await emit("tasks-changed")
-  await emit("clipboard-recorded")
+
+  const tasks = data.tasks?.map((task: any) => {
+    const t = serializeTask({
+      ...task,
+      deadline: task.deadline ? new Date(task.deadline) : null,
+      createdAt: task.createdAt ? new Date(task.createdAt) : new Date(),
+      reminder: task.reminder?.time ? { ...task.reminder, time: new Date(task.reminder.time) } : task.reminder,
+    })
+    return [t.id,t.title,t.description,t.deadline,t.completed,t.category,t.priority,t.created_at,t.links,t.images,
+      t.repeat_cfg,t.reminder_cfg,t.is_important,t.is_urgent,t.is_tax_task,t.tax_id,t.source_key,t.deadline_date_only]
+  })
+  const clipboard = data.clipboardItems?.map((item: ClipboardItem) => [
+    item.id, item.content, item.type, item.timestamp, item.pinned ? 1 : 0,
+    item.filePath || null, item.fileName || null, item.fileSize || null, item.smartForm || null,
+  ])
+  const snippets = data.snippets?.map((item: Snippet) => [item.id,item.title,item.content,item.category || null,item.createdAt])
+  const notes = (data.notes ?? data.snippets)?.flatMap((n: any) => {
+    if (!n || typeof n.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(n.id) || typeof n.content !== "string") return []
+    const created = Number(n.created_at ?? n.createdAt) || Date.now()
+    return [[n.id, typeof n.title === "string" ? n.title : "未命名便签", n.content,
+      typeof n.category === "string" ? n.category : null, created, Number(n.updated_at) || created,
+      n.pinned ? 1 : 0, n.auto_hide ? 1 : 0,
+      Number.isFinite(n.x) ? n.x : null, Number.isFinite(n.y) ? n.y : null,
+      Number.isFinite(n.width) ? n.width : null, Number.isFinite(n.height) ? n.height : null,
+      ["yellow", "pink", "green", "blue", "purple"].includes(n.color) ? n.color : "yellow",
+      Number.isFinite(n.opacity) && n.opacity >= 0.4 && n.opacity <= 1 ? n.opacity : 1]]
+  })
+
+  await getDb()
+  await invoke("restore_efficiency_backup", {
+    backup: { tasks, clipboard, snippets, notes, replace_notes: Array.isArray(data.notes) },
+  })
 }

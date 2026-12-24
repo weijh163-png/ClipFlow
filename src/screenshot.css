@@ -1,0 +1,26 @@
+*{box-sizing:border-box}
+.shot,.shot-image,.shade{position:fixed;inset:0;width:100%;height:100%}
+.shot{overflow:hidden;cursor:crosshair;font:13px "Microsoft YaHei UI",sans-serif;user-select:none;touch-action:none}
+.shot-image,.shade{pointer-events:none}
+.shade{background:#0006}
+.cutout{position:absolute;outline:2px solid #60d6c3;box-shadow:0 0 0 200vmax #0006}
+.toolbar,.hint,.error{position:absolute;display:flex;align-items:center;gap:4px;padding:6px;border-radius:12px;background:#19242c;color:white;box-shadow:0 5px 25px #0004}
+.toolbar{cursor:default;max-width:calc(100vw - 16px);overflow-x:auto}
+.toolbar svg{width:17px;height:17px}
+.toolbar i{height:18px;width:1px;background:#ffffff38}
+.shot button{display:flex;align-items:center;justify-content:center;gap:5px;height:36px;min-width:36px;flex:none;border:0;color:inherit;background:none;cursor:pointer;border-radius:7px;padding:0 9px;font:inherit}
+.shot button:disabled{opacity:.45;cursor:default}
+.toolbar .done{background:#197863}
+.toolbar button:enabled:hover,.toolbar button.active{background:#365459;color:#a8fbe5}
+.hint,.error{top:20px;left:50%;transform:translateX(-50%);padding:9px 16px}
+.hint{pointer-events:none;padding:4px 6px 4px 15px}.hint button{pointer-events:auto;color:#acf3db;background:#ffffff14;margin-left:9px}
+.error{background:white;color:#a12}
+@media(prefers-reduced-motion:no-preference){.toolbar{animation:tools-in 115ms ease-out}@keyframes tools-in{from{opacity:.35;translate:0 3px}}}
+
+.cutout{pointer-events:none;will-change:left,top,width,height}
+
+.cutout .resize-handle{position:absolute;z-index:5;pointer-events:auto;background:#fff;border:2px solid #28aa96;border-radius:3px;padding:0;min-width:0;height:10px;width:10px;box-shadow:0 1px 4px #0006;touch-action:none}
+.resize-handle.nw,.resize-handle.ne,.resize-handle.se,.resize-handle.sw{width:12px;height:12px;border-radius:50%}
+.resize-handle.nw{left:-7px;top:-7px;cursor:nwse-resize}.resize-handle.n{left:calc(50% - 8px);top:-6px;width:16px;cursor:ns-resize}.resize-handle.ne{right:-7px;top:-7px;cursor:nesw-resize}
+.resize-handle.e{right:-6px;top:calc(50% - 5px);height:16px;width:10px;cursor:ew-resize}.resize-handle.se{right:-7px;bottom:-7px;cursor:nwse-resize}.resize-handle.s{left:calc(50% - 8px);bottom:-6px;width:16px;cursor:ns-resize}
+.resize-handle.sw{left:-7px;bottom:-7px;cursor:nesw-resize}.resize-handle.w{left:-6px;top:calc(50% - 8px);height:16px;width:10px;cursor:ew-resize}

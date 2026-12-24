@@ -136,6 +136,42 @@ export function serializeNote(blocks: NoteBlock[]): string {
   return blocks.map(serializeBlock).join("\n")
 }
 
+/** Replace just the selected text. Keep the original row identity and any task link. */
+export function pasteNoteText(block: NoteBlock, start: number, end: number, value: string) {
+  const lines = value.replace(/\r\n?/g, "\n").split("\n")
+  const prefix = block.text.slice(0, start)
+  const suffix = block.text.slice(end)
+  const plain = block.kind === "blank" || block.kind === "paragraph"
+  const first = plain && !prefix && !suffix && !block.marker
+    ? { ...parseLine(lines[0]), id: block.id }
+    : { ...block, kind: block.kind === "blank" ? "paragraph" as const : block.kind, text: prefix + lines[0] }
+  const rows = [first, ...lines.slice(1).map(parseLine)]
+  let last = rows[rows.length - 1]
+  if (last.kind === "image") {
+    last = createBlock("paragraph")
+    rows.push(last)
+  }
+  const caret = last.text.length
+  if (suffix) {
+    if (last.kind === "blank") last.kind = "paragraph"
+    last.text += suffix
+  }
+  return { rows, focus: { id: last.id, caret } }
+}
+
+export function splitNoteImage(block: NoteBlock, start: number, end: number, src: string, alt: string) {
+  const image = { ...createBlock("image"), src, alt: alt.replace(/[\]\r\n]/g, "_") }
+  const before = block.text.slice(0, start)
+  const after = block.text.slice(end)
+  const rows: NoteBlock[] = []
+  if (block.kind === "image") rows.push(block)
+  else if (before || (block.kind !== "blank" && block.kind !== "paragraph") || block.marker)
+    rows.push({ ...block, text: before })
+  const next = createBlock("paragraph", after)
+  rows.push(image, next)
+  return { rows, focus: { id: next.id, caret: 0 } }
+}
+
 export function isListItem(block: NoteBlock): boolean {
   return block.kind === "bullet" || block.kind === "ordered" || block.kind === "task"
 }

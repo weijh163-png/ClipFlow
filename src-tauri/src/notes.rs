@@ -80,6 +80,11 @@ pub fn open_db(app: &tauri::AppHandle) -> Result<Connection, String> {
 
 pub fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    ensure_schema_in_transaction(&tx)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+pub(super) fn ensure_schema_in_transaction(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS sticky_notes (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, content TEXT NOT NULL,
         category TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -186,7 +191,7 @@ pub fn ensure_schema(conn: &mut Connection) -> Result<(), String> {
         tx.execute("INSERT INTO note_meta (key,value) VALUES ('snippets_migrated','1')", [])
             .map_err(|e| e.to_string())?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
@@ -253,14 +258,21 @@ pub fn notes_discard_blank(app: tauri::AppHandle, id: String) -> Result<bool, St
 }
 
 #[tauri::command]
-pub async fn notes_update(app: tauri::AppHandle, note: NoteUpdate) -> Result<Note, String> {
-    let conn = open_db(&app)?;
-    let now = chrono::Utc::now().timestamp_millis();
-    let saved = persist_note_update(&conn, &note, now)?;
-    if let Some(window) = app.get_webview_window(&format!("note-{}", note.id)) {
-        let _ = window.set_title(if note.title.trim().is_empty() { "便签" } else { note.title.trim() });
+pub async fn notes_update(app: tauri::AppHandle, window: tauri::WebviewWindow, note: NoteUpdate) -> Result<Note, String> {
+    let owner = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let conn = open_db(&owner)?;
+        persist_note_update(&conn, &note, chrono::Utc::now().timestamp_millis())
+    }).await.map_err(|e| e.to_string())??;
+    if let Some(floating) = app.get_webview_window(&format!("note-{}", saved.id)) {
+        let _ = floating.set_title(if saved.title.trim().is_empty() { "便签" } else { saved.title.trim() });
     }
-    changed(&app, &note.id);
+    // The editor receives this row in the command result. Only other views need to reload.
+    let _ = app.emit_filter("notes-changed", &saved.id, |target| match target {
+        tauri::EventTarget::WebviewWindow { label } | tauri::EventTarget::Webview { label }
+        | tauri::EventTarget::Window { label } => label != window.label(),
+        _ => true,
+    });
     Ok(saved)
 }
 
@@ -370,7 +382,7 @@ pub fn notes_set_color(app: tauri::AppHandle, id: String, color: String) -> Resu
 
 fn valid_opacity(opacity: f64) -> bool { opacity.is_finite() && (0.4..=1.0).contains(&opacity) }
 
-async fn apply_window_opacity(window: tauri::WebviewWindow, opacity: f64) -> Result<(), String> {
+pub(super) async fn apply_window_opacity(window: tauri::WebviewWindow, opacity: f64) -> Result<(), String> {
     #[cfg(windows)]
     {
         let raw = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
@@ -394,7 +406,7 @@ async fn apply_window_opacity(window: tauri::WebviewWindow, opacity: f64) -> Res
                     if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 {
                         let error = std::io::Error::last_os_error();
                         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
-                        Err(format!("设置便签透明度失败：{error}"))
+                        Err(format!("设置窗口透明度失败：{error}"))
                     } else { Ok(()) }
                 }
             };
@@ -514,6 +526,8 @@ fn local_hidden_ids(app: &tauri::AppHandle) -> Vec<String> {
 #[tauri::command]
 pub async fn notes_privacy_toggle_all(app: tauri::AppHandle) -> Result<bool, String> {
     let restore = { app.state::<PrivacyState>().hidden.lock().unwrap().take() };
+    if restore.is_none() { crate::clipboard_image::close_viewers(&app); }
+    crate::shot_line::privacy(&app, restore.is_none());
     if let Some(ids) = restore {
         for id in ids {
             if let Err(error) = open_window(&app, &id, None).await {

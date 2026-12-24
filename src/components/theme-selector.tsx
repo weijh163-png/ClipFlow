@@ -33,6 +33,12 @@ const themePreviewColors: Record<ThemeName, { bg: string; card: string; accent: 
     accent: "bg-amber-700",
     text: "text-amber-900",
   },
+  bailu: {
+    bg: "bg-slate-100",
+    card: "bg-white/80",
+    accent: "bg-sky-600",
+    text: "text-slate-800",
+  },
   forest: {
     bg: "bg-emerald-950",
     card: "bg-emerald-900",

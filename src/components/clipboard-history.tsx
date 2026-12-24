@@ -1,5 +1,7 @@
+import { copyHistoryImage, viewOriginal } from "@/lib/image-actions"
+import { ViewportMenu } from "@/components/viewport-menu"
 import { useState, useEffect, useCallback, useMemo, useRef } from "react"
-import { Copy, FileText, Image as ImageIcon, Trash2, Pin, Clock, Search, MoreHorizontal, X, FileIcon, Sparkles, ExternalLink } from "lucide-react"
+import { Copy, FileText, Image as ImageIcon, Trash2, Pin, Clock, Search, MoreHorizontal, FileIcon, Sparkles, ExternalLink } from "lucide-react"
 import { listen, emit } from "@tauri-apps/api/event"
 import { invoke } from "@tauri-apps/api/core"
 import { loadClipboard, loadClipboardIds, saveClipboardItem, deleteClipboardItem, deleteClipboardItems, clearClipboardHistory, toggleClipboardPins, createTaskFromClipboard, loadOpenTaskSourceKeys, deleteTaskFromDb, findOpenTaskForClipboard } from "@/lib/db"
@@ -48,11 +50,6 @@ function processSmartForm(item: ClipboardItem): SmartFormData {
 }
 
 const filterLabels: Record<FilterType, string> = { all: "全部", text: "文本", image: "图片", file: "文件", form: "待办建议" }
-
-async function copyImageToClipboard(dataUrl: string) {
-  const r = await fetch(dataUrl); const blob = await r.blob()
-  await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
-}
 
 // ─── 智能表单弹窗 ─────────────────────────────────
 
@@ -116,16 +113,11 @@ export function ClipboardHistory() {
   const [searchQuery, setSearchQuery] = useState("")
   const [filter, setFilter] = useState<FilterType>("all")
   const [dbLoaded, setDbLoaded] = useState(false)
-  const [previewImage, setPreviewImage] = useState<string | null>(null)
   const [formDialog, setFormDialog] = useState<{ open: boolean; smartForm: SmartFormData; itemId: string }>({ open: false, smartForm: null as unknown as SmartFormData, itemId: "" })
   const [creatingId, setCreatingId] = useState<string | null>(null)
   const [createdIds, setCreatedIds] = useState<Set<string>>(new Set())
   const [editItem, setEditItem] = useState<ClipboardItem | null>(null)
   const [editText, setEditText] = useState("")
-  const [imgZoom, setImgZoom] = useState(1)
-  const [imgPan, setImgPan] = useState({ x: 0, y: 0 })
-  const [imgDragging, setImgDragging] = useState(false)
-  const [dragStart, setDragStart] = useState({ x: 0, y: 0 })
   const [useRegex, setUseRegex] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; item: ClipboardItem } | null>(null)
   const [batchMode, setBatchMode] = useState(false)
@@ -143,7 +135,7 @@ export function ClipboardHistory() {
     const version = ++refreshVersion.current
     Promise.all([loadClipboard(), loadOpenTaskSourceKeys()]).then(async ([rows, keys]) => {
       const mapped: ClipboardItem[] = rows.map(r=>({ id: r.id, content: r.content, type: (r.type==="text"||r.type==="image"||r.type==="file"||r.type==="form") ? r.type as ClipboardItem["type"] : "text", timestamp: new Date(r.timestamp), pinned: r.pinned, filePath: r.filePath, fileName: r.fileName, fileSize: r.fileSize, smartForm: r.smartForm?JSON.parse(r.smartForm):undefined }))
-      const linked = await Promise.all(mapped.map(async item => ({ id: item.id, key: await clipboardTaskKey({ ...item, timestamp: item.timestamp.getTime() }) })))
+      const linked = await Promise.all(mapped.filter(item => item.type !== "image").map(async item => ({ id: item.id, key: await clipboardTaskKey({ ...item, timestamp: item.timestamp.getTime() }) })))
       if (clearingHistory.current || version !== refreshVersion.current) return
       setItems(mapped)
       setCreatedIds(new Set(linked.filter(item => keys.has(item.key)).map(item => item.id)))
@@ -166,14 +158,13 @@ export function ClipboardHistory() {
   }, [items.length, maxItems])
 
   const handleDelete = (id: string) => { setItems(prev => prev.filter(i => i.id !== id)); deleteClipboardItem(id).catch(() => {}) }
-  const handleTogglePin = (id: string) => { setItems(prev => prev.map(i => { if (i.id !== id) return i; const u = { ...i, pinned: !i.pinned }; persist(u); return u })) }
+  const handleTogglePin = (id: string) => void toggleClipboardPins([id]).catch(e => toast.error(String(e)))
+  const showImage = (id: string) => void viewOriginal({ id }).catch(e => toast.error(String(e)))
   const handleCopy = async (item: ClipboardItem) => {
-    if (item.type === "image") {
-      await copyImageToClipboard(item.content)
-      try { await invoke("paste_snippet", { content: "" }) } catch (_) {}
-    } else {
-      try { await invoke("paste_snippet", { content: item.content }) } catch (_) {}
-    }
+    try {
+      if (item.type === "image") await copyHistoryImage(item.id, true)
+      else await invoke("paste_snippet", { content: item.content })
+    } catch (error) { toast.error(String(error)) }
   }
 
   const createFromItem = async (item: ClipboardItem, data?: SmartFormData, allowDuplicate = false) => {
@@ -291,12 +282,18 @@ export function ClipboardHistory() {
                     <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
                     {item.type !== "image" && <Button variant="ghost" size="sm" className="h-6 text-[10px]" disabled={creatingId === item.id} onClick={e=>{e.stopPropagation();if (createdIds.has(item.id)) { void findOpenTaskForClipboard({ ...item, timestamp: item.timestamp.getTime() }).then(task => task ? emit("view-todo-task", task.id) : refresh()).catch(error => toast.error(String(error))) } else void createFromItem(item)}}>{creatingId === item.id ? "创建中" : createdIds.has(item.id) ? "查看待办" : "创建待办"}</Button>}
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={e=>{e.stopPropagation();handleTogglePin(item.id)}}><Pin className={`h-3 w-3 ${item.pinned?"fill-primary text-primary":""}`}/></Button>
-                    <Button variant="ghost" size="icon" className="h-6 w-6" onClick={e=>{e.stopPropagation();handleCopy(item)}}><Copy className="h-3 w-3"/></Button>
+                    <Button variant="ghost" size="icon" className="h-6 w-6" title={item.type==="image"?"复制并粘贴原图":"复制并粘贴"} onClick={e=>{e.stopPropagation();handleCopy(item)}}><Copy className="h-3 w-3"/></Button>
                     <DropdownMenu><DropdownMenuTrigger asChild onClick={e=>e.stopPropagation()}><Button variant="ghost" size="icon" className="h-6 w-6"><MoreHorizontal className="h-3 w-3"/></Button></DropdownMenuTrigger><DropdownMenuContent align="end">{item.type !== "image" && <DropdownMenuItem onClick={()=>setFormDialog({open:true,smartForm:processSmartForm(item),itemId:item.id})}>编辑后创建待办</DropdownMenuItem>}{item.type !== "image" && createdIds.has(item.id) && <DropdownMenuItem onClick={()=>void createFromItem(item, undefined, true)}>另建一项</DropdownMenuItem>}<DropdownMenuItem onClick={()=>handleDelete(item.id)}><Trash2 className="mr-2 h-3.5 w-3.5 text-destructive"/>删除</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
                     </div>
                   </div>
                 </div>
-                {item.type==="image" ? <div className="rounded-lg overflow-hidden border border-border/50 cursor-pointer hover:opacity-80" onClick={e=>{e.stopPropagation();setPreviewImage(item.content)}} onContextMenu={e=>e.preventDefault()}><img src={item.content} alt="" className="w-full h-28 object-cover" loading="lazy" onContextMenu={e=>e.preventDefault()}/></div>
+                {item.type==="image" ? item.content.includes("(图片过大") ?
+                  <p className="p-3 text-xs text-muted-foreground">旧版未保存该原图，请从来源重新复制</p> :
+                  <button type="button" title="全屏查看原图" className="clip-preview relative block w-full rounded-lg overflow-hidden border border-border/50 cursor-zoom-in bg-secondary/30"
+                    onClick={e=>{if(!batchMode){e.stopPropagation();showImage(item.id)}}}>
+                    <img src={item.content} alt="查看剪贴板原图" className="w-full h-32 object-contain" loading="lazy"/>
+                    <span className="absolute bottom-1 right-1 rounded bg-black/60 px-2 py-1 text-[11px] text-white">全屏查看</span>
+                  </button>
                 : item.type==="file" ? <div className="flex items-center gap-2.5 text-sm"><FileIcon className="h-5 w-5 text-muted-foreground shrink-0"/><div className="min-w-0"><p className="truncate text-foreground/80">{item.fileName}</p><div className="flex gap-1.5 mt-0.5">{item.fileSize ? <span className="text-[10px] text-muted-foreground">{formatFileSize(item.fileSize)}</span> : null}{item.filePath ? <span className="text-[10px] text-muted-foreground/50 truncate">{item.filePath}</span> : null}</div></div></div>
                 : <p className="text-sm leading-relaxed line-clamp-2 text-foreground/80">{item.content.slice(0,150)}</p>}
                 <div className="mt-1.5 flex items-center gap-1 text-[10px] text-muted-foreground"><Clock className="h-3 w-3"/> {formatTimeAgo(item.timestamp)}</div>
@@ -312,33 +309,17 @@ export function ClipboardHistory() {
         <span>共 {items.length} 条 · {filteredItems.length} 条可见</span>
         {items.length > 0 && <span>{items.filter(i => i.type === "image").length} 图 · {items.filter(i => i.pinned).length} 置顶</span>}
       </div>
-      {previewImage && <div className="fixed inset-0 z-[9999] bg-black/90 flex items-center justify-center overflow-hidden"
-        onClick={() => { setPreviewImage(null); setImgZoom(1); setImgPan({ x: 0, y: 0 }) }}
-        onContextMenu={e => e.preventDefault()}>
-        <Button variant="ghost" size="icon" className="absolute top-4 right-4 z-10 bg-white/10 hover:bg-white/20 text-white rounded-full h-10 w-10" onClick={() => { setPreviewImage(null); setImgZoom(1); setImgPan({ x: 0, y: 0 }) }}><X className="h-5 w-5"/></Button>
-        <span className="absolute bottom-4 left-1/2 -translate-x-1/2 text-white/50 text-xs z-10">{Math.round(imgZoom * 100)}%</span>
-        <img src={previewImage} alt="" className="select-none"
-          style={{ transform: `scale(${imgZoom}) translate(${imgPan.x / imgZoom}px, ${imgPan.y / imgZoom}px)`, maxWidth: '95vw', maxHeight: '95vh', objectFit: 'contain', cursor: imgDragging ? 'grabbing' : 'grab' }}
-          onContextMenu={e => e.preventDefault()}
-          onClick={e => e.stopPropagation()}
-          onDoubleClick={() => { setImgZoom(1); setImgPan({ x: 0, y: 0 }) }}
-          onWheel={e => { e.preventDefault(); e.stopPropagation(); setImgZoom(z => Math.min(5, Math.max(0.5, z - e.deltaY * 0.001))) }}
-          onMouseDown={e => { e.preventDefault(); setImgDragging(true); setDragStart({ x: e.clientX - imgPan.x, y: e.clientY - imgPan.y }) }}
-          onMouseMove={e => { if (imgDragging) { setImgPan({ x: e.clientX - dragStart.x, y: e.clientY - dragStart.y }) } }}
-          onMouseUp={() => setImgDragging(false)}
-          onMouseLeave={() => setImgDragging(false)}
-        /></div>}
-      <Dialog open={!!previewImage} onOpenChange={()=>setPreviewImage(null)}><DialogContent className="max-w-4xl max-h-[90vh] p-0 overflow-hidden bg-black/80"><Button variant="ghost" size="icon" className="absolute top-2 right-2 z-10 bg-black/50 hover:bg-black/70 text-white" onClick={()=>setPreviewImage(null)}><X className="h-4 w-4"/></Button>{previewImage&&<img src={previewImage} alt="" className="w-full h-auto max-h-[85vh] object-contain"/>}</DialogContent></Dialog>
       {contextMenu && (
         <div className="fixed inset-0 z-[9998]" onClick={() => setContextMenu(null)} onContextMenu={e => { e.preventDefault(); setContextMenu(null) }}>
-          <div className="absolute bg-card border border-border rounded-lg shadow-lg py-1 min-w-[100px]" style={{ left: Math.min(contextMenu.x, window.innerWidth - 110), top: Math.min(contextMenu.y, window.innerHeight - 160) }}>
-            <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { handleCopy(contextMenu.item); setContextMenu(null) }}>复制</button>
+          <ViewportMenu x={contextMenu.x} y={contextMenu.y} className="bg-card border border-border rounded-lg shadow-lg py-1 w-32">
+            {contextMenu.item.type === "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => void copyHistoryImage(contextMenu.item.id).then(() => toast.success("已复制原图")).catch(e => toast.error(String(e)))}>仅复制原图</button>}
+            <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { handleCopy(contextMenu.item); setContextMenu(null) }}>{contextMenu.item.type === "image" ? "粘贴原图" : "复制"}</button>
             <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { handleTogglePin(contextMenu.item.id); setContextMenu(null) }}>{contextMenu.item.pinned ? "取消置顶" : "置顶"}</button>
             {contextMenu.item.type !== "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { void createFromItem(contextMenu.item); setContextMenu(null) }}>创建待办</button>}
             {contextMenu.item.type !== "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { setEditItem(contextMenu.item); setEditText(contextMenu.item.content); setContextMenu(null) }}>编辑文本</button>}
-            {contextMenu.item.type === "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { setPreviewImage(contextMenu.item.content); setContextMenu(null) }}>预览大图</button>}
+            {contextMenu.item.type === "image" && <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50" onClick={() => { showImage(contextMenu.item.id); setContextMenu(null) }}>全屏查看</button>}
             <button className="w-full text-left px-3 py-1.5 text-xs hover:bg-secondary/50 text-destructive" onClick={() => { handleDelete(contextMenu.item.id); setContextMenu(null) }}>删除</button>
-          </div>
+          </ViewportMenu>
         </div>
       )}
       {formDialog.open && formDialog.smartForm && <SmartFormDialog open={formDialog.open} onClose={()=>setFormDialog({open:false,smartForm:null as unknown as SmartFormData,itemId:""})} smartForm={formDialog.smartForm} onConfirm={handleSmartFormConfirm}/>}

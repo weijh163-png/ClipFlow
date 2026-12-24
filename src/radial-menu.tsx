@@ -1,7 +1,11 @@
+import { copyHistoryImage } from "@/lib/image-actions"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import ReactDOM from "react-dom/client"
 import { invoke } from "@tauri-apps/api/core"
 import { listen, type UnlistenFn } from "@tauri-apps/api/event"
+import { createClipboardReader } from "@/lib/clipboard-sync"
+
+const readClipboard = createClipboardReader()
 
 type TabKey = "clipboard" | "snippets"
 type ClipCategory = "all" | "text" | "image" | "file" | "form"
@@ -134,24 +138,8 @@ function HoverProgress({ progress }: { progress: number }) {
   )
 }
 
-async function writeImageDataUrlToClipboard(dataUrl: string) {
-  if (!dataUrl.startsWith("data:image/") || !("ClipboardItem" in window) || !navigator.clipboard?.write) return false
-  const blob = await (await fetch(dataUrl)).blob()
-  await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
-  return true
-}
-
 async function pasteMenuItem(item: MenuItem) {
-  if (item.type === "image") {
-    try {
-      if (await writeImageDataUrlToClipboard(item.content)) {
-        await invoke("paste_snippet", { content: "" })
-        return
-      }
-    } catch (error) {
-      console.warn("[RadialMenu] image clipboard write failed:", error)
-    }
-  }
+  if (item.type === "image") return copyHistoryImage(item.id.slice("clip-".length), true)
   await invoke("paste_snippet", { content: item.content })
 }
 
@@ -180,29 +168,18 @@ function RadialMenu() {
   useEffect(() => { snippetCategoryRef.current = snippetCategory }, [snippetCategory])
 
   const loadData = useCallback(async () => {
-    const [clipRows, snippetRows] = await Promise.all([
-      invoke<RawClip[]>("get_clipboard_records", { limit: 200 }).catch(() => []),
-      invoke<RawSnippet[]>("get_all_snippets").catch(() => []),
+    await Promise.all([
+      readClipboard(200).then(setClips).catch(console.error),
+      invoke<RawSnippet[]>("get_all_snippets").catch(() => []).then(setSnippets),
     ])
-    setClips(clipRows)
-    setSnippets(snippetRows)
   }, [])
 
   useEffect(() => {
-    loadData()
-    const unlisten = listen<{ type: string; content: string }>("clipboard-change", (event) => {
-      const payload = event.payload
-      if (!payload?.content) return
-      const item: RawClip = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        content: payload.content,
-        type: payload.type === "files" ? "file" : payload.type,
-        timestamp: Date.now(),
-      }
-      setClips((prev) => [item, ...prev.filter((p) => p.content !== item.content)].slice(0, 200))
+    const unlisten = listen("clipboard-recorded", () => {
+      if (visibleRef.current) void readClipboard(200).then(setClips).catch(console.error)
     })
     return () => { unlisten.then((fn) => fn()) }
-  }, [loadData])
+  }, [])
 
   const handleTabSwitch = useCallback((key: string) => {
     const tab = key as TabKey

@@ -1,10 +1,10 @@
-import { useState, useEffect, useRef } from "react"
+import { useState, useEffect } from "react"
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion"
 import { invoke } from "@tauri-apps/api/core"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import {
   ClipboardList, CheckSquare, Settings, Sparkles, X,
-  Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, FolderOpen, FileText, Trash2, Power,
+  Download, Upload, Palette, Check, ChevronDown, Pin, FolderPlus, Trash2, Power,
   Layout, ChevronRight, Building2, ReceiptText, Camera, Printer, Scale, Newspaper,
 } from "lucide-react"
 import { listen } from "@tauri-apps/api/event"
@@ -27,13 +27,15 @@ import { APP_INFO } from "@/lib/app-info"
 import { useSmartHide } from "@/hooks/use-smart-hide"
 import { TaskReminder } from "@/components/task-reminder"
 import { ShortcutInput } from "@/components/shortcut-input"
-import { useQuickAccessItems, useDesktopSettings, type QuickAccessItem, type QuickAccessKind } from '@/lib/quick-access'
+import { useDesktopSettings } from "@/lib/quick-access"
+import { QuickAccessPopover } from "@/components/quick-access-popover"
 
-type ActiveModule = "clipboard" | "todo" | "snippets"
-
-function pathName(path: string): string {
-  return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
-}
+const modules = [
+  { key: "clipboard", label: "剪切板", Icon: ClipboardList },
+  { key: "todo", label: "待办", Icon: CheckSquare },
+  { key: "snippets", label: "便签", Icon: Layout },
+] as const
+type ActiveModule = typeof modules[number]["key"]
 
 function hideIdleMainWindow() {
   void invoke("hide_main_window").catch(() => {})
@@ -44,6 +46,9 @@ export default function MainApp() {
   const reducedMotion = useReducedMotion()
   const [activeModule, setActiveModule] = useState<ActiveModule>("todo")
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [stockEntryVisible, setStockEntryVisible] = useState<boolean | null>(null)
+  const [stockEntrySaving, setStockEntrySaving] = useState(false)
+  const [stockEntryError, setStockEntryError] = useState("")
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false)
   const [skinOpen, setSkinOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
@@ -53,18 +58,36 @@ export default function MainApp() {
   const [shortcutToggle, setShortcutToggle] = useState("Alt+C")
   const [shortcutScreenshot, setShortcutScreenshot] = useState("Ctrl+Shift+X")
   const [shortcutAiReply, setShortcutAiReply] = useState("Alt+Z")
+  const [shortcutLookup, setShortcutLookup] = useState("")
   const [shortcutDisplayOff, setShortcutDisplayOff] = useState("Ctrl+Alt+O")
   const [aiEntryOn, setAiEntryOn] = useState(() => localStorage.getItem("clipboard-ai-entry") !== "0")
   const [preferredScreenshot, setPreferredScreenshot] = useState("Ctrl+Shift+X")
   const [shortcutError, setShortcutError] = useState("")
   const [screenshotError, setScreenshotError] = useState("")
   const [newsError, setNewsError] = useState("")
-  const [quickAccessOpen, setQuickAccessOpen] = useState(false)
-  const [quickAccessItems, setQuickAccessItems] = useQuickAccessItems()
   const [desktopAccess, updateDesktopAccess] = useDesktopSettings()
   const [desktopAccessError, setDesktopAccessError] = useState('')
-  const [quickAccessError, setQuickAccessError] = useState("")
-  const quickAccessRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!settingsOpen || stockEntryVisible !== null) return
+    let active = true
+    invoke<boolean>("stock_entry_visible").then(visible => {
+      if (active) { setStockEntryVisible(visible); setStockEntryError("") }
+    }).catch(error => { if (active) setStockEntryError(String(error)) })
+    return () => { active = false }
+  }, [settingsOpen, stockEntryVisible])
+
+  const updateStockEntry = async (visible: boolean) => {
+    setStockEntrySaving(true)
+    setStockEntryError("")
+    try {
+      setStockEntryVisible(await invoke<boolean>("stock_set_entry_visible", {visible}))
+    } catch (error) {
+      setStockEntryError(String(error))
+    } finally {
+      setStockEntrySaving(false)
+    }
+  }
 
   useEffect(() => {
     invoke("get_shortcut_config").then((cfg: any) => {
@@ -72,14 +95,16 @@ export default function MainApp() {
       if (typeof cfg?.screenshot === "string") setShortcutScreenshot(cfg.screenshot)
       if (cfg?.screenshot_preferred) setPreferredScreenshot(cfg.screenshot_preferred)
       if (typeof cfg?.ai_reply === "string") setShortcutAiReply(cfg.ai_reply)
+      if (typeof cfg?.business_lookup === "string") setShortcutLookup(cfg.business_lookup)
       if (typeof cfg?.display_off === "string") setShortcutDisplayOff(cfg.display_off)
     }).catch(() => {})
   }, [])
-  const updateShortcut = async (action: "toggle" | "screenshot" | "ai_reply" | "display_off", value: string) => {
+  const updateShortcut = async (action: "toggle" | "screenshot" | "ai_reply" | "display_off" | "business_lookup", value: string) => {
     try {
       const active = await invoke<string>("update_global_shortcut", { action, newShortcut: value })
       if (action === "toggle") setShortcutToggle(active)
       else if (action === "ai_reply") setShortcutAiReply(active)
+      else if (action === "business_lookup") setShortcutLookup(active)
       else if (action === "display_off") setShortcutDisplayOff(active)
       else {
         setShortcutScreenshot(active)
@@ -134,49 +159,6 @@ export default function MainApp() {
   useEffect(() => {
     invoke('set_quick_access_desktop', { enabled: desktopAccess.enabled }).then(() => setDesktopAccessError('')).catch(error => setDesktopAccessError(String(error)))
   }, [desktopAccess.enabled])
-  useEffect(() => {
-    if (!quickAccessOpen) return
-    const closeOutside = (event: PointerEvent) => { if (!quickAccessRef.current?.contains(event.target as Node)) setQuickAccessOpen(false) }
-    const closeEscape = (event: KeyboardEvent) => { if (event.key === "Escape") setQuickAccessOpen(false) }
-    document.addEventListener("pointerdown", closeOutside)
-    document.addEventListener("keydown", closeEscape)
-    return () => { document.removeEventListener("pointerdown", closeOutside); document.removeEventListener("keydown", closeEscape) }
-  }, [quickAccessOpen])
-
-  const addQuickAccess = (paths: string[], kind: QuickAccessKind) => {
-    setQuickAccessError("")
-    const additions = paths.filter(path => !quickAccessItems.some(item => item.path.toLowerCase() === path.toLowerCase()))
-      .map(path => ({ id: crypto.randomUUID(), path, name: pathName(path), kind, addedAt: Date.now(), lastOpenedAt: 0 }))
-    if (additions.length !== paths.length) setQuickAccessError("已添加过的项目已跳过。")
-    if (additions.length) setQuickAccessItems(items => [...items, ...additions])
-  }
-
-  const addQuickAccessFiles = async () => {
-    try {
-      const selected = await open({ multiple: true, title: "添加常用文件" })
-      const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
-      if (paths.length) addQuickAccess(paths, "file")
-    } catch (error) { setQuickAccessError(`选择文件失败：${String(error)}`) }
-  }
-
-  const addQuickAccessFolder = async () => {
-    try {
-      const selected = await open({ directory: true, title: "添加常用文件夹" })
-      if (typeof selected === "string") addQuickAccess([selected], "folder")
-    } catch (error) { setQuickAccessError(`选择文件夹失败：${String(error)}`) }
-  }
-
-  const openQuickAccessItem = async (item: QuickAccessItem) => {
-    setQuickAccessError("")
-    try {
-      await invoke("open_quick_access_path", { path: item.path, kind: item.kind })
-      const openedAt = Date.now()
-      setQuickAccessItems(items => items.map(entry => entry.id === item.id ? { ...entry, lastOpenedAt: openedAt } : entry))
-      setQuickAccessOpen(false)
-    } catch (error) { setQuickAccessError(`无法打开“${item.name}”：${String(error)}`) }
-  }
-
-  const orderedQuickAccessItems = [...quickAccessItems].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt || b.addedAt - a.addedAt)
   useSmartHide({ enabled: smartHide, delayMinutes: smartHideDelay, onIdle: hideIdleMainWindow })
 
   // Ctrl+Shift+V 快捷呼出剪贴板
@@ -259,58 +241,13 @@ export default function MainApp() {
             title={alwaysOnTop ? "取消置顶" : "窗口置顶"}>
             <Pin className={`h-3.5 w-3.5 transition-opacity duration-150 ${alwaysOnTop ? "opacity-100" : "opacity-35"}`} />
           </button>
-          {quickAccessEnabled && <div ref={quickAccessRef} className="relative">
-            <button type="button" aria-label="打开常用文件入口" aria-haspopup="dialog" aria-expanded={quickAccessOpen} aria-controls="quick-access-popover"
-              onClick={() => { setQuickAccessError(""); setQuickAccessOpen(open => !open) }}
-              className={`h-7 w-7 rounded-full flex items-center justify-center transition-colors duration-150 ${quickAccessOpen ? "bg-accent/10 text-accent" : "text-foreground/35 hover:text-foreground/60"}`}
-              title="常用文件和文件夹">
-              <FolderOpen className="h-3.5 w-3.5" />
-            </button>
-            <AnimatePresence>
-              {quickAccessOpen && <motion.div id="quick-access-popover" role="dialog" aria-label="常用入口"
-                initial={{ opacity: 0, y: -3 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -3 }}
-                transition={{ duration: reducedMotion ? 0.08 : 0.14 }}
-                className="absolute right-0 top-full z-[80] mt-1.5 w-60 max-w-[calc(100vw-16px)] overflow-hidden rounded-xl border border-border/70 bg-popover text-popover-foreground shadow-lg">
-                <div className="border-b border-border/50 px-3 py-2">
-                  <p className="text-xs font-medium">常用入口</p>
-                  <p className="mt-0.5 text-[10px] text-muted-foreground">只显示你添加的项目，按从此处打开时间排序</p>
-                </div>
-                {orderedQuickAccessItems.length ? <div className="max-h-64 overflow-y-auto p-1.5">
-                  {orderedQuickAccessItems.map(item => <div key={item.id} className="group flex items-center gap-1 rounded-lg px-1 hover:bg-secondary/60 focus-within:bg-secondary/60">
-                    <button type="button" onClick={() => void openQuickAccessItem(item)} title={item.path}
-                      className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                      {item.kind === "folder" ? <FolderOpen className="h-4 w-4 shrink-0 text-muted-foreground" /> : <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />}
-                      <span className="min-w-0 flex-1 truncate text-xs">{item.name}</span>
-                      <span className="shrink-0 text-[9px] text-muted-foreground/70">{item.kind === "folder" ? "文件夹" : "文件"}</span>
-                    </button>
-                    <button type="button" aria-label={`从常用入口移除${item.name}`} title="从列表移除"
-                      onClick={() => setQuickAccessItems(items => items.filter(entry => entry.id !== item.id))}
-                      className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted-foreground/40 opacity-60 transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100">
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>)}
-                </div> : <div className="px-3 py-5 text-center">
-                  <FolderOpen className="mx-auto mb-2 h-5 w-5 text-muted-foreground/50" />
-                  <p className="text-xs text-muted-foreground">还没有添加常用文件或文件夹</p>
-                </div>}
-                {quickAccessError && <p role="alert" className="mx-2 mb-2 rounded-md bg-destructive/10 px-2 py-1.5 text-[10px] text-destructive">{quickAccessError}</p>}
-                <div className="flex gap-1.5 border-t border-border/50 p-2">
-                  <button type="button" onClick={() => void addQuickAccessFiles()} className="flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[10px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                    <FileText className="h-3 w-3" />添加文件
-                  </button>
-                  <button type="button" onClick={() => void addQuickAccessFolder()} className="flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[10px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                    <FolderOpen className="h-3 w-3" />添加文件夹
-                  </button>
-                </div>
-              </motion.div>}
-            </AnimatePresence>
-          </div>}
+          {quickAccessEnabled && <QuickAccessPopover />}
           <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
             <SheetTrigger asChild>
               <Button
                 variant="ghost"
                 size="icon"
-                aria-label="打开设置"
+                aria-label="打开设置" data-motion="settings"
                 className="h-7 w-7 rounded-lg hover:bg-secondary [&:not(:hover)]:opacity-50 transition-opacity"
               >
                 <Settings className="h-3.5 w-3.5" />
@@ -375,6 +312,15 @@ export default function MainApp() {
                         <Switch checked={item.v} onCheckedChange={item.fn} className="scale-75" />
                       </div>
                     ))}
+                    <div className="px-4 py-2.5">
+                      <label htmlFor="stock-entry-visible" className="flex items-center justify-between gap-2 text-xs">
+                        <span>显示 AI 股票研判</span>
+                        <Switch id="stock-entry-visible" checked={stockEntryVisible === true}
+                          disabled={stockEntryVisible === null || stockEntrySaving} onCheckedChange={updateStockEntry} className="scale-75" />
+                      </label>
+                      <p className="text-[11px] text-muted-foreground">关闭时隐藏百宝箱入口，并收起研判窗口。</p>
+                      {stockEntryError && <p role="alert" className="text-xs text-destructive">{stockEntryError}</p>}
+                    </div>
                   </div>
                 </div>
 
@@ -392,18 +338,23 @@ export default function MainApp() {
                       <span className="flex items-center gap-1.5 text-xs"><ReceiptText className="h-3 w-3 text-primary" />发票对账</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
-                    <button onClick={() => invoke("stock_open").catch(console.error)} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
+                    {stockEntryVisible && <button onClick={() => invoke("stock_open").catch(error => setStockEntryError(String(error)))} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
                       <span className="flex items-center gap-1.5 text-xs"><Sparkles className="h-3 w-3 text-primary" />AI 股票研判</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
-                    </button>
+                    </button>}
                     <div onClick={() => invoke("open_knowledge_graph").catch(console.error)} className="px-4 py-2.5 flex items-center justify-between cursor-pointer hover:bg-secondary/30 transition-colors">
                       <span className="flex items-center gap-1.5 text-xs"><Sparkles className="h-3 w-3 text-primary" />语义知识库</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
                     </div>
-                    <button onClick={handleScreenshot} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
-                      <span className="flex items-center gap-1.5 text-xs"><Camera className="h-3 w-3 text-primary" />截图与标注</span>
-                      <ChevronRight className="h-3 w-3 text-muted-foreground/30" />
-                    </button>
+                    <div className="flex items-center px-4 py-2 gap-1">
+                      <button onClick={handleScreenshot} className="flex items-center flex-1 gap-1.5 text-xs text-left hover:text-primary">
+                        <Camera className="h-3 w-3 text-primary" />截图与标注
+                      </button>
+                      <button title="查看挂图、继续标注" onClick={() => {setScreenshotError(""); void invoke("shot_line",{action:"open"}).catch(e=>setScreenshotError(String(e)))}}
+                        className="flex gap-1 items-center text-xs rounded-md bg-secondary/60 px-2 py-1 hover:text-primary">
+                        <Pin className="h-3 w-3" />晾衣架
+                      </button>
+                    </div>
                     {screenshotError && <p role="alert" className="px-4 pb-2 text-xs text-destructive">截图启动失败：{screenshotError}</p>}
                     <button onClick={() => invoke("open_batch_print").catch(console.error)} className="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-secondary/30 transition-colors">
                       <span className="flex items-center gap-1.5 text-xs"><Printer className="h-3 w-3 text-primary" />批量打印</span>
@@ -520,76 +471,29 @@ export default function MainApp() {
 
       {/* 模块切换标签 */}
       <div className="px-3 pb-2 shrink-0">
-        <div className="inline-flex w-full rounded-xl bg-secondary/50 p-1 backdrop-blur-sm border border-border/50">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setActiveModule("clipboard")}
-            aria-pressed={activeModule === "clipboard"}
-            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all ${activeModule === "clipboard" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
-          >
-            <ClipboardList className="h-3.5 w-3.5" />
-            剪切板
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setActiveModule("todo")}
-            aria-pressed={activeModule === "todo"}
-            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all ${activeModule === "todo" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
-          >
-            <CheckSquare className="h-3.5 w-3.5" />
-            待办
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setActiveModule("snippets")}
-            aria-pressed={activeModule === "snippets"}
-            className={`flex-1 gap-1.5 rounded-lg text-xs transition-all ${activeModule === "snippets" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
-          >
-            便签
-          </Button>
+        <div className="module-switch grid grid-cols-3 rounded-xl bg-secondary/50 p-1 backdrop-blur-sm border border-border/50">
+          <span className="module-indicator bg-background rounded-lg shadow-sm" aria-hidden="true"
+            style={{ transform: "translateX(" + modules.findIndex(m => m.key === activeModule) * 100 + "%)" }}/>
+          {modules.map(({key, label, Icon}) =>
+            <Button key={key} variant="ghost" size="sm" onClick={() => setActiveModule(key)}
+              aria-pressed={activeModule === key}
+              className="relative gap-1.5 rounded-lg text-xs text-muted-foreground hover:text-foreground aria-pressed:text-foreground aria-pressed:hover:bg-transparent">
+              <Icon className="h-3.5 w-3.5" />{label}
+            </Button>
+          )}
         </div>
       </div>
 
-      {/* 主内容区 */}
+      {/* 选中后立即挂载新面板，不等待旧面板退场。 */}
       <div className="flex-1 overflow-hidden px-3 pb-3">
-        <AnimatePresence mode="wait">
-          {activeModule === "clipboard" ? (
-            <motion.div
-              key="clipboard"
-              initial={{ opacity: 0, x: reducedMotion ? 0 : -20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: reducedMotion ? 0 : 20 }}
-              transition={{ duration: 0.15 }}
-              className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm"
-            >
-              <ClipboardHistory />
-            </motion.div>
-          ) : activeModule === "snippets" ? (
-            <motion.div
-              key="snippets"
-              initial={{ opacity: 0, x: reducedMotion ? 0 : 20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: reducedMotion ? 0 : -20 }}
-              transition={{ duration: 0.15 }}
-              className="h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm"
-            >
-              <NotesPanel />
-            </motion.div>
-          ) : (
-            <motion.div
-              key="todo"
-              initial={{ opacity: 0, x: reducedMotion ? 0 : 20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: reducedMotion ? 0 : -20 }}
-              transition={{ duration: 0.15 }}
-              className="h-full overflow-auto"
-            >
-              <TaskManager />
-            </motion.div>
-          )}
+        <AnimatePresence initial={false}>
+          <motion.div key={activeModule}
+            initial={reducedMotion ? false : { opacity: .65, y: 5 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: .165, ease: [.18, .85, .3, 1] }}
+            className={activeModule === "todo" ? "h-full overflow-auto" : "h-full rounded-xl border border-border/50 bg-card/50 p-3 backdrop-blur-sm shadow-sm"}>
+            {activeModule === "clipboard" ? <ClipboardHistory /> : activeModule === "snippets" ? <NotesPanel /> : <TaskManager />}
+          </motion.div>
         </AnimatePresence>
       </div>
       {/* 批量创建文件夹弹窗 */}
@@ -633,7 +537,7 @@ export default function MainApp() {
               {desktopAccessError && <p role="alert" className="text-xs text-destructive">{desktopAccessError}</p>}
             </div>
             {[{ k:"窗口置顶", d:"始终显示在最上层", v:alwaysOnTop, fn:(v:boolean)=>{if(v&&desktopSticker)setDesktopSticker(false);setAlwaysOnTop(v)} },
-              { k:"常用文件入口", d:"在置顶旁显示本地文件快捷按钮", v:quickAccessEnabled, fn:(v:boolean)=>{setQuickAccessEnabled(v);if(!v)setQuickAccessOpen(false)} },
+              { k:"常用文件入口", d:"在置顶旁显示本地文件快捷按钮", v:quickAccessEnabled, fn:setQuickAccessEnabled },
               { k:"桌面贴纸", d:"贴在桌面上，避免误触", v:desktopSticker, fn:(v:boolean)=>{if(v&&alwaysOnTop)setAlwaysOnTop(false);setDesktopSticker(v)} },
               { k:"透明度自适应", d:"鼠标离开时降低透明度", v:autoOpacity, fn:setAutoOpacity },
               { k:"显示分类数量", d:"在分类标签旁显示数量", v:showCategoryCount, fn:setShowCategoryCount },
@@ -654,6 +558,8 @@ export default function MainApp() {
             )}
             <div className="border-t border-border/50 pt-2 mt-1">
               <p className="text-xs text-muted-foreground/60 uppercase tracking-wider mb-1.5">全局快捷键</p>
+              <div className="flex items-center justify-between py-1.5"><span className="text-xs">选中文字反查项目与客商</span><ShortcutInput value={shortcutLookup} onChange={v => { void updateShortcut("business_lookup", v) }}/></div>
+              {!shortcutLookup && <p className="text-[10px] text-muted-foreground">反查快捷键未启用或被占用，可重新设置</p>}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <div><span className="text-xs">唤起/隐藏窗口</span><p className="text-[9px] text-muted-foreground/40 leading-tight">快速从后台唤出主界面</p></div>

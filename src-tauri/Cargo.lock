@@ -117,9 +117,12 @@ dependencies = [
  "encoding_rs",
  "enigo",
  "flate2",
+ "httparse",
  "image",
  "log",
  "lopdf",
+ "native-tls",
+ "qrcodegen",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
@@ -136,6 +139,7 @@ dependencies = [
  "tauri-plugin-log",
  "tauri-plugin-shell",
  "tauri-plugin-sql",
+ "tempfile",
  "tokio",
  "uuid",
  "windows 0.62.2",
@@ -3572,6 +3576,10 @@ name = "pxfm"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0c5ccf5294c6ccd63a74f1565028353830a9c2f5eb0c682c355c471726a6e3f"
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
 
 [[package]]
 name = "quick-error"

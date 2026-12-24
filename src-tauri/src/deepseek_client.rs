@@ -78,6 +78,11 @@ pub fn load_ai_config() -> AIConfig {
     // saved that choice; it never becomes an implicit fallback.
     if config.provider=="deepseek" { if !crate::ai_provider::valid_deepseek_selection(&config.model){config.model="deepseek-flash".into();}config.base_url="https://api.deepseek.com".into(); }
     if config.provider=="openrouter" {if !crate::ai_provider::valid_selection(&config.model){config.model=crate::ai_provider::DEFAULT_FREE_MODEL.into();}config.base_url="https://openrouter.ai/api/v1".into();}
+    // Kimi / custom relay keep the user's saved base_url and model; an incomplete
+    // custom profile falls back to the default free service instead of breaking startup.
+    if crate::ai_provider::is_custom_provider(&config.provider) && crate::ai_provider::validate(&config).is_err() {
+        return AIConfig::default();
+    }
     config
 }
 
@@ -85,6 +90,13 @@ pub fn load_provider_config(provider:&str)->Result<AIConfig,String> {
     let mut config=crate::ai_provider::preset(provider)?;
     let path=config_path().with_file_name(format!("ai_profile_{provider}.json"));
     if let Some(saved)=std::fs::read_to_string(path).ok().and_then(|s|serde_json::from_str::<AIConfig>(&s).ok()) {
+        if crate::ai_provider::is_custom_provider(provider) {
+            let mut custom=AIConfig { provider: provider.into(), api_key: saved.api_key, base_url: saved.base_url, model: saved.model };
+            if crate::ai_provider::validate(&custom).is_ok() { return Ok(custom); }
+            custom.base_url = config.base_url.clone();
+            if custom.model.trim().is_empty() { custom.model = config.model.clone(); }
+            return Ok(custom);
+        }
         let use_saved_model=(provider=="openrouter" && crate::ai_provider::valid_selection(&saved.model)) || (provider=="deepseek" && crate::ai_provider::valid_deepseek_selection(&saved.model));
         config.api_key=saved.api_key;
         if use_saved_model {config.model=saved.model;}

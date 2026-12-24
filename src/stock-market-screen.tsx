@@ -1,11 +1,12 @@
 import { useState } from "react"
+import { ClosingOdds, OddsAmount, useClosingOdds } from "./stock-odds"
 import { invoke } from "@tauri-apps/api/core"
 import { save } from "@tauri-apps/plugin-dialog"
 
-export type MarketMode = "saved" | "local" | "update"
+export type MarketMode = "saved" | "local" | "update" | "archive"
 export type MarketScope = "market" | "decline"
 export type MarketProgress = {
-  kind: "market_progress"; completed: number; total: number; downloaded: number; failed: number; session: string
+  kind: "market_progress"; stage?:string; completed: number; total: number; downloaded: number; failed: number; session: string
 }
 type MarketRow = {
   code: string; name: string; market: string; date: string; price: number; target: number; downside: number
@@ -29,6 +30,7 @@ export function MarketScreen({ result, active, progress, notice, scope, onCancel
   const pageSize = 40
   const pages = Math.max(1, Math.ceil((result?.rows.length ?? 0)/pageSize))
   const index = Math.min(page,pages-1)
+  const closing=useClosingOdds(result?.rows.slice(index*pageSize,(index+1)*pageSize).map(row=>row.code)??[],result?.createdAt)
   const number = (n:number) => n.toFixed(2)
   const count = (n:number) => n.toLocaleString("zh-CN")
   const decline = scope==="decline"
@@ -52,9 +54,9 @@ export function MarketScreen({ result, active, progress, notice, scope, onCancel
     <p className="sr-meta">覆盖沪、深、北普通 A 股。用波段日线估算，涨跌各 50%，扣除双向 0.2% 成本。</p>
     {active && <div className="sr-market-progress" role="status">
       {active==="saved" ? "读取上次扫描" : active==="local" ? "正在用本地日线重算" : progress
-        ? <>已处理 {count(progress.completed)} / {count(progress.total)} · 新更新 {count(progress.downloaded)} · 待补 {count(progress.failed)}
+        ? <>{progress.stage??"收盘日线"} · 已处理 {count(progress.completed)} / {count(progress.total)} · 新更新 {count(progress.downloaded)} · 待补 {count(progress.failed)}
             <progress max={progress.total || 1} value={progress.completed} aria-label="全市场更新进度" /></>
-        : "核对交易所名录和最近已完成交易日"}
+        : active==="archive"?"正在准备历史日线，支持停止后续传":"核对交易所名录和最近已完成交易日"}
     </div>}
     {(notice || exportNotice) && <p className="sr-meta" role="status">{notice || exportNotice}</p>}
     {result ? <>
@@ -80,7 +82,7 @@ export function MarketScreen({ result, active, progress, notice, scope, onCancel
           <tbody>{result.rows.slice(index*pageSize,(index+1)*pageSize).map(row=><tr key={row.code}>
             <th scope="row">{row.name} <small>{row.code}</small></th>
             <td>{number(row.price)} 元</td><td>{number(row.ceiling)} 元</td>
-            <td>{Math.round(row.net*100)/100 <= result.minimum ? `> ${result.minimum}` : number(row.net)} 倍</td>
+            <td><OddsAmount value={row.net}/><br/>{closing?.error || <ClosingOdds basis={closing?.value} row={closing?.value?.rows[row.code]}/>}</td>
             {decline && <td>{row.decline10==null?"—":`−${number(row.decline10*100)}%`}</td>}
             <td title={`${row.targetBasis}\n${row.downsideBasis}`}>{number(row.target)} / {number(row.downside)} 元</td>
             <td><div className="sr-screen-links">

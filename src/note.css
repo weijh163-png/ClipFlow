@@ -104,7 +104,7 @@
   background: transparent; border: 0; outline: 0; resize: none; overflow: hidden;
   white-space: pre-wrap; word-break: break-word;
 }
-.note-block-text { min-height: 1.6em; cursor: text; }
+.note-block-text { min-height: 1.6em; cursor: text; user-select: text; }
 .note-block-text:empty::before { content: attr(data-placeholder); opacity: .38; }
 .note-block-input::placeholder { opacity: .38; }
 .note-check {
@@ -277,3 +277,22 @@
 .note-magic-result .note-advice-step { margin-top: 4px; padding: 6px 8px; }
 @keyframes note-result-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @media (prefers-reduced-motion: reduce) { .note-magic-result { animation: none; } }
+
+.note-body { outline: none; cursor: text; }
+.note-image { cursor: zoom-in; }
+.note-menu { scrollbar-width: thin; font: 13px/1.4 "Microsoft YaHei",sans-serif; }
+.note-menu-tools, .note-menu-grid { display:grid; gap:2px; }
+.note-menu-tools { grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:4px; padding-bottom:4px; border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent); }
+.note-menu-tools button { color:inherit; background:color-mix(in srgb,currentColor 6%,transparent); font-size:12px; padding:6px 0; border-radius:5px; cursor:pointer; }
+.note-menu-tools button:disabled { opacity:.45; cursor:default; }
+.note-menu-tools button:enabled:hover { background:color-mix(in srgb,currentColor 13%,transparent); }
+.note-menu-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.note-menu-grid .is-dynamic { grid-column:1/-1; }
+.note-save-feedback { position:absolute; bottom:4px; right:14px; padding:3px 7px; background:#183b35ed; color:white; font-size:11px; border-radius:6px; pointer-events:none }
+
+@media (prefers-reduced-motion:no-preference) {
+  /* Leave menu measurements unchanged while the menu is clamped to the window. */
+  .note-menu { animation:note-reveal 125ms ease-out }
+  .note-menu-tools button,.note-menu-item { transition:background-color 110ms ease-out }
+  @keyframes note-reveal { from {opacity:.38;clip-path:inset(0 0 7% 0 round 9px)} to {opacity:1;clip-path:inset(0 round 9px)} }
+}

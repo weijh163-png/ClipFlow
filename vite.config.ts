@@ -21,6 +21,8 @@ export default defineConfig({
         'radial-menu': resolve(__dirname, 'radial-menu.html'),
         'batch-print': resolve(__dirname, 'batch-print.html'),
         screenshot: resolve(__dirname, 'screenshot.html'),
+        'image-viewer': resolve(__dirname, 'image-viewer.html'),
+        'shot-line': resolve(__dirname, 'shot-line.html'),
         note: resolve(__dirname, 'note.html'),
         council: resolve(__dirname, 'council.html'),
         'stock-research': resolve(__dirname, 'stock-research.html'),

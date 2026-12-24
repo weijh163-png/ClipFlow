@@ -11,6 +11,7 @@ from statistics import median, mean
 import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 MARKET_RULE = "price-discipline-3.0"
 VALUATION_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -194,13 +195,18 @@ def cached(path):
 
 
 def save(path, data):
+    staged = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        staged = path.with_suffix(".tmp")
         staged.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",",":")), encoding="utf-8")
         staged.replace(path)
     except (OSError, ValueError):
         pass
+    finally:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def valuation(astock, code, day):
@@ -209,7 +215,8 @@ def valuation(astock, code, day):
     today = day.isoformat()
     floor = (day - timedelta(days=3660)).isoformat()
     existing = {row["date"]: row for row in old.get("rows", []) if row["date"] >= floor}
-    if old.get("day") == today and time.time() - old.get("fetched", 0) < 14400 and existing:
+    if (old.get("day") == today and time.time() - old.get("fetched", 0) < 14400 and existing
+            and not (day.weekday()<5 and time.localtime().tm_hour>=15 and max(existing)<today)):
         return old
     # Recheck recent observations so revisions and delayed rows replace their prior values.
     start = floor if not existing else max(floor, (date.fromisoformat(max(existing)) - timedelta(days=21)).isoformat())
@@ -248,7 +255,7 @@ def announcements(astock, code, day):
     prior = cached(path)
     today = day.isoformat()
     start = (day - timedelta(days=180)).isoformat()
-    if prior.get("to") == today and time.time() - prior.get("fetched",0) < 1800:
+    if prior.get("to") == today and prior.get("complete") and not prior.get("stale") and time.time() - prior.get("fetched",0) < 1800:
         return prior
     seen = {}
     expected = None
@@ -289,7 +296,7 @@ def announcements(astock, code, day):
     counts = {str(n):sum(post["date"] >= (day-timedelta(days=n)).isoformat() for post in seen.values()) for n in (30,90,180)}
     findings = sorted((post for post in seen.values() if post["level"]),
                       key=lambda post:(post["level"] == "major", post["date"]), reverse=True)[:24]
-    complete = issue is None and bool(expected) and len(seen) == expected
+    complete = issue is None and expected is not None and len(seen) == expected
     updated = {"source":"东方财富个股公告目录 · 标题规则", "from":start, "to":today, "counts":counts,
                "findings":findings, "complete":complete, "fetched":time.time(),
                "issue":issue or ("页数或记录数不足，属部分覆盖" if not complete else None)}
@@ -349,7 +356,7 @@ def valuation_metrics(feed, quote, day):
     return result
 
 
-def technical(bars):
+def technical(bars, *, atr_only=False):
     if len(bars) < 26:
         return {}
     avg_up = avg_down = atr = 0
@@ -359,18 +366,24 @@ def technical(bars):
         previous = bars[i-1]["close"]
         close = current["close"]
         tr = max(current["high"]-current["low"],abs(current["high"]-previous),abs(current["low"]-previous))
-        delta = close - previous
         if i <= 14:
             atr += tr/14
+        else:
+            atr = (13*atr+tr)/14
+        if atr_only:
+            continue
+        delta = close - previous
+        if i <= 14:
             avg_up += max(delta,0)/14
             avg_down += max(-delta,0)/14
         else:
-            atr = (13*atr+tr)/14
             avg_up = (13*avg_up+max(delta,0))/14
             avg_down = (13*avg_down+max(-delta,0))/14
         fast += (close-fast)*2/13
         slow += (close-slow)*2/27
         signal += ((fast-slow)-signal)*2/10
+    if atr_only:
+        return {"atr":atr}
     close = bars[-1]["close"]
     avg = mean(row["close"] for row in bars[-20:])
     volume = [row["volume"] for row in bars[-61:-1] if row["volume"] > 0]
@@ -546,6 +559,12 @@ def compute(snapshot, value, feed, notices, day, period, days, threshold=.30, pe
     time_label = value.get("priceTime")
     old = cached(cache_file("summaries",snapshot["code"]))
     val = valuation_metrics(feed, snapshot["quote"], day)
+    # Cross-sectional filters must never mix a live quote with a completed close.
+    stamp = valid_date(val.get("date"))
+    close_val = None
+    if stamp and not val["stale"]:
+        close_day = date.fromisoformat(stamp)
+        close_val = valuation_metrics(feed, {}, close_day)
     moves = decline(bars,current,current_date=valid_date(time_label))
     phase = moves.get(f"high{peak_window}")
     cutoff = x_years(day,3).isoformat()
@@ -561,7 +580,7 @@ def compute(snapshot, value, feed, notices, day, period, days, threshold=.30, pe
                "stale":not bool(current) or not time_label or snapshot["quote"].get("is_stale") is True
                        or (day-date.fromisoformat(time_label[:10])).days>7,
                "drawdowns":moves,"priceRank":position,"priceRankComplete":complete,"priceCount":len(closes),"peakWindow":peak_window,
-               "valuation":val,"technical":technical(bars),"recovery":repairs,"repair":benchmark_targets(val,current),
+               "valuation":val,"closeValuation":close_val,"technical":technical(bars),"recovery":repairs,"repair":benchmark_targets(val,current),
                "risk":risk,"riskReason":reason,"notices":notices,"version":MARKET_RULE}
     local = rule_plan(summary,snapshot,value,period,value["plans"],days)
     params = local.get("base",{}).get("fields",{})
@@ -573,6 +592,9 @@ def compute(snapshot, value, feed, notices, day, period, days, threshold=.30, pe
                          for k in (1,1.5,2,3,5) if t and s and t>s and math.floor((s+(t-s)/(1+k))*100)/100>s]
     if events and len(bars)>=peak_window:
         summary["events"] = oversold_events(bars,peak_window,threshold)
+    if old.get("code")==snapshot["code"] and old.get("fundamental"):
+        # Quote refreshes do not refresh the annual report. Keep its original date.
+        summary["fundamental"]=old["fundamental"]
     if summary["stale"] and old and not old.get("stale"):
         summary["previous"] = {"observed":old.get("observed"),"price":old.get("price")}
     save(cache_file("summaries",snapshot["code"]),summary)

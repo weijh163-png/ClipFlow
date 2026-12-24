@@ -3,5 +3,5 @@
   "identifier": "stock-research",
   "description": "Stock research local component picker and task events",
   "windows": ["stock-research"],
-  "permissions": ["core:event:default", "dialog:allow-open", "dialog:allow-save"]
+  "permissions": ["core:event:default", "core:window:allow-hide", "dialog:allow-open", "dialog:allow-save"]
 }

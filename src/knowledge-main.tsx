@@ -1,6 +1,6 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import KnowledgeApp from './knowledge-app'
+import KnowledgeApp from './business-library'
 import { ThemeProvider } from './lib/theme-context'
 import './index.css'
 import './finance-motion.css'

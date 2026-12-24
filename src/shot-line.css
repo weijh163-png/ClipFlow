@@ -1,0 +1,88 @@
+*{box-sizing:border-box}
+html,body,#root{margin:0;width:100%;height:100%;overflow:hidden;background:transparent}
+body{font:13px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;color:white;user-select:none}
+button,input{font:inherit;color:inherit;background:none;border:0}
+button{display:inline-flex;align-items:center;justify-content:center;gap:5px;cursor:pointer;border-radius:8px;padding:0;transition:background .14s,scale .14s}
+button:enabled:hover,button[aria-pressed=true]{background:#ffffff26}
+button:active{scale:.94}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible,input:focus-visible{outline:2px solid #ffcca0}
+button svg,.linebar svg,header svg{width:16px;height:16px;flex-shrink:0}
+.toast{background:#1a242efa;box-shadow:0 5px 17px #10243642;position:absolute;left:50%;translate:-50% 0;width:max-content;max-width:97%;padding:6px 16px;border-radius:18px;bottom:9px;font-size:12px;color:#f1f5fa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pin-view button{height:32px;min-width:32px}
+.line{position:relative;height:100%;color:#384656;font-size:12px;font-variant-numeric:tabular-nums}
+.line button{scale:1;transition:background .12s,color .12s;cursor:pointer}
+.line button:focus-visible,.line input:focus-visible{outline:1px solid #709bd3;outline-offset:-2px}
+.line button:enabled:hover,.line button[aria-pressed=true]{background:#dae6f5;color:#205fa7}
+.line .handle,.linebar,.line aside{background:linear-gradient(#fff,#eef1f6);box-shadow:inset 0 0 0 1px #b9c5d5}
+.line .handle{position:absolute;left:0;top:0;background:linear-gradient(#fbfcfee8,#dfe5edf5);box-shadow:inset 0 0 0 1px #b2becbba;color:#556779}
+.line .handle:hover:enabled{background:#f6f9ff;color:#37659a}
+.handle svg{width:22px;height:100%;stroke-width:3;transition:transform .1s ease-out}
+.handle:hover svg{transform:scaleX(1.13)}
+.line .rig{animation:appear .1s ease-out}
+.linebar{position:absolute;inset:0 0 auto;display:flex;gap:2px;align-items:center;height:32px;padding:3px 5px;border-radius:15px}
+.linebar label{flex:1;min-width:0;display:flex;gap:4px;align-items:center;background:#e3e9f0;padding:0 5px;border-radius:11px;color:#697b8f}
+.linebar input{width:0;flex:1;height:24px;color:#2c3c50;font-size:12px;outline:none}
+.linebar input::placeholder{color:#62738b}
+.linebar button{height:26px;width:27px;border-radius:9px;flex-shrink:0}
+.linebar .more{width:auto;min-width:39px;padding:0 3px;gap:1px;color:#245f9f;font-weight:600}
+.linebar svg,.linebar button svg{width:14px;height:14px}
+.linebar label button{width:18px;height:18px}
+.hanger{position:absolute;width:104px;animation:appear .12s ease-out;pointer-events:none}
+.pivot{position:relative;width:100%;height:100%;transform-origin:50% 0;pointer-events:auto}
+.hanger .sheet:active{cursor:grabbing}
+@keyframes appear{from{opacity:.4}to{opacity:1}}
+.hanger.zoom,.hanger:hover{z-index:3}
+.hanger.fall{opacity:0;transition:opacity .12s}
+.line .sheet{display:flex;position:absolute;inset:0;flex-direction:column;gap:2px;padding:4px;height:100%;width:100%;border-radius:6px;box-shadow:inset 0 0 0 1px #b5bfcc, inset 0 1px 2px 1px #ffffffb0;color:#253044;cursor:grab;touch-action:none;overflow:hidden}
+.line .sheet.photo,.line .sheet.photo:hover{background:linear-gradient(160deg,#ffffff,#edf1f7)}
+.sheet img{display:block;width:100%;height:0;flex:1;object-fit:contain;border-radius:3px;background:#e1e7ed}
+.line .sheet.paper,.line .sheet.paper:hover{background:repeating-linear-gradient(#fff6d7 0 17px,#e9dfbd 17px 18px)}
+.line .sheet.link,.line .sheet.link:hover{background:#dbf2ee}
+.sheet>svg{display:none}
+.sheet span{width:100%;flex:1;overflow:hidden;font-size:12px;text-align:left;line-height:18px;padding:2px 3px;white-space:pre-wrap;overflow-wrap:anywhere}
+.sheet footer{display:flex;flex-shrink:0;width:100%;gap:3px;justify-content:space-between;align-items:center;font-size:10px;padding:0 2px}
+.sheet b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.sheet time{color:#647289}
+.line .peg,.line .peg[aria-pressed=true],.line .peg:hover:enabled{position:absolute;z-index:3;top:-12px;left:46px;width:12px;height:22px;pointer-events:auto;border-radius:3px;background:linear-gradient(90deg,#fff6,transparent 42%,#0002 74%,#fff5),var(--clip);box-shadow:inset 0 -2px #0002,inset 0 0 0 1px #484b521f}
+.peg:after{content:"";position:absolute;top:2px;left:3px;width:6px;height:3px;border-top:1px solid #ffffffa6;border-bottom:1px solid #0002}
+.peg:before{content:"";width:4px;height:4px;border-radius:50%;border:1px solid #eeeff0;background:#4e61756b;box-shadow:0 1px 1px #0003}
+.peg[aria-pressed=true]:before{background:#fff}
+.line .peg:hover:enabled{filter:brightness(1.13)}
+.card-actions{position:absolute;z-index:2;display:flex;gap:2px;right:9px;bottom:2px;padding:2px;background:#f6f9fcf5;border-radius:8px;opacity:0;pointer-events:none;transition:opacity .1s ease-out;box-shadow:0 1px 4px #132b461f}
+.zoom .card-actions{background:#fffffff2}
+.line .sheet footer{height:14px;line-height:14px}
+.hanger:hover .sheet footer,.hanger:focus-within .sheet footer{opacity:0}
+.hanger:hover .card-actions,.hanger:focus-within .card-actions{opacity:1;pointer-events:auto}
+.card-actions button{width:25px;height:19px}
+.card-actions button svg{width:14px;height:14px}
+.line .card-actions button:last-child:hover{background:#fbe4e1;color:#a83226}
+.line aside{position:absolute;top:35px;left:50%;translate:-50% 0;width:min(100%,332px);padding:12px 14px;border-radius:12px;display:grid;gap:6px;overflow:auto;overscroll-behavior:contain}
+.line aside label{cursor:pointer;display:flex;align-items:center;min-height:22px;gap:4px}
+.line aside input{accent-color:#407ec3}
+.line aside small{color:#68798e;font-size:11px}
+.line aside button{background:#e1e8f2;padding:4px 9px}
+.line-settings{display:grid;grid-template-columns:1fr 1fr}
+.capacity{display:flex;align-items:center;gap:6px;border-bottom:1px solid #d4dce7;padding:0 0 9px}
+.pin-view{height:100%;background:#19242c;display:flex;flex-direction:column;border:1px solid #485867;overflow:hidden}
+.pin-view header,.editbar{display:flex;align-items:center;gap:2px;padding:5px;flex:none}
+.pin-view header{cursor:move}
+.pin-view header>b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;margin-left:4px;font-size:12px;font-weight:500}
+.pin-view header>svg{color:#91a2a9}
+.pin-view header button:last-child:hover{background:#b5453d}
+.surface{position:relative;flex:1;min-height:0;display:grid;place-items:center;container-type:size;overflow:auto;background:#0f171e}
+.surface pre{background:#ffeeb3;color:#363126;white-space:pre-wrap;word-break:break-word;margin:0;width:100%;height:100%;padding:18px;font:15px/1.8 "Microsoft YaHei UI",sans-serif;user-select:text}
+.picture{position:relative;grid-area:1/1;cursor:move}
+.picture img,.picture svg{position:absolute;inset:0;width:100%;height:100%}
+.picture svg{cursor:crosshair;touch-action:none}
+.editbar input,.editbar textarea{min-width:50px;flex:1;background:#ffffff18;border-radius:6px;padding:6px;font:inherit;color:white;border:none;resize:none}
+.editbar textarea::placeholder,.editbar input::placeholder{color:#b9c8d3}
+.editbar button{padding:0 5px}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+.ink-tools{background:#101b23;justify-content:center}
+.ink-tools button:last-child{margin-left:auto;font-size:12px}
+.ink-tools button.active{background:#365459;color:#a8fbe5}
+.ink-tools button:disabled{opacity:.4}
+.pin-view:has(.ink-tools){overflow-y:auto}
+.pin-view:has(.ink-tools) .surface{min-height:94px}

@@ -16,8 +16,16 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 mod model_matching;
+mod market_index;
+mod market_odds;
+mod steady;
+mod structure;
+mod structure_index;
+mod report_reuse;
+pub(super) mod mobile;
 
 const WINDOW: &str = "stock-research";
+static STOCK_WINDOW_ACCESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const AGENTS: &str = "3a9171182304e87042743dde245c64922e04ed96";
 const DATA: &str = "0121f1ed0fa44025c13f96cb8b03062b31fc3938";
 const MAX_COMPONENT: u64 = 1024 * 1024 * 1024;
@@ -70,17 +78,36 @@ const GRAPH_ROLES: [&str; 9] = [
     "portfolio_manager",
 ];
 static RESEARCH_WORKER: Worker = Worker::new();
+static SCREEN_WORKER: Worker = Worker::new();
 static MINUTE_WORKER: Worker = Worker::new();
 static QUOTE_WORKER: Worker = Worker::new();
 static CATALOG_WORKER: Worker = Worker::new();
 static MARKET_WORKER: Worker = Worker::new();
+static ETF_WORKER: Worker = Worker::new();
 static COMPONENT_FILES: RwLock<()> = RwLock::new(());
 static MODEL_CATALOG: Mutex<Option<ModelCatalog>> = Mutex::new(None);
+static MODEL_EVALUATION: Mutex<Option<ModelEvaluation>> = Mutex::new(None);
 
 struct ModelCatalog {
     account: [u8; 32],
     checked: Instant,
     eligible: Vec<String>,
+}
+
+struct ModelEvaluation {
+    account: [u8; 32],
+    checked: Instant,
+    eligible: Vec<String>,
+    report: Value,
+}
+
+fn cached_evaluation(account: [u8; 32], eligible: &[String]) -> Option<Value> {
+    let locked = MODEL_EVALUATION.lock().ok()?;
+    let saved = locked.as_ref().filter(|saved| saved.account == account
+        && saved.eligible == eligible && saved.checked.elapsed() < Duration::from_secs(300))?;
+    let mut report = saved.report.clone();
+    report["cached"] = json!(true);
+    Some(report)
 }
 
 struct Worker {
@@ -94,11 +121,9 @@ impl Worker {
     }
 
     fn cancel(&self) {
-        if let Ok(active) = self.active.lock() {
-            if let Some(signal) = active.as_ref() {
-                signal.store(true, Ordering::Relaxed);
-            }
-        }
+        let Ok(active) = self.active.lock() else { return };
+        let Some(signal) = active.as_ref() else { return };
+        signal.store(true, Ordering::Relaxed);
         if let Ok(mut child) = self.child.lock() {
             if let Some(child) = child.as_mut() {
                 let _ = child.kill();
@@ -161,17 +186,65 @@ fn require_window(window: &WebviewWindow) -> Result<(), String> {
 
 pub fn cancel() {
     RESEARCH_WORKER.cancel();
+    SCREEN_WORKER.cancel();
     MINUTE_WORKER.cancel();
     QUOTE_WORKER.cancel();
     CATALOG_WORKER.cancel();
     MARKET_WORKER.cancel();
+    ETF_WORKER.cancel();
+}
+
+fn entry_flag_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(err)?.join("stock-entry-enabled"))
+}
+
+fn entry_enabled(app: &AppHandle) -> Result<bool, String> {
+    match fs::metadata(entry_flag_path(app)?) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(err(error)),
+    }
+}
+
+#[tauri::command]
+pub fn stock_entry_visible(app: AppHandle) -> Result<bool, String> {
+    entry_enabled(&app)
+}
+
+#[tauri::command]
+pub async fn stock_set_entry_visible(window: WebviewWindow, visible: bool) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("请从主界面的常规设置修改。".into());
+    }
+    let _access = STOCK_WINDOW_ACCESS.lock().await;
+    let app = window.app_handle();
+    let flag = entry_flag_path(app)?;
+    if visible {
+        if let Some(directory) = flag.parent() {
+            fs::create_dir_all(directory).map_err(err)?;
+        }
+        File::create(flag).map_err(err)?;
+    } else {
+        if let Some(research) = app.get_webview_window(WINDOW) {
+            research.hide().map_err(err)?;
+        }
+        match fs::remove_file(flag) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(err(error)),
+        }
+    }
+    Ok(visible)
 }
 
 #[tauri::command]
 pub async fn stock_open(app: AppHandle) -> Result<(), String> {
-    static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _opening = OPENING.lock().await;
+    let _access = STOCK_WINDOW_ACCESS.lock().await;
+    if !entry_enabled(&app)? {
+        return Err("请先在设置的常规设置中开启 AI 股票研判。".into());
+    }
     if let Some(window) = app.get_webview_window(WINDOW) {
+        window.unminimize().map_err(err)?;
         window.show().map_err(err)?;
         return window.set_focus().map_err(err);
     }
@@ -181,12 +254,33 @@ pub async fn stock_open(app: AppHandle) -> Result<(), String> {
         tauri::WebviewUrl::App("stock-research.html".into()),
     )
     .title("AI 股票研判")
+    .transparent(true)
     .inner_size(1100.0, 790.0)
     .min_inner_size(700.0, 540.0)
     .center()
     .build()
     .map_err(err)?;
     Ok(())
+}
+
+pub(super) async fn toggle_stock_window(app: &AppHandle) -> Result<(), String> {
+    let _access = STOCK_WINDOW_ACCESS.lock().await;
+    let Some(window) = app.get_webview_window(WINDOW) else { return Ok(()) };
+    if !entry_enabled(app)? { return Ok(()); }
+    if window.is_visible().map_err(err)? && !window.is_minimized().map_err(err)? {
+        window.hide().map_err(err)
+    } else {
+        window.unminimize().map_err(err)?;
+        window.show().map_err(err)?;
+        window.set_focus().map_err(err)
+    }
+}
+
+#[tauri::command]
+pub async fn stock_set_opacity(window: WebviewWindow, percent: u8) -> Result<(), String> {
+    if window.label() != WINDOW { return Err("请从股票研判窗口设置透明度。".into()); }
+    if !(50..=100).contains(&percent) { return Err("不透明度应为 50% 至 100%。".into()); }
+    super::notes::apply_window_opacity(window, f64::from(percent) / 100.0).await
 }
 
 fn validate_component(dir: &Path) -> Result<(), String> {
@@ -263,9 +357,14 @@ fn cached_models(account: [u8; 32]) -> Option<Vec<String>> {
 }
 
 #[tauri::command]
-pub async fn stock_check_models(window: WebviewWindow) -> Result<Vec<String>, String> {
+pub async fn stock_check_models(window: WebviewWindow, force_refresh: Option<bool>) -> Result<Vec<String>, String> {
     require_window(&window)?;
     let config = openrouter_config()?;
+    if !force_refresh.unwrap_or(false) {
+        if let Some(models) = cached_models(Sha256::digest(config.api_key.as_bytes()).into()) {
+            return Ok(models);
+        }
+    }
     refresh_account_models(&window, &config).await
 }
 
@@ -346,13 +445,29 @@ async fn read_catalog_before_component_install(
 }
 
 #[tauri::command]
-pub async fn stock_test_models(window: WebviewWindow) -> Result<Value, String> {
+pub async fn stock_test_models(window: WebviewWindow, force_refresh: Option<bool>) -> Result<Value, String> {
     require_window(&window)?;
     let operation = Operation::start()?;
     let config = openrouter_config()?;
-    let eligible = refresh_account_models(&window, &config).await?;
+    let force_refresh = force_refresh.unwrap_or(false);
+    let account = Sha256::digest(config.api_key.as_bytes()).into();
+    let eligible = match (!force_refresh).then(|| cached_models(account)).flatten() {
+        Some(cached) => cached,
+        None => refresh_account_models(&window, &config).await?,
+    };
     operation.check()?;
-    model_matching::test_models(&window, &operation, &config, &eligible).await
+    if !force_refresh {
+        if let Some(report) = cached_evaluation(account, &eligible) {
+            return Ok(report);
+        }
+    }
+    let report = model_matching::test_models(&window, &operation, &config, &eligible).await?;
+    if report["complete"] == true {
+        *MODEL_EVALUATION.lock().map_err(err)? = Some(ModelEvaluation {
+            account, checked: Instant::now(), eligible, report: report.clone(),
+        });
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -565,10 +680,12 @@ pub async fn stock_remove(window: WebviewWindow, cache_only: bool) -> Result<(),
 }
 
 #[tauri::command]
-pub fn stock_cancel(window: WebviewWindow, market: Option<bool>) -> Result<(), String> {
+pub fn stock_cancel(window: WebviewWindow, market: Option<bool>, screen: Option<bool>) -> Result<(), String> {
     require_window(&window)?;
     if market.unwrap_or(false) {
         MARKET_WORKER.cancel();
+    } else if screen.unwrap_or(false) {
+        SCREEN_WORKER.cancel();
     } else {
         RESEARCH_WORKER.cancel();
     }
@@ -789,7 +906,26 @@ pub async fn stock_run(window: WebviewWindow, request: ResearchRequest) -> Resul
         "analysts": request.analysts, "role_models": request.role_models,
         "provider": crate::ai_provider::zero_price_provider(),
     });
-    tauri::async_runtime::spawn_blocking(move || research(window, dir, input, operation))
+    tauri::async_runtime::spawn_blocking(move || {
+        let reuse = report_reuse::key(&input, chrono::Utc::now());
+        if let Some((key, day)) = reuse {
+            let _files = COMPONENT_FILES.read().map_err(err)?;
+            validate_component(&component(&dir))?;
+            if let Some((experts, cached)) = report_reuse::find(key, day, &dir) {
+                operation.check()?;
+                for expert in experts {
+                    progress(&window, expert);
+                }
+                return Ok(cached);
+            }
+        }
+        report_reuse::clear();
+        let result = research(window, dir.clone(), input, operation)?;
+        if let Some((key, day)) = reuse {
+            report_reuse::store(key, day, &dir, &result);
+        }
+        Ok(result)
+    })
         .await
         .map_err(err)?
 }
@@ -804,6 +940,32 @@ fn screen_thresholds(
         return Err("请选择 120 或 250 日窗口，并输入 1% 至 95% 的回撤阈值".into());
     }
     Ok((rate, window))
+}
+
+#[tauri::command]
+pub async fn stock_update_history(window: WebviewWindow, symbol: String) -> Result<Value, String> {
+    require_window(&window)?;
+    if symbol.len() != 6 || !symbol.bytes().all(|value| value.is_ascii_digit()) {
+        return Err("请先打开一只普通 A 股。".into());
+    }
+    let dir = root(window.app_handle())?;
+    let operation = Operation::start()?;
+    report_reuse::clear();
+    let input = json!({"symbol":symbol,"history_only":true,"quote_only":true,"api_key":""});
+    tauri::async_runtime::spawn_blocking(move || research(window, dir, input, operation))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_etf_watch(window: WebviewWindow, refresh: bool, force: bool) -> Result<Value, String> {
+    require_window(&window)?;
+    let dir = root(window.app_handle())?;
+    let operation = Operation::start_in(&ETF_WORKER)?;
+    let input = json!({"etf_watch":true, "quote_only":true, "refresh":refresh, "force":force});
+    tauri::async_runtime::spawn_blocking(move || research(window, dir, input, operation))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
@@ -863,7 +1025,7 @@ pub async fn stock_screen(
         return Err("列表里没有可识别的普通 A 股代码或简称。".into());
     }
     let dir = root(window.app_handle())?;
-    let operation = Operation::start()?;
+    let operation = Operation::start_in(&SCREEN_WORKER)?;
     let input = json!({"symbols":codes,"hot":hot,"skipped":skipped,"quote_only":true,"local_only":true,"refresh":refresh,
         "threshold":threshold,"peak_window":peak_window,"api_key":""});
     tauri::async_runtime::spawn_blocking(move || research(window, dir, input, operation))
@@ -880,22 +1042,116 @@ pub async fn stock_market_screen(
 ) -> Result<Value, String> {
     require_window(&window)?;
     let scope = scope.as_deref().unwrap_or("market");
-    if !matches!(mode.as_str(), "saved" | "local" | "update")
+    if !matches!(mode.as_str(), "saved" | "local" | "update" | "reference" | "evidence" | "archive")
         || !matches!(scope, "market" | "decline")
         || !minimum.is_finite()
         || minimum <= 0.0
     {
         return Err("请检查全市场扫描方式和净值博率门槛。".into());
     }
+    const ROSTER: &str = include_str!("../../stock-component/symbols.tsv");
     let dir = root(window.app_handle())?;
     let operation = Operation::start_in(&MARKET_WORKER)?;
-    let input = json!({
-        "market": mode, "minimum": minimum, "market_scope": scope, "quote_only": true, "api_key": "",
-        "market_roster": include_str!("../../stock-component/symbols.tsv"),
-    });
-    tauri::async_runtime::spawn_blocking(move || research(window, dir, input, operation))
+    let scope = scope.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let version = format!("{:x}", Sha256::digest(ROSTER));
+        if mode=="evidence" {
+            let request=structure_index::prepare_evidence(&dir,&operation).map_err(err)?;
+            let session=request["session"].as_str().ok_or("无收盘行情")?.to_owned();
+            operation.check()?;
+            let result=research(window,dir.clone(),request,operation);
+            structure_index::finish_evidence(&dir,&session).map_err(err)?;
+            return result;
+        }
+        if matches!(mode.as_str(), "saved" | "local") {
+            let _files = COMPONENT_FILES.read().map_err(err)?;
+            validate_component(&component(&dir))?;
+            if let Ok(Some(result)) = market_index::lookup(&dir, &scope, &mode, minimum, &version) {
+                operation.check()?;
+                return Ok(result);
+            }
+        }
+        let input = json!({
+            "market": mode, "minimum": minimum, "market_scope": scope, "quote_only": true, "api_key": "",
+            "market_roster": ROSTER, "market_roster_version": version,
+            "odds_version":market_odds::version(),
+        });
+        research(window, dir, input, operation)
+    })
         .await
         .map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_odds_reference(
+    window: WebviewWindow, codes: Vec<String>, prepare: bool, as_of: Option<String>,
+) -> Result<Value, String> {
+    require_window(&window)?;
+    if codes.len()>6500 || codes.iter().any(|code|code.len()!=6 || !code.bytes().all(|b|b.is_ascii_digit())) {
+        return Err("基准查询的证券代码无效".into());
+    }
+    let dir = root(window.app_handle())?;
+    if let Some(observed)=as_of {
+        if codes.len()!=1 || prepare {return Err("历史回看只读取单股历史基准".into());}
+        return tauri::async_runtime::spawn_blocking(move ||market_odds::historical(&dir,&codes[0],&observed).map_err(err)).await.map_err(err)?;
+    }
+    if prepare {
+        let check=dir.clone();
+        let needs_input=tauri::async_runtime::spawn_blocking(move || {
+            if !market_odds::needs_input(&check).map_err(err)? { return Ok::<_,String>(false); }
+            // An explicit update can already have produced all inputs in the download worker.
+            market_odds::publish(&check).map_err(err)?;
+            market_odds::needs_input(&check).map_err(err)
+        }).await.map_err(err)??;
+        if needs_input {
+            stock_market_screen(window, "reference".into(), 1.2, Some("market".into())).await?;
+            let target = dir.clone();
+            tauri::async_runtime::spawn_blocking(move ||market_odds::publish(&target).map_err(err)).await.map_err(err)??;
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        market_odds::read(&dir,&codes).map_err(err)
+    }).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_structure_chart(
+    window: WebviewWindow, input: structure_index::ChartInput,
+) -> Result<structure::Study, String> {
+    require_window(&window)?;
+    let dir = root(window.app_handle())?;
+    tauri::async_runtime::spawn_blocking(move || structure_index::chart(&dir, input).map_err(err))
+        .await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_structure_update(
+    window: WebviewWindow, pool: structure_index::Pool, cursor: usize,
+) -> Result<Value, String> {
+    require_window(&window)?;
+    let dir = root(window.app_handle())?;
+    tauri::async_runtime::spawn_blocking(move || structure_index::update(&dir, pool, cursor).map_err(err))
+        .await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_structure_candidates(
+    window: WebviewWindow, pool: structure_index::Pool, filter: structure_index::Filter, reviewed: usize,
+) -> Result<Value, String> {
+    require_window(&window)?;
+    let dir = root(window.app_handle())?;
+    tauri::async_runtime::spawn_blocking(move || structure_index::candidates(&dir, pool, filter, reviewed).map_err(err))
+        .await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_quick_selection(
+    window: WebviewWindow, pool: structure_index::Pool, known_generation: Option<String>, prices_only: Option<bool>,
+) -> Result<Value, String> {
+    require_window(&window)?;
+    let dir = root(window.app_handle())?;
+    tauri::async_runtime::spawn_blocking(move || structure_index::selection_refresh(&dir, pool, known_generation.as_deref(), prices_only.unwrap_or(false)).map_err(err))
+        .await.map_err(err)?
 }
 
 #[tauri::command]
@@ -903,26 +1159,29 @@ pub async fn stock_screen_export(
     window: WebviewWindow,
     path: PathBuf,
     rows: Vec<Vec<String>>,
+    quick: Option<bool>,
 ) -> Result<(), String> {
+    let quick = quick.unwrap_or(false);
     require_window(&window)?;
     if rows.len() > 6500
         || rows
             .iter()
-            .any(|row| row.len() != 11 || row.iter().any(|cell| cell.chars().count() > 512))
+            .any(|row| row.len() != screen_headings(quick).len() || row.iter().any(|cell| cell.chars().count() > 512))
         || !path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
     {
         return Err("请选择有效的 Excel 导出路径或缩小结果范围。".into());
     }
-    tauri::async_runtime::spawn_blocking(move || spreadsheet(&path, rows))
+    tauri::async_runtime::spawn_blocking(move || spreadsheet(&path, rows, quick))
         .await
         .map_err(err)?
 }
 
-fn spreadsheet(path: &Path, rows: Vec<Vec<String>>) -> Result<(), String> {
-    use crate::xlsx_export::{write_number, write_text, zip_workbook};
-    let heading = [
+fn screen_headings(quick: bool) -> &'static [&'static str] {
+    if quick {
+        &["代码","名称","收盘价","净值博率","3日回撤%","5日回撤%","10日回撤%","30日回撤%","120日回撤%","250日回撤%","技术盈亏比","技术失效价","日K信号","说明","行情日期"]
+    } else { &[
         "代码",
         "名称",
         "参考价",
@@ -934,18 +1193,23 @@ fn spreadsheet(path: &Path, rows: Vec<Vec<String>>) -> Result<(), String> {
         "风险状态",
         "当前纪律",
         "行情时间",
-    ];
+    ] }
+}
+
+fn spreadsheet(path: &Path, rows: Vec<Vec<String>>, quick: bool) -> Result<(), String> {
+    use crate::xlsx_export::{write_number, write_text, zip_workbook};
+    let heading = screen_headings(quick);
     let mut sheet = String::from(
         r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
     );
-    let heading = heading.map(str::to_owned);
+    let heading: Vec<_> = heading.iter().map(|s| (*s).to_owned()).collect();
     for (index, row) in std::iter::once(heading.as_slice())
         .chain(rows.iter().map(Vec::as_slice))
         .enumerate()
     {
         sheet.push_str(&format!(r#"<row r="{}">"#, index + 1));
         for (column, cell) in row.iter().enumerate() {
-            if index > 0 && (2..=7).contains(&column) {
+            if index > 0 && (2..heading.len()-3).contains(&column) {
                 if let Ok(number) = cell.parse::<f64>() {
                     if number.is_finite() {
                         write_number(&mut sheet, column + 1, index + 1, 0, number);
@@ -984,18 +1248,26 @@ fn research(
     let reports = dir.join("reports");
     let id = uuid::Uuid::new_v4().to_string();
     input["id"] = json!(id);
-    input["adapter_source"] = json!(include_str!("../../stock-component/research.py"));
-    input["value_source"] = json!(include_str!("../../stock-component/value_research.py"));
-    input["screen_source"] = json!(include_str!("../../stock-component/screening.py"));
+    let etf_watch = input["etf_watch"] == true;
+    if etf_watch {
+        input["adapter_source"] = json!(include_str!("../../stock-component/etf_watch.py"));
+    } else {
+        input["adapter_source"] = json!(include_str!("../../stock-component/research.py"));
+        input["value_source"] = json!(include_str!("../../stock-component/value_research.py"));
+        input["screen_source"] = json!(include_str!("../../stock-component/screening.py"));
+    }
     let model_catalog = input["model_catalog"] == true;
     let market_scan = input["market"].is_string();
-    let beijing = |symbol: &Value| symbol.as_str().is_some_and(|symbol| symbol.starts_with("92"));
-    if market_scan || beijing(&input["symbol"]) || input["symbols"].as_array().is_some_and(|symbols| symbols.iter().any(beijing)) {
+    if !etf_watch && (market_scan || !model_catalog && (input["intraday_only"]!=true || input["symbol"].as_str().is_some_and(|s|s.starts_with("92")))) {
         input["market_source"] = json!(include_str!("../../stock-component/market_scan.py"));
     }
-    let limit = Duration::from_secs(if model_catalog {
+    let limit = Duration::from_secs(if etf_watch {
+        55
+    } else if model_catalog {
         25
-    } else if input["market"] == "update" {
+    } else if input["market"]=="archive" {
+        24 * 3600
+    } else if input["market"] == "update" || input["market"] == "evidence" {
         5400
     } else if market_scan {
         90
@@ -1063,6 +1335,9 @@ exec(compile(adapter, "stock_research", "exec"))"#,
     let write = stdin
         .ok_or("无法打开组件输入")
         .and_then(|mut stdin| stdin.write_all(&input).map_err(|_| "无法发送研判参数"));
+    let is_screen = std::ptr::eq(operation.worker, &SCREEN_WORKER);
+    let conclusion_started = Arc::new(Mutex::new(None::<Instant>));
+    let conclusion_clock = conclusion_started.clone();
     let reader = std::thread::spawn(move || -> Result<Option<Value>, String> {
         let mut stdout = BufReader::new(stdout.ok_or("无法读取组件输出")?);
         let mut history = history.map(io::BufWriter::new);
@@ -1080,6 +1355,11 @@ exec(compile(adapter, "stock_research", "exec"))"#,
                 return Err("组件输出不完整或超过单条记录大小上限".into());
             }
             let message: Value = serde_json::from_str(&line).map_err(|_| "组件输出格式不受支持")?;
+            if message["kind"] == "expert_stage" && message["phase"] == "conclusion" {
+                if let Ok(mut started) = conclusion_clock.lock() {
+                    started.get_or_insert_with(Instant::now);
+                }
+            }
             if let Some(history) = history.as_mut().filter(|_| {
                 !matches!(
                     message["kind"].as_str(),
@@ -1093,6 +1373,8 @@ exec(compile(adapter, "stock_research", "exec"))"#,
             }
             if matches!(message["kind"].as_str(), Some("report" | "error")) {
                 report = Some(message);
+            } else if is_screen {
+                let _ = window.emit_to(WINDOW, "stock-screen-event", message);
             } else {
                 progress(&window, message);
             }
@@ -1108,8 +1390,16 @@ exec(compile(adapter, "stock_research", "exec"))"#,
             .err()
             .or_else(|| write.as_ref().err().map(|e| e.to_string()))
             .or_else(|| {
+                conclusion_started.lock().ok()
+                    .and_then(|started| *started)
+                    .filter(|started| started.elapsed() > Duration::from_secs(65))
+                    .map(|_| "专家综合或报告收尾超时，已保留收到的意见和结论。".to_owned())
+            })
+            .or_else(|| {
                 (started.elapsed() > limit).then(|| {
-                    if model_catalog {
+                    if etf_watch {
+                        "ETF 行情更新超时，请稍后刷新。".to_string()
+                    } else if model_catalog {
                         "读取 OpenRouter 模型目录超时，请稍后重试。".to_string()
                     } else if market_scan {
                         "全市场扫描已到运行时限，已保存下载进度，可继续更新。".to_string()

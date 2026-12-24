@@ -8,9 +8,14 @@ pub const DEFAULT_FAST_MODEL: &str = "nvidia/nemotron-3.5-lightning:free";
 pub const DEFAULT_FAST_BACKUP_A: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const DEFAULT_FAST_BACKUP_B: &str = "nvidia/nemotron-3.5-super-vl:free";
 
+fn default_provider() -> String { "openrouter".into() }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FastAiConfig {
+    /// openrouter=沿用免费极速队列；default=便签/剪贴板普通 AI 跟随全软件默认服务（可用 Kimi/中转站）
+    #[serde(default = "default_provider")]
+    pub provider: String,
     pub enabled: bool,
     pub model: String,
     pub backup_a: String,
@@ -26,6 +31,7 @@ pub struct FastAiConfig {
 impl Default for FastAiConfig {
     fn default() -> Self {
         Self {
+            provider: "openrouter".into(),
             enabled: true,
             model: DEFAULT_FAST_MODEL.into(),
             backup_a: DEFAULT_FAST_BACKUP_A.into(),
@@ -80,6 +86,9 @@ pub async fn fast_ai_load_config() -> Result<FastAiConfig, String> { Ok(load_con
 #[tauri::command]
 pub async fn fast_ai_save_config(config: FastAiConfig) -> Result<FastAiConfig, String> {
     let mut config = config;
+    if !matches!(config.provider.as_str(), "openrouter" | "default") {
+        return Err("普通 AI 服务来源不合法".into());
+    }
     for model in [&config.model, &config.backup_a, &config.backup_b] {
         if !model.is_empty() && (!model.ends_with(":free") || model.to_lowercase().contains("deepseek")) {
             return Err("极速 AI 只接受 OpenRouter :free 模型 ID".into());
@@ -210,6 +219,26 @@ pub async fn complete(
     auto_failover: Option<bool>,
 ) -> Result<Value, String> {
     let config = load_config();
+    // 显式跟随默认服务时，便签/剪贴板普通 AI 使用用户选定的 Kimi/中转站/DeepSeek 模型；
+    // 快捷回复自带模型覆盖（model_override）仍走原有免费队列，避免误切换收费模型。
+    if config.provider == "default" && model_override.is_none() {
+        let default_api = crate::deepseek_client::load_ai_config();
+        if default_api.provider != "openrouter" {
+            if default_api.api_key.trim().is_empty() {
+                return Err("请先在 AI 设置中填写所选服务的 API Key".into());
+            }
+            let timeout = timeout.unwrap_or_else(|| timeout_for(action)).clamp(3, 60);
+            let mut body = body;
+            body.as_object_mut().map(|fields| fields.remove("small_format_request"));
+            let started = Instant::now();
+            let mut value = tokio::time::timeout(Duration::from_secs(timeout), crate::ai_provider::chat(&default_api, body, timeout)).await
+                .map_err(|_| "所选 AI 服务请求超时，请稍后重试".to_string())??;
+            value["routed_model"] = json!(default_api.model);
+            value["fast_attempted_models"] = json!([default_api.model]);
+            value["fast_elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+            return Ok(value);
+        }
+    }
     let api = crate::deepseek_client::load_provider_config("openrouter")?;
     if api.api_key.trim().is_empty() { return Err("请先配置 OpenRouter API Key；极速 AI 不会切换到收费服务".into()); }
     let timeout = timeout.unwrap_or_else(|| timeout_for(action)).clamp(3, 60);
@@ -259,6 +288,11 @@ pub async fn complete(
 #[cfg(test)]
 mod reliability_tests {
     use super::*;
+    #[test]
+    fn ordinary_ai_source_defaults_to_openrouter_free_queue() {
+        assert_eq!(load_config().provider, "openrouter");
+        assert_eq!(FastAiConfig::default().provider, "openrouter");
+    }
     #[test]
     fn fallback_does_not_repeat_partial_output_or_authentication_failures() {
         use crate::ai_provider::CallFailure;

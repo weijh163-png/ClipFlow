@@ -1,3 +1,4 @@
+import { copyNoteContent } from "@/lib/note-clipboard"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { listen } from "@tauri-apps/api/event"
 import { invoke } from "@tauri-apps/api/core"
@@ -76,7 +77,7 @@ export function NotesPanel() {
     catch (e) { setError(String(e)) }
   }
 
-  const copyNote = (note: Note) => void navigator.clipboard.writeText(note.content)
+  const copyNote = (note: Note) => void copyNoteContent(note.content)
     .then(() => { setError(""); setCopiedId(note.id) }).catch(e => setError(`复制失败：${String(e)}`))
   const pinNote = (note: Note) => void setNoteOptions(note.id, !note.pinned, note.auto_hide)
     .then(refresh).catch(e => setError(String(e)))
@@ -161,6 +162,8 @@ export function NotesPanel() {
         <div className="note-card-footer">
           <span className="note-card-time">{copiedId === note.id ? <span role="status">已复制</span> : noteTime(note.updated_at)}</span>
           <button className="note-card-action" title="复制内容" aria-label={`复制${noteDisplayTitle(note)}`} onClick={() => copyNote(note)}><Copy size={15} /></button>
+          {!note.privacy_local && <button className="note-card-action" title="把文字副本挂到截图晾衣架" aria-label="挂到晾衣架"
+            onClick={() => void invoke("shot_line",{action:"paper",text:[note.title,note.content].filter(Boolean).join("\n")}).catch(e=>setError(String(e)))}>挂</button>}
           {note.privacy_local
             ? <button className="note-card-action" title="恢复显示" aria-label={`恢复${noteDisplayTitle(note)}`} onClick={() => void setNotePrivacy(note.id, false).then(refresh).catch(e => setError(String(e)))}><Eye size={15} /></button>
             : <button className="note-card-action" title="贴到桌面" aria-label={`悬浮${noteDisplayTitle(note)}`} onClick={() => void openNoteWindow(note.id).catch(e => setError(String(e)))}><ExternalLink size={15} /></button>}
@@ -172,10 +175,10 @@ export function NotesPanel() {
                 <DropdownMenuPortal><DropdownMenuSubContent><DropdownMenuItem onSelect={() => runAi(note, "note_key_points")}>要点总结</DropdownMenuItem><DropdownMenuItem onSelect={() => runAi(note, "note_actions")}>行动建议</DropdownMenuItem></DropdownMenuSubContent></DropdownMenuPortal>
               </DropdownMenuSub></DropdownMenuContent></DropdownMenu>
         </div>
-      </article></ContextMenuTrigger><ContextMenuContent><ContextMenuItem onSelect={() => setSelectedId(note.id)}><Pencil />编辑</ContextMenuItem>
+      </article></ContextMenuTrigger><ContextMenuContent collisionPadding={6} className="max-w-[calc(100vw-12px)] overflow-y-auto"><ContextMenuItem onSelect={() => setSelectedId(note.id)}><Pencil />编辑</ContextMenuItem>
         <ContextMenuItem onSelect={() => copyNote(note)}><Copy />复制</ContextMenuItem><ContextMenuItem onSelect={() => pinNote(note)}>{note.pinned ? <PinOff /> : <Pin />}{note.pinned ? "取消窗口置顶" : "窗口置顶"}</ContextMenuItem>
         <ContextMenuItem onSelect={() => void openNoteWindow(note.id).catch(e => setError(String(e)))}><ExternalLink />贴到桌面</ContextMenuItem>
-        <ContextMenuSeparator /><ContextMenuSub><ContextMenuSubTrigger><Sparkles className="mr-2 h-4 w-4" />AI 处理</ContextMenuSubTrigger><ContextMenuPortal><ContextMenuSubContent>
+        <ContextMenuSeparator /><ContextMenuSub><ContextMenuSubTrigger><Sparkles className="mr-2 h-4 w-4" />AI 处理</ContextMenuSubTrigger><ContextMenuPortal><ContextMenuSubContent collisionPadding={6} className="max-h-[calc(100vh-12px)] max-w-[calc(100vw-12px)] overflow-y-auto">
           <ContextMenuItem onSelect={() => runAi(note, "note_key_points")}>要点总结</ContextMenuItem><ContextMenuItem onSelect={() => runAi(note, "note_actions")}>行动建议</ContextMenuItem>
         </ContextMenuSubContent></ContextMenuPortal></ContextMenuSub><ContextMenuSeparator /><ContextMenuItem variant="destructive" onSelect={() => void remove(note)}><Trash2 />删除</ContextMenuItem>
       </ContextMenuContent></ContextMenu>)}

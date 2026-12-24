@@ -1,45 +1,87 @@
-# Flux 🚀
+<p align="center"><img src="src-tauri/icons/128x128.png" alt="财务小秘书图标" width="64"></p>
 
-> **A minimalist, lightning-fast, and beautiful clipboard manager built with Rust and Tauri.**
-> 一个基于 Rust 和 Tauri 构建的、极简、丝滑且高颜值的跨平台剪切板管理工具。
+<h1 align="center">财务小秘书</h1>
+<p align="center"><strong>给财务同行的 Windows 桌面助手。月底在本机对账，平时在 Excel 里随手用。</strong></p>
+<p align="center">
+  <a href="https://github.com/weijh163-png/ClipFlow/releases/latest"><strong>下载 Windows 版</strong></a> ·
+  <a href="#剪贴板快捷窗">试试剪贴板快捷窗</a> ·
+  <a href="https://github.com/weijh163-png/ClipFlow/issues">交流使用场景</a>
+</p>
 
-[![GitHub license](https://img.shields.io/github/license/YOUR_USERNAME/flux)](LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/YOUR_USERNAME/flux)](https://github.com/YOUR_USERNAME/flux/stargazers)
-[![GitHub issues](https://img.shields.io/github/issues/YOUR_USERNAME/flux)](https://github.com/YOUR_USERNAME/flux/issues)
+## 几笔回款金额都一样，哪笔对应哪张凭证？
 
----
+月底核银行账，按金额一筛，同一个数在流水和用友明细里各出现好几次。**灵犀对账**会在本机结合收付方向、交易对方和摘要做匹配，把仍需核查的记录按四类未达账项排开。你可以从一张凭证、一条流水开始查。
 
-## ✨ 核心特性
+![灵犀对账实际界面：银行已收企业未收、企业已付银行未付等四类明细并列，显示凭证号、摘要和金额](docs/images/clipflow/bank.png)
 
-*   **极致轻量**：基于 Rust 后端与 Tauri 框架，启动极快，内存占用几乎可忽略。
-*   **现代 UI 设计**：采用极简主义美学，完美支持深色模式与毛玻璃特效，专注内容本身。
-*   **隐私优先**：所有历史记录均本地存储，绝不触碰任何网络连接，保护你的复制数据。
-*   **智能分类**：自动识别文本、图片、代码片段，并进行可视化排列。
-*   **键盘驱动**：支持全局热键唤出，支持快捷键直接粘贴，让手指离开鼠标完成工作。
-*   **跨平台**：完美适配 Windows, macOS, Linux。
+图里有两处值得看。左边的 **184.72 元银行结息**，可以拿着银行摘要去查企业是否入账。右边的 **记-108**，是账上已记的 4,600 元设备租赁费，可以顺着凭证去查银行是否到账。复核完，直接导出双栏 Excel 银行余额调节表，摘要保留收付款人、用途和有意义的备注。本文截图均来自软件实际界面，使用演示数据。
 
-## 📸 预览
+**这套规则能记住企业自己的叫法。** 比如银行流水写公司全称，用友摘要常写简称或项目名。确认对应关系后，软件会用已确认交易验证规则，有足够记录支持且没有冲突，再在同一企业或账户的后续本地对账中复用。
 
-*(在此处插入你的软件运行截图，建议一张主界面，一张设置页面)*
+> **开发者的使用经历**　过去半年，开发者在自己的月度对账工作中，用本地匹配核对每次上万笔的银行流水和用友明细。
 
-## 🚀 快速开始
+## 发票对账 · 差了 800 元，该翻哪几张票？
 
-### 安装
+把电子税务局导出的销项发票，与财务软件的收入、销项税额明细放在一起，分别核对两个口径。同一张凭证里的多行可以组合核对，剩余记录按「账有票未对应」和「票有账未对应」分列。
 
-你可以通过以下方式安装 Flux：
+![发票对账实际界面：收入净差 800 元，左右两栏列出 2 张待查凭证和 2 张待查发票](docs/images/clipflow/invoice.png)
 
-*   **Windows**: 下载 `.msi` 或 `.exe` 安装包。
-*   **macOS**: 下载 `.dmg` 文件安装。
-*   **Linux**: 下载 `.deb` 或 `.AppImage` 文件。
+图中净差只有 **800 元**，背后却有 **2 张凭证和 2 张发票**要查。点「原行」可以看到凭证号、发票号和原表行号，再判断是漏记、多记、金额录错，还是本次导入的范围不同。也可以把剩余明细导出给同事复核。
 
-[👉 点击此处查看最新发布版本](https://github.com/YOUR_USERNAME/flux/releases)
+## 剪贴板快捷窗
 
-## 🛠 开发指南
+财务小秘书最早只有这一个小窗。填 Excel 时，刚复制完公司抬头，又去聊天里复制了开票要求，回到表格才发现抬头被覆盖了。现在可以一口气复制几条，再按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> 唤出历史，搜几个字，选回要填的那条。
 
-如果你想参与贡献或自定义构建：
+<p align="center"><img src="docs/images/clipflow/clipboard.png" alt="剪贴板快捷窗，可搜索之前复制的内容，并从记录创建待办或回复对方" width="390"></p>
 
-1. **环境准备**：确保已安装 [Rust](https://www.rust-lang.org/) 环境。
-2. **克隆项目**：
-```bash
-   git clone [https://github.com/YOUR_USERNAME/flux.git](https://github.com/YOUR_USERNAME/flux.git)
-   cd flux
+小窗里的一条消息，还可以直接建待办，或者点「回复对方」。比如同事问“今天能给齐资料吗？”，手上还差两张回单。用 AI 快捷回复可以在**自然、专业、高情商**三种表达里挑一句，再改成自己的口吻。
+
+| 待办 · 留到该做的时候 | 快捷回复 · 选一句合适的话 |
+| --- | --- |
+| ![待办按今天、本周和本月查看，可设置截止时间和提醒](docs/images/clipflow/tasks.png) | ![回复窗口展示不同语气的草稿，可选择后复制](docs/images/clipflow/reply.png) |
+| 今天催回单，本周收发票，月底做复核。把时间设好，平时收起窗口，到点再提醒。 | 先说哪些资料今天能给，再约好剩余回单什么时候补。选好草稿，由你决定怎么发。 |
+
+### 桌面上随手能用的几样东西
+
+- **快捷文档浮窗**可以放常用的报销模板、月结底稿和归档文件夹。即使正在用友或 Excel 里工作，也能从浮窗直接打开。
+- **桌面便签**适合临时记一句“周四问回单”。事情多了，可以让 AI 从便签里整理行动建议，再把选中的事项加入待办。
+- **批量打印**可以把凭证、调节表、报销附件放进同一队列，逐份设页码和份数，一次提交。
+
+午休离开工位，按快捷键就能熄屏。手上还有打印任务，也可以给电脑设个晚些关机的时间。
+
+<details>
+<summary>看批量打印窗口</summary>
+
+![批量打印实际界面，凭证、银行余额调节表和报销附件在同一队列](docs/images/clipflow/print.png)
+
+</details>
+
+## 本地就能用，AI 由你开启
+
+银行与发票对账的导入、匹配、人工复核和 Excel 导出都在本机完成。剪贴板历史、待办和便签也保存在本机。**只用这些功能，无需配置 API Key。**
+
+遇到拿不准的匹配，可以在「AI 设置」填入自己的 API Key，启用 AI 辅助对账。使用云端复核时，相关交易明细和复核所需的原表内容会发送给配置的服务商。返回的候选可以对照原始记录人工确认，适用的对应关系可以留给本地规则学习。
+
+另外还有一个 **AI 决策委员会**。无论是工作上的预算取舍，还是生活中的一个大决定，都可以把备选方案和自己的顾虑写进去，看不同角色怎样讨论，追问他们意见相左的地方，最后带走一份供自己判断的结论。
+
+## 下载与参与
+
+**第一次试用**，可以先在 Excel 里连续复制三段文字，按快捷键找回第一段。要试对账，打开「百宝箱 → 灵犀对账」，导入同一期间的银行对账单和企业银行科目明细即可。[下载 Windows x64 安装版或便携版](https://github.com/weijh163-png/ClipFlow/releases/latest)
+
+**财务同行也能参与。** 有一种银行表头总要手改？有一类同额流水每月都得重查？欢迎贴几行**虚构或脱敏**的样例，写清你希望哪几行对应、平时靠什么判断。这样的例子可以帮助改进下一版的识别和匹配规则。[提交使用场景或问题](https://github.com/weijh163-png/ClipFlow/issues/new)
+
+<details>
+<summary>开发者 · 从源码运行</summary>
+
+项目使用 Tauri、Rust、React 和 TypeScript。Windows 开发环境需要 Node.js、Rust、MSVC C++ Build Tools 和 WebView2。[Tauri 环境准备](https://v2.tauri.app/start/prerequisites/)
+
+~~~powershell
+git clone https://github.com/weijh163-png/ClipFlow.git
+cd ClipFlow
+npm ci
+npm run tauri dev
+~~~
+
+运行 <code>npm run tauri build</code> 可生成 Windows 安装包。欢迎通过 Pull Request 改进导入适配、匹配规则和桌面交互。
+
+</details>

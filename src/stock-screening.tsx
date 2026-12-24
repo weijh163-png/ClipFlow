@@ -3,6 +3,9 @@ import { invoke } from "@tauri-apps/api/core"
 import { save } from "@tauri-apps/plugin-dialog"
 import { assessPrice, defaultNetOdds, type PriceAnchors } from "./stock-value-engine"
 import type { MarketScope } from "./stock-market-screen"
+import { ClosingOdds, OddsAmount, useClosingOdds } from "./stock-odds"
+import { StructureFilterPanel, structureDefaults, steadyDefaults, type StructureFilter, type StructureFocus } from "./stock-structure"
+import { QuickSelection } from "./stock-quick-selection"
 
 export type ValuationWindow = { percentile?: number | null; median?: number | null; count: number; complete: boolean; first?: string; last?: string }
 type Phase = { price: number; date: string; drawdown: number; low: number; days: number; stillLower: boolean; speed: number }
@@ -32,13 +35,15 @@ export type ScreenRow = {
   limits?: {multiple:number;price:number}[]
 }
 export type HotScan = { rows: ScreenRow[]; count: number; fetchedAt?: string; warnings?: string[] }
-type ScanScope = "watch"|"hot"|MarketScope
+export type ScanScope = "watch"|"hot"|MarketScope
 export type WatchScanResult = { symbols: string; rows: ScreenRow[] }
 type Strategy = "oversold" | "quality" | "dividend" | "panic"
 type Check = "drawdown" | "priceRank" | "valuation" | "ratio" | "earnings" | "risk" | "delisting" | "stability" | "period"
 export type ScreenSettings = { strategy: Strategy; window:120|250; drawdown:number; priceRank:number; peRank:number; pbRank:number
-  ratio:number; valuation:"both"|"either"|"context"; fixed:5|10|20|60; fixedDecline:number; enabled:Record<Check,boolean>; automatic:boolean }
+  ratio:number; valuation:"both"|"either"|"context"; fixed:5|10|20|60; fixedDecline:number; enabled:Record<Check,boolean>; automatic:boolean
+  structure?: StructureFilter; scope?:ScanScope }
 export type WatchItem = { symbol:string; name?:string; quality?:boolean; valuationBasis?:"pe"|"pb"
+  simpleHolding?:import("./stock-simple").SimpleHolding
   ticket?:{ until:string; target:number; risk:number; ceiling:number; downside?:number; cost?:number; minimum?:number; savedAt?:string } }
 export type PoolEntry = { kind:string; text:string; time:string }
 export type Ledger = Record<string,{ state:string; first?:string; plan?:string; entries:PoolEntry[] }>
@@ -65,7 +70,8 @@ export function writeLocal(name:string,value:unknown) {
   try { localStorage.setItem(name,JSON.stringify(value)) } catch { /* retained in this window */ }
 }
 export const screenSettings = () => {
-  const stored = readLocal(keys.settings,defaults)
+  const stored = readLocal<ScreenSettings|null>(keys.settings,null) ??
+    readLocal<ScreenSettings>("stock-screen-v2-default",{...defaults,structure:steadyDefaults})
   return {...defaults,...stored,ratio:real(stored.ratio) && stored.ratio > 0 ? stored.ratio : defaultNetOdds,
     enabled:{...defaults.enabled,...stored.enabled}}
 }
@@ -160,20 +166,36 @@ function hotSources(row: ScreenRow) {
   ]
 }
 
-export function StockScreen({ rows, watchScan, hotScan, settings, setSettings, watch, updateWatch, openStock, onScan, onScanHot, busy, ledger, pool, marketPanel, marketBusy, onMarketFilter, onEnterMarket }: {
+export type StockScreenProps = {
   rows:ScreenRow[]; settings:ScreenSettings; setSettings:(value:ScreenSettings)=>void
   watchScan?:WatchScanResult
   hotScan:HotScan; onScanHot:()=>void
   watch:WatchItem[]; updateWatch:(items:WatchItem[])=>void
   openStock:(symbol:string,mode:"local"|"quick"|"deep")=>void
-  onScan:(symbols:string[],refresh:boolean,capture?:boolean)=>void; busy:boolean; ledger:Ledger; pool:boolean
-  marketPanel:(scope:MarketScope)=>ReactNode; marketBusy:boolean
-  onMarketFilter:(scope:MarketScope, minimum:number, refresh:boolean)=>void
+  onScan:(symbols:string[],refresh:boolean,capture?:boolean)=>void; scanBusy:boolean; stockBusy:boolean
+  scanScope:ScanScope; setScanScope:(scope:ScanScope)=>void; ledger:Ledger; pool:boolean
+  marketPanel:(scope:MarketScope,progressOnly?:boolean)=>ReactNode; marketBusy:boolean; pricesReady?:boolean
+  onMarketFilter:(scope:MarketScope, minimum:number, refresh:boolean,archive?:boolean)=>void
   onEnterMarket:(scope:MarketScope, minimum:number)=>void
-}) {
+  structureRefresh:string; openStructure:(focus:StructureFocus)=>void
+}
+
+export function StockScreen(props:StockScreenProps) {
+  const [advanced,setAdvanced]=useState(false)
+  if(props.pool)return <AdvancedScreen {...props}/>
+  if(!advanced)return <QuickSelection {...props} onAdvanced={()=>setAdvanced(true)}/>
+  return <>
+    <div className="sr-actions"><button type="button" className="sr-button" onClick={()=>setAdvanced(false)}>← 返回简洁选股</button>
+      <small>高级筛选单独保存条件，不影响简洁选股。</small></div>
+    <AdvancedScreen {...props}/>
+  </>
+}
+
+function AdvancedScreen({ rows, watchScan, hotScan, settings, setSettings, watch, updateWatch, openStock, onScan, onScanHot,
+  scanBusy, stockBusy, scanScope, setScanScope, ledger, pool, marketPanel, marketBusy, onMarketFilter, onEnterMarket,
+  structureRefresh, openStructure }:StockScreenProps) {
   const [search,setSearch]=useState("")
   const [imported,setImported]=useState("")
-  const [scanScope,setScope]=useState<ScanScope>(!pool && hotScan.fetchedAt ? "hot" : "watch")
   const scope=pool ? "watch" : scanScope
   const [view,setView]=useState("全部")
   const [sort,setSort]=useState({field:"net",descending:true})
@@ -184,19 +206,43 @@ export function StockScreen({ rows, watchScan, hotScan, settings, setSettings, w
   const known=new Map(rows.map(row=>[row.code,row]))
   const hot = scope === "hot"
   const broad = scope==="market" || scope==="decline"
+  const structure = {...structureDefaults,...settings.structure}
+  const smart = !pool && (structure.level !== "any" || !!structure.oddsMode)
+  const [refreshQuery,setRefreshQuery]=useState(0)
+  const fixed=structure.oddsMode==="fixed" || structure.oddsMode==="both"
+  const threshold=structure.oddsMode ? structure.minimum??settings.ratio : settings.ratio
+  const hasMinimum=!structure.oddsMode || fixed
   const scopeSymbols=watch.map(item=>item.symbol)
   const available = broad ? [] : hot ? hotScan.rows : !pool && watchScan && watchScan.symbols===scopeSymbols.join("\n")
     ? watchScan.rows : rows.filter(row=>watchMap.has(row.code) || watchMap.has(row.name) ||
       scopeSymbols.some(symbol=>symbol.split(".")[0]===row.code))
+  const byName=new Map(available.map(row=>[row.name,row.code]))
+  const watchCode=(symbol:string)=>byName.get(symbol) ?? symbol.split(".")[0]
+  const closing=useClosingOdds(smart?[]:[...new Set([...available.map(row=>row.code),
+    ...scopeSymbols.map(watchCode).filter(code=>/^\d{6}$/.test(code))])],structureRefresh)
   const entries=available.map(row=>({row,review:watchPrice(row,settings,pool ? watchMap.get(row.code) : undefined)}))
   const importedTokens=parseSymbols(imported)
   const patch=(change:Partial<ScreenSettings>)=>setSettings({...settings,...change})
+  const restore=(saved:ScreenSettings)=>{
+    if(saved.scope)setScanScope(saved.scope)
+    setSettings(saved)
+  }
+  const saveTemplate=()=>{
+    const name=presetName.trim()
+    if(!name)return
+    if(Object.hasOwn(templates,name)){setNotice("已有同名方案，请换个名称保存，原方案已保留。");return}
+    const next={...templates,[name]:{...settings,scope}}
+    setTemplates(next);writeLocal("stock-screen-v2-templates",next);setNotice("已保存当前筛选模板。")
+  }
   const add=(symbol:string,name?:string)=>{
-    if (!symbol.trim() || watch.some(item=>item.symbol===symbol.trim())) return
-    updateWatch([...watch,{symbol:symbol.trim(),name}])
+    const code = symbol.trim()
+    if (!code) return
+    if (watchMap.has(code)) {setNotice(`${name || code} 已在自选中。`);return}
+    updateWatch([...watch,{symbol:code,name}])
+    setNotice(`已加入自选 · ${name || code}`)
   }
   const sorting=({row,review}:typeof entries[number],field:string) => ({
-    code:row.code, price:row.price, gap:review.gap, ceiling:review.ceiling, net:review.net,
+    code:row.code, price:row.price, gap:review.gap, ceiling:review.ceiling, net:review.net, rank:closing?.value?.rows[row.code]?.rank,
   })[field]
   const selected=entries.filter(({review})=>pool ? view==="全部" || review.state===view
     : real(review.net) && review.net > settings.ratio+1e-9 &&
@@ -222,44 +268,74 @@ export function StockScreen({ rows, watchScan, hotScan, settings, setSettings, w
     {!pool && <form className="sr-actions" onSubmit={event=>{
       event.preventDefault()
       const input=event.currentTarget.elements.namedItem("minimum")
-      const minimum=input instanceof HTMLInputElement ? input.valueAsNumber : NaN
+      const minimum=hasMinimum && input instanceof HTMLInputElement ? input.valueAsNumber : threshold
       if (!real(minimum) || minimum<=0) {setNotice("请输入大于 0 的净值博率门槛。");return}
       const button=(event.nativeEvent as SubmitEvent).submitter
       const refresh=button instanceof HTMLButtonElement && button.value==="update"
       setNotice("")
+      if (structure.oddsMode) {
+        if (fixed && minimum!==threshold) patch({structure:{...structure,minimum}})
+        setRefreshQuery(v=>v+1)
+        if(refresh) onMarketFilter(scope==="decline"?"decline":"market",settings.ratio,true)
+        return
+      }
       if (minimum!==settings.ratio) patch({ratio:minimum})
       setSort({field:"net",descending:true})
-      if (broad) onMarketFilter(scope,minimum,refresh)
+      if (smart) setRefreshQuery(v=>v+1)
+      if (broad) {
+        if (!smart || refresh) onMarketFilter(scope,minimum,refresh)
+      }
+      else if (smart) {if(refresh) onMarketFilter("market",minimum,true);return}
       else if (hot) onScanHot()
       else onScan(scopeSymbols,refresh,true)
     }}>
-      <label className="sr-select">净值博率大于
-        <input key={settings.ratio} name="minimum" className="sr-field sr-net-threshold" aria-label="净值博率大于"
-          type="number" min="0" step="any" required defaultValue={settings.ratio} /> 倍
-      </label>
+      {hasMinimum && <label className="sr-select">{fixed?"收盘净值博率至少":"净值博率大于"}
+        <input key={threshold} name="minimum" className="sr-field sr-net-threshold" aria-label={fixed?"收盘净值博率至少":"净值博率大于"}
+          type="number" min="0" step="any" required defaultValue={threshold}
+          onBlur={event=>{const value=event.currentTarget.valueAsNumber
+            if (smart && !structure.oddsMode && Number.isFinite(value) && value>0 && value!==threshold) patch({ratio:value})
+            else if (fixed && Number.isFinite(value) && value>0 && value!==threshold) patch({structure:{...structure,minimum:value}})
+            else if(fixed && !(value>0))event.currentTarget.value=String(threshold)
+          }}/> 倍
+      </label>}
       <label className="sr-select">筛选范围
-        <select className="sr-field" value={scope} disabled={busy} onChange={e=>{
+        <select className="sr-field" value={scope} onChange={e=>{
           const next=e.target.value as ScanScope
-          setScope(next)
+          setScanScope(next)
           setNotice("")
-          if (next==="market" || next==="decline") onEnterMarket(next,settings.ratio)
+          if (!smart && (next==="market" || next==="decline")) onEnterMarket(next,settings.ratio)
         }}>
           <option value="watch">自选股</option><option value="hot">热门股</option>
           <option value="decline">最近 10 个交易日下跌超过 30%</option><option value="market">全市场股票</option>
         </select>
       </label>
-      <button type="submit" className="sr-primary" disabled={broad ? marketBusy : busy || scope==="watch" && (!scopeSymbols.length || scopeSymbols.length>240)}>按值博率筛选</button>
-      {broad && <button type="submit" className="sr-button" value="update" disabled={marketBusy}>更新行情并筛选</button>}
+      <button type="submit" className="sr-primary" disabled={!smart && (broad ? marketBusy : scanBusy || scope==="watch" && (!scopeSymbols.length || scopeSymbols.length>240))}>{smart?"按当前条件筛选":"按值博率筛选"}</button>
+      {smart && hot && <button type="button" className="sr-button" disabled={scanBusy} onClick={onScanHot}>更新热门股股票池</button>}
+      {smart && !structure.oddsMode && !structure.combine && <button type="button" className="sr-button" onClick={()=>patch({structure:{...structure,combine:true}})}>同时筛净值博率</button>}
+      {(broad || smart) && <button type="submit" className="sr-button" value="update" disabled={marketBusy}>更新行情并筛选</button>}
+      {smart && structure.period==="day" && <button type="button" className="sr-button" disabled={marketBusy}
+        onClick={()=>onMarketFilter(scope==="decline"?"decline":"market",settings.ratio,false,true)}>补齐全市场历史日线</button>}
     </form>}
+    {smart && marketBusy && marketPanel(scope==="decline"?"decline":"market")}
+    {!pool && <StructureFilterPanel filter={structure} setFilter={value=>patch({structure:value})}
+      scope={scope} symbols={hot ? hotScan.rows.map(row=>row.code) : scope==="watch" ? scopeSymbols : []}
+      minimum={threshold} drawdown={settings.drawdown/100} drawdownWindow={settings.window} refreshKey={structureRefresh}
+      refreshQuery={refreshQuery} stockBusy={stockBusy} onWatch={add}
+      busy={marketBusy} scanBusy={scanBusy} onWindow={window=>patch({window})} onEnrich={codes=>onScan(codes,true)}
+      openStock={openStructure} onMissingDaily={()=>{if(!marketBusy)onMarketFilter(scope==="decline"?"decline":"market",settings.ratio,true)}}
+      onOddsOnly={()=>{patch({structure:structureDefaults,ratio:threshold}); if(broad)onMarketFilter(scope,threshold,false)}} />}
+    {!pool && <div className="sr-actions">
+      <button type="button" className="sr-button" onClick={()=>{writeLocal("stock-screen-v2-default",{...settings,scope});setNotice("已存为默认方案，继续保留最近一次手工条件。")}}>设为默认方案</button>
+      <button type="button" className="sr-button" onClick={()=>restore(readLocal<ScreenSettings>("stock-screen-v2-default",{...defaults,structure:steadyDefaults}))}>加载默认方案</button>
+    </div>}
     {notice && <p role="status" className="sr-meta">{notice}</p>}
-    {broad ? marketPanel(scope) : <>
     <div className="sr-actions">
       <input className="sr-field" aria-label="输入股票代码或名称" placeholder="股票代码或简称" value={search} onChange={e=>setSearch(e.target.value)}
-        onKeyDown={e=>{if(e.key==="Enter"&&!busy&&search.trim())openStock(search.trim(),"local")}}/>
-      <button className="sr-button" disabled={busy||!search.trim()} onClick={()=>openStock(search.trim(),"local")}>极速分析个股</button>
+        onKeyDown={e=>{if(e.key==="Enter"&&!stockBusy&&search.trim())openStock(search.trim(),"local")}}/>
+      <button className="sr-button" disabled={stockBusy||!search.trim()} onClick={()=>openStock(search.trim(),"local")}>极速分析个股</button>
       <button className="sr-button" disabled={!search.trim()} onClick={()=>{add(search);setSearch("")}}>加入自选</button>
     </div>
-    {!hot && !pool && <details><summary>导入股票到自选</summary><div className="sr-screen-import">
+    {!pool && <details><summary>导入股票到自选</summary><div className="sr-screen-import">
       <textarea className="sr-field" aria-label="股票列表" placeholder="粘贴代码或简称，以换行、空格或逗号分隔" value={imported} onChange={e=>setImported(e.target.value)} />
       <label>导入 UTF-8 CSV / TXT <input type="file" accept=".csv,.txt" onChange={async e=>{
         const file=e.target.files?.[0]
@@ -278,6 +354,16 @@ export function StockScreen({ rows, watchScan, hotScan, settings, setSettings, w
         updateWatch([...watch,...extra]);setImported("");setNotice(`已加入自选 ${extra.length} 项。`)
       }}>加入自选</button>
     </div></details>}
+    {smart ? <details><summary>筛选方案与行情更新</summary>
+      <div className="sr-actions">
+        <input className="sr-field" placeholder="自定义策略名称" aria-label="自定义策略名称" maxLength={30} value={presetName} onChange={e=>setPresetName(e.target.value)} />
+        <button type="button" className="sr-button" disabled={!presetName.trim()} onClick={saveTemplate}>保存模板</button>
+        {Object.keys(templates).length>0&&<select className="sr-field" aria-label="加载自定义策略" value="" onChange={e=>{
+          const value=templates[e.target.value];if(value)restore(value)
+        }}><option value="">加载自定义模板</option>{Object.keys(templates).map(name=><option key={name}>{name}</option>)}</select>}
+        {hot && <button className="sr-button" type="button" disabled={scanBusy} onClick={onScanHot}>更新热门股股票池</button>}
+      </div>
+    </details> : broad ? marketPanel(scope) : <>
     {!hot && <details><summary>补充估值与风险核查条件</summary>
       <div className="sr-actions">
         <label className="sr-select">核查方式 <select className="sr-field" value={settings.strategy} onChange={e=>{
@@ -310,20 +396,16 @@ export function StockScreen({ rows, watchScan, hotScan, settings, setSettings, w
       <div className="sr-actions">
         <input className="sr-field" aria-label="自定义策略名称" placeholder="自定义策略名称" maxLength={30}
           value={presetName} onChange={e=>setPresetName(e.target.value)} />
-        <button className="sr-button" disabled={!presetName.trim()} onClick={()=>{
-          const name=presetName.trim()
-          const next={...templates,[name]:settings}
-          setTemplates(next);writeLocal("stock-screen-v2-templates",next);setNotice("已保存当前筛选模板。")
-        }}>保存模板</button>
+        <button className="sr-button" disabled={!presetName.trim()} onClick={saveTemplate}>保存模板</button>
         {Object.keys(templates).length>0&&<select className="sr-field" aria-label="加载自定义策略" value="" onChange={e=>{
           const chosen=templates[e.target.value]
-          if(chosen)setSettings(chosen)
+          if(chosen)restore(chosen)
         }}><option value="">加载自定义模板</option>{Object.keys(templates).map(name=><option key={name}>{name}</option>)}</select>}
       </div>
       <p className="sr-meta">这些条件用于个股补充核查。列表先按扣费后的价格纪律判断。</p>
     </details>}
     <div className="sr-actions">
-      {pool && <button className="sr-primary" disabled={busy||!scopeSymbols.length||scopeSymbols.length>240} onClick={()=>onScan(scopeSymbols,true)}>刷新观察池行情</button>}
+      {pool && <button className="sr-primary" disabled={scanBusy||!scopeSymbols.length||scopeSymbols.length>240} onClick={()=>onScan(scopeSymbols,true)}>刷新观察池行情</button>}
       <button className="sr-button" disabled={!selected.length} onClick={()=>void exportExcel()}>导出 Excel</button>
       {pool && <label>查看 <select className="sr-field" value={view} onChange={e=>setView(e.target.value)}>
         {["全部",...watchStates]
@@ -339,33 +421,35 @@ export function StockScreen({ rows, watchScan, hotScan, settings, setSettings, w
     </> : <p className="sr-meta">按涨跌各 50% 推算达标价。{pool?"已保存方案按锁定价位判断。":`显示净值博率高于 ${settings.ratio} 倍的自选股。`}
       {" · "}高于上限 {entries.filter(x=>x.review.state==="价高继续等").length} 只 · 价格达标待复核 {entries.filter(x=>x.review.state==="价格达标待复核").length} 只</p>}
     <div className="sr-value-table"><table>
-      <thead><tr>{[["code","股票"],["price","参考价"],["ceiling","买入上限"],["gap","参考价减上限"],["net","净值博率"]].map(([field,label])=><th key={field}>
-          <button onClick={()=>setSort({field,descending:sort.field===field?!sort.descending:field!=="code"})}>{label}
+      <thead><tr>{[["code","股票"],["price","参考价"],["ceiling","买入上限"],["gap","参考价减上限"],["net","净值博率"],["rank","收盘排名"]].map(([field,label])=><th key={field}>
+          <button onClick={()=>setSort({field,descending:sort.field===field?!sort.descending:field!=="code"&&field!=="rank"})}>{label}
             {sort.field===field && (sort.descending?" ↓":" ↑")}</button></th>)}<th>当前纪律</th><th>操作</th></tr></thead>
       <tbody>{selected.map(({row,review})=><tr key={row.code}
         className={hot && row.hotRank != null && (row.hotBoards?.length || row.fallingBoards?.length) ? "sr-hot-overlap" : undefined}>
         <th scope="row">{row.name} <small>{row.code}</small>
           {hot && <small className="sr-hot-sources">{hotSources(row).join(" / ")}</small>}</th>
         <td>{yuan(row.price)}</td><td>{yuan(review.ceiling)}</td><td>{real(review.gap) ? `${review.gap>0?"+":""}${f(review.gap)} 元` : "—"}</td>
-        <td>{real(review.net) ? `${f(review.net)} 倍` : "—"}</td>
+        <td><OddsAmount value={review.net}/></td>
+        <td>{closing?.error || <ClosingOdds basis={closing?.value} row={closing?.value?.rows[row.code]}/>}</td>
         <td title={row.riskReason}>{review.state}
           {row.risk!=="clear" && review.state!=="风险暂停" && review.state!=="风险待核查" && <small> · 风险待核</small>}
           {row.cached&&<small> 缓存</small>}{row.stale&&<small> 待刷新</small>}</td>
         <td><div className="sr-screen-links">
-          <button disabled={busy} onClick={()=>openStock(row.code,"local")}>个股</button>
-          <button disabled={busy} onClick={()=>openStock(row.code,"quick")}>AI</button>
-          <button disabled={busy} onClick={()=>openStock(row.code,"deep")}>专家</button>
+          <button disabled={stockBusy} onClick={()=>openStock(row.code,"local")}>个股</button>
+          <button disabled={stockBusy} onClick={()=>openStock(row.code,"quick")}>AI</button>
+          <button disabled={stockBusy} onClick={()=>openStock(row.code,"deep")}>专家</button>
           {!watchMap.has(row.code)&&<button onClick={()=>add(row.code,row.name)}>自选</button>}
         </div></td>
       </tr>)}</tbody></table></div>
     {!hot && !selected.length && <p className="sr-meta">{scopeSymbols.length
       ? available.length ? "本轮自选股没有符合当前显示条件的结果。" : "可以开始筛选或刷新自选行情。"
       : "加入自选或导入列表后开始扫描。"}</p>}
-    {hot && !busy && hotScan.count > 0 && available.length === hotScan.count && !selected.length &&
+    {hot && !scanBusy && hotScan.count > 0 && available.length === hotScan.count && !selected.length &&
       <p className="sr-meta">这次没有找到满足净值博率和价位纪律的热门候选，可以继续等。</p>}
     <details open={pool || undefined}><summary>自选与优质企业池 · {watch.length} 只</summary>
       <div className="sr-actions">{watch.map((item,index)=><span key={item.symbol} className="sr-screen-watch">
-        <button disabled={busy} onClick={()=>openStock(item.symbol,"local")}>{item.name||known.get(item.symbol)?.name||item.symbol}</button>
+        <button disabled={stockBusy} onClick={()=>openStock(item.symbol,"local")}>{item.name||known.get(item.symbol)?.name||item.symbol}</button>
+        <ClosingOdds basis={closing?.value} row={closing?.value?.rows[watchCode(item.symbol)]}/>
         {item.ticket && <small>锁定上限 {yuan(item.ticket.ceiling)} · 复核截止 {item.ticket.until}</small>}
         <label><input type="checkbox" checked={!!item.quality} onChange={e=>updateWatch(watch.map((x,i)=>i===index?{...x,quality:e.target.checked}:x))}/> 优质</label>
         {settings.valuation==="context"&&<select aria-label={`${item.symbol} 估值口径`} value={item.valuationBasis||""}
@@ -386,29 +470,20 @@ export function StockScreen({ rows, watchScan, hotScan, settings, setSettings, w
 
 export function ScreenDetails({row,settings}:{row:ScreenRow;settings:ScreenSettings}) {
   const phase=phaseFor(row,settings)
-  const state=screenResult(row,settings)
   const val=row.valuation
-  const price=row.price
   const pe=val.windows?.pe5, pb=val.windows?.pb5
   const repaired=row.repair || {}
   const events=row.events
   const notice=row.notices
   return <details className="sr-panel sr-screen sr-price-evidence">
-    <summary>估值、历史价格与公告依据</summary>
-    <div className="sr-heading"><h3>{riskLabel[row.risk]}</h3>
-      <span>{row.cached ? "历史缓存 · " : ""}{row.time || "行情时间未核实"}</span></div>
-    <dl className="sr-value-metrics">
-      {[["参考股价",f(price)],["阶段回撤",pct(phase?.drawdown)],["近 3 年股价分位",pct(row.priceRank)],
-        ["PE（TTM）",f(val.pe)],["PB",f(val.pb)],["近 5 年 PE 分位",pct(pe?.percentile)],["近 5 年 PB 分位",pct(pb?.percentile)]]
-        .map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
-    </dl>
-    <p className="sr-meta">{row.riskReason} · {state.gaps.length ? `待核查 ${state.gaps.join("、")}` : ""}
-      {state.rejects.length ? ` · 未达阈值 ${state.rejects.join("、")}` : ""}{row.stale&&" · 行情待刷新"}</p>
-    <details><summary>下跌结构、估值修复和左右侧条件</summary>
-      <p>阶段高点 {f(phase?.price)}（{phase?.date||"—"}） · 阶段低点 {f(phase?.low)} · 距高点 {phase?.days??"—"} 个交易日 ·
-        连跌 {row.drawdowns.downDays??"—"} 日 · 近 20 日下跌比例 {pct(row.drawdowns.declineShare)}。</p>
-      <p>5 / 10 / 20 / 60 日累计跌幅 {([5,10,20,60] as const).map(x=>pct(row.drawdowns[`decline${x}`])).join(" / ")}。
-        {phase?.stillLower ? "近段仍在创新低。" : ""} 日均回撤约 {pct(phase?.speed)}。</p>
+    <summary>查依据（估值、公告、历史走势）</summary>
+    <details><summary>估值比过去低多少</summary>
+      <dl className="sr-value-metrics">
+        {[["市盈率（近四季）",f(val.pe)],["市净率",f(val.pb)],["近 5 年市盈率分位",pct(pe?.percentile)],
+          ["近 5 年市净率分位",pct(pb?.percentile)]]
+          .map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+      </dl>
+      <p>分位越低，估值越靠近自己的历史低位。公司盈利和资产质量发生变化时，过去的估值中位数也要重新看。</p>
       <p>当前 PE、PB 来自{val.quoteSource||val.source||"待核对数据"}，估值日报日期 {val.date||"—"}。
         5 年 PE、PB 有效样本 {pe?.count??0}、{pb?.count??0}，中位数 {f(pe?.median)}、{f(pb?.median)}。</p>
       <div className="sr-value-table"><table><thead><tr><th>期间</th><th>PE 分位 / 样本</th><th>PB 分位 / 样本</th><th>PS 分位 / 样本</th></tr></thead>
@@ -416,20 +491,26 @@ export function ScreenDetails({row,settings}:{row:ScreenRow;settings:ScreenSetti
           const w=val.windows?.[metric+y]
           return <td key={metric}>{pct(w?.percentile)} / {w?.count??0}{w?.complete?"":" · 不足期"}</td>
         })}</tr>)}</tbody></table></div>
-      <p>PE 估值修复参考 {f(repaired.pe?.target)}，安全边际 {pct(repaired.pe?.margin)}。
-        PB 估值修复参考 {f(repaired.pb?.target)}，安全边际 {pct(repaired.pb?.margin)}。按快照价格与同日倍数推导每股值，历史中位数仅作参考。</p>
+      {(repaired.pe || repaired.pb) && <p>假设估值回到历史中位数，按快照的每股盈利测算 {yuan(repaired.pe?.target)}，
+        按每股净资产测算 {yuan(repaired.pb?.target)}。这两项用来比较估值情景。</p>}
       {repaired.pe&&repaired.pb&&Math.abs(repaired.pe.target-repaired.pb.target)/Math.min(repaired.pe.target,repaired.pb.target)>.25&&
         <p className="sr-value-warn">PE 与 PB 参考价分歧超过 25%，请分别核查盈利周期和资产质量。</p>}
-      <p>{row.recovery?.map(item=>`修复 ${pct(item.share)} 至 ${f(item.price)} 元（距参考价 ${pct(item.upside)}）`).join(" · ")}</p>
-      <p>左侧观察需核对公告与基本面。右侧等待低点抬高或压力突破，按新价格重算赔率。{row.technical.stabilizing?"日线出现初步企稳线索。":"暂未确认企稳。"}</p>
     </details>
-    <details><summary>近 30 / 90 / 180 日公告核查</summary>
+    <details><summary>公告与盈利风险</summary>
+      <p><strong>{riskLabel[row.risk]}</strong>{row.riskReason && `。${row.riskReason}。`}</p>
       <p>来源 {notice?.source || "暂无"} · {notice?.from||"—"} 至 {notice?.to||"—"} ·
         已核对标题 {notice?.counts?.["30"]??0} / {notice?.counts?.["90"]??0} / {notice?.counts?.["180"]??0}。
         {notice?.complete?"覆盖本次来源返回的该标的目录。":notice?.issue||"覆盖不足。"}正文内容、市场传闻及最新进展需另外核实。</p>
       <ul className="sr-screen-events">{(notice?.findings||[]).map(item=><li key={item.link}>{item.date} ·
         {/^(https:\/\/data\.eastmoney\.com\/notices\/detail\/)[0-9]{6}\/[A-Za-z0-9_-]+\.html$/.test(item.link)
           ? <a href={item.link} target="_blank" rel="noreferrer">{item.title}</a> : item.title}</li>)}</ul>
+    </details>
+    <details><summary>历史股价与回撤</summary>
+      <p>近 3 年股价分位 {pct(row.priceRank)}{!row.priceRankComplete && "（样本不足 3 年）"}。
+        阶段高点 {yuan(phase?.price)}，低点 {yuan(phase?.low)}，从高点回撤 {pct(phase?.drawdown)}。</p>
+      <p>近 5 / 10 / 20 / 60 日跌幅 {([5,10,20,60] as const).map(x=>pct(row.drawdowns[`decline${x}`])).join(" / ")}。
+        {row.technical.stabilizing ? "日线有初步企稳迹象。" : "暂未确认企稳。"}</p>
+      {!!row.recovery?.length && <p>{row.recovery.map(item=>`收复跌幅的 ${pct(item.share)} 对应 ${yuan(item.price)}`).join(" · ")}</p>}
     </details>
     {events&&<details><summary>历史超跌修复 · {events.events} 次独立事件</summary>
       <p>{events.first||"—"} 至 {events.last||"—"} · 近 {events.window} 日回撤阈值 {pct(events.threshold)}。

@@ -11,10 +11,14 @@ from pathlib import Path
 import re
 import time
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 DAILY_SOURCE = "a-stock-data · 腾讯财经前复权日 K"
 PLAN_KEYS = ("conservative", "base", "optimistic")
 PRICES = ("entry", "target", "target2", "downside", "stop")
+HISTORY_VERSION = 2
+OHLC = ("open", "high", "low", "close")
+PRICE_EPSILON = 1e-8
 
 
 def sina_public_text(url):
@@ -36,26 +40,52 @@ def adjustment_factors(symbol):
         raise ValueError("新浪复权因子证券不符")
     data, _ = json.JSONDecoder().raw_decode(text, text.index("{"))
     ordered = sorted((date.fromisoformat(item["d"]).isoformat(), float(item["f"])) for item in data["data"])
-    if not ordered or any(not math.isfinite(factor) or factor <= 0 for _, factor in ordered):
+    if not ordered or len({day for day, _ in ordered}) != len(ordered) or any(not math.isfinite(factor) or factor <= 0 for _, factor in ordered):
         raise ValueError("新浪复权因子不可用")
     return ordered
 
 
-def collect_full_history(source, symbol, observed, raw, to_bars):
+def full_history_path(symbol):
+    return Path("cache") / "value-history-full" / f"{symbol}.json"
+
+
+def read_full_history(symbol):
+    try:
+        previous = json.loads(full_history_path(symbol).read_text(encoding="utf-8"))
+        if (previous.get("version") == HISTORY_VERSION and previous.get("fullCoverage") is True and previous.get("bars")
+                and previous["bars"][0]["time"] == previous["listed"] and previous["bars"][-1]["time"] == previous["through"]
+                and previous["position"]["samples"] == len(previous["bars"])):
+            return previous
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def close_position(bars):
+    current = bars[-1]["close"]
+    equal = sum(abs(bar["close"] - current) < PRICE_EPSILON for bar in bars)
+    below = sum(bar["close"] < current and abs(bar["close"] - current) >= PRICE_EPSILON for bar in bars)
+    return {"price":current,"from":bars[0]["time"],"through":bars[-1]["time"],"samples":len(bars),
+            "below":below,"equal":equal,"percentile":(below + equal / 2) / len(bars)}
+
+
+def matches_ohlc(left, right):
+    return all(abs(left[key] - right[key]) < PRICE_EPSILON for key in OHLC)
+
+
+def collect_full_history(source, symbol, observed, raw, to_bars, workers=6, force=False):
     if not raw or not re.fullmatch(r"(?:sh|sz)[0-9]{6}", symbol):
         return None
     latest = raw[-1]
     end = date.fromisoformat(latest["time"][:10])
-    cache = Path("cache") / "value-history-full" / f"{symbol}.json"
-    previous = None
-    try:
-        previous = json.loads(cache.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        pass
-    if (isinstance(previous, dict) and previous.get("fullCoverage") and previous.get("checkedDay") == observed.date().isoformat()
+    cache = full_history_path(symbol)
+    previous = read_full_history(symbol)
+    if (not force and previous and previous.get("checkedDay") == observed.date().isoformat()
             and previous.get("through") == end.isoformat()
-            and abs(previous["bars"][-1]["close"] - latest["close"]) <= .01000001):
+            and matches_ohlc(previous["bars"][-1], latest)):
         return previous
+    if previous and previous["through"] > end.isoformat():
+        return None
 
     upstream = source._v39_http
     deadline = time.monotonic() + 38
@@ -74,13 +104,17 @@ def collect_full_history(source, symbol, observed, raw, to_bars):
             if "在所给区间内 0 根" in str(err):
                 return []
             raise
-        return to_bars(frame, "date", limit=640)
+        bars = to_bars(frame, "date", limit=640)
+        dates = [row["time"] for row in bars]
+        if (len(bars) != len(frame) or dates != sorted(set(dates)) or dates[0] < start.isoformat() or dates[-1] > stop.isoformat()):
+            raise ValueError("日线分段存在无效、重复或越界记录")
+        return bars
 
     source._v39_http = bounded
     try:
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             factors_job = pool.submit(adjustment_factors, symbol)
-            listed = date.fromisoformat(previous["listed"]) if isinstance(previous, dict) and previous.get("fullCoverage") else listing_date(symbol)
+            listed = date.fromisoformat(previous["listed"]) if previous else listing_date(symbol)
             if not date(1990, 1, 1) <= listed <= end:
                 return None
             factors = factors_job.result()
@@ -89,33 +123,47 @@ def collect_full_history(source, symbol, observed, raw, to_bars):
             if base_index < 0 or factor_days[0] > listed.isoformat():
                 return None
             base = factors[base_index][1]
-            old_end = date.fromisoformat(previous["through"]) if isinstance(previous, dict) and previous.get("fullCoverage") else None
-            unchanged_factors = previous and previous.get("factors") == [list(item) for item in factors]
-            keep_previous = unchanged_factors and previous.get("basisFactor") == base and old_end is not None and (end - old_end).days in range(0, 30)
-            start = old_end + timedelta(days=1) if keep_previous else listed
+            old_end = date.fromisoformat(previous["through"]) if previous else None
+            old_factors = [list(item) for item in factors if old_end and item[0] <= old_end.isoformat()]
+            keep_previous = bool(previous and previous.get("basisFactor") == base and old_factors ==
+                                 [item for item in previous["factors"] if item[0] <= old_end.isoformat()])
+            fetch_from = max(listed, old_end-timedelta(days=14)) if keep_previous else listed
+            start = fetch_from
             jobs = []
             while start <= end:
                 stop = min(end, start + timedelta(days=699))
                 jobs.append(pool.submit(load, start, stop))
                 start = stop + timedelta(days=1)
             rows = [bar for job in jobs for bar in job.result()]
-        if rows and (rows[-1]["time"] != end.isoformat() or abs(rows[-1]["close"] - latest["close"]) > .01000001):
+        by_day = {bar["time"]:bar for bar in rows}
+        incoming_dates = list(by_day)
+        expected = {bar["time"]:bar for bar in raw if fetch_from.isoformat() <= bar["time"] <= end.isoformat()}
+        if (not rows or len(rows) != len(by_day) or incoming_dates != sorted(incoming_dates)
+                or rows[-1]["time"] != end.isoformat() or not all(day in by_day and matches_ohlc(by_day[day], bar) for day, bar in expected.items())):
+            return None
+        if keep_previous and any(bar["time"] not in by_day for bar in previous["bars"] if bar["time"] >= fetch_from.isoformat()):
             return None
         for row in rows:
             index = bisect_right(factor_days, row["time"]) - 1
             scale = base / factors[index][1]
-            for key in ("open", "high", "low", "close"):
-                row[key] = round(row[key] * scale, 4)
-        bars = [*previous["bars"], *rows] if keep_previous else rows
-        if not bars or bars[-1]["time"] != end.isoformat() or abs(bars[-1]["close"] - latest["close"]) > .01000001:
+            for key in OHLC:
+                row[key] *= scale
+        prefix = [bar for bar in previous["bars"] if bar["time"] < fetch_from.isoformat()] if keep_previous else []
+        bars = prefix + rows
+        if not matches_ohlc(bars[-1], latest):
             return None
         complete = bars[0]["time"] == listed.isoformat()
         history = {"bars":bars, "from":bars[0]["time"], "through":end.isoformat(), "listed":listed.isoformat(),
                    "source":"腾讯财经日 K · 新浪比例前复权因子", "adjustment":"前复权", "fullCoverage":complete,
+                   "version":HISTORY_VERSION,
                    "checkedDay":observed.date().isoformat(), "factors":factors, "basisFactor":base,
                    "basisChanged":bisect_right(factor_days, observed.date().isoformat()) - 1 != base_index,
                    "issue":None if complete else "日线起点与上市日未能对齐，上市以来分位暂不显示。"}
-        write_history(cache, history)
+        if complete:
+            history["position"] = close_position(bars)
+            saved = write_history(cache, history)
+            if force and not saved:
+                return None
         return history
     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
         return None
@@ -216,13 +264,19 @@ def collect_history(source, symbol, observed, raw, to_bars):
 
 
 def write_history(cache, history):
+    temporary = cache.with_name(f"{cache.name}.{uuid4().hex}.tmp")
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
-        temporary = cache.with_suffix(".tmp")
         temporary.write_text(json.dumps(history, ensure_ascii=False, allow_nan=False), encoding="utf-8")
         temporary.replace(cache)
+        return True
     except OSError:
-        pass
+        return False
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def completed_daily_bars(snapshot, observed):
@@ -231,7 +285,7 @@ def completed_daily_bars(snapshot, observed):
             if row["time"][:10] < today or (row["time"][:10] == today and observed.hour >= 15)]
 
 
-def quote_evidence(snapshot, cards, source, candles, period, observed, market_reference=None, full_history=False):
+def quote_evidence(snapshot, cards, source, candles, period, observed, market_reference=None, full_history=False, history_workers=6):
     raw = completed_daily_bars(snapshot, observed)
     daily = raw[-1] if raw else None
     intraday = period == "intraday"
@@ -260,13 +314,29 @@ def quote_evidence(snapshot, cards, source, candles, period, observed, market_re
         else:
             history, issue = None, "北交所前复权日线与不复权收盘价暂未对齐。"
     else:
-        history = collect_full_history(source, symbol, observed, raw, candles) if full_history else None
+        saved=read_full_history(symbol)
+        if (saved and daily and saved["through"]==daily["time"][:10] and matches_ohlc(saved["bars"][-1],daily)
+                and (saved.get("checkedDay")==observed.date().isoformat() or not live and not market_reference)):
+            history=saved
+        else:
+            history = collect_full_history(source, symbol, observed, raw, candles, history_workers) if full_history else None
         issue = None
         if history is None:
             history, issue = collect_history(source, symbol, observed, raw, candles)
             if full_history and history:
                 history = {**history, "issue":"上市以来日线或复权因子暂未核实，当前显示已取得的历史。"}
+    if not history and daily:
+        from stock_market_scan import cached_series
+        cached = cached_series(snapshot["code"],observed).get("day",{}).get("bars",[])
+        if cached and cached[-1]["time"]==daily["time"][:10] and matches_ohlc(cached[-1],daily):
+            history={"bars":cached,"from":cached[0]["time"],"through":cached[-1]["time"],
+                     "adjustment":"前复权","source":"本地收盘行情库 · 腾讯证券",
+                     "issue":"暂用与不复权收盘核对过的本地日线，不能代替上市以来分位。"}
+            issue=None
     evidence["history"], evidence["historyIssue"] = history, issue
+    verified = (history if history and history.get("position") else read_full_history(symbol)) if full_history else None
+    if verified and daily and verified.get("through")==daily["time"][:10] and matches_ohlc(verified["bars"][-1],daily):
+        evidence["closePosition"] = verified["position"]
     crossed_basis = history and history.get("basisChanged") and reference and reference["time"][:10] > history["through"]
     if crossed_basis:
         evidence["priceIssue"] = "最新行情跨越除权日，待当日收盘后更新历史价格基准。"

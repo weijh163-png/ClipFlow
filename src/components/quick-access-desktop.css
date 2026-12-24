@@ -13,6 +13,7 @@ html.quick-access-desktop, .quick-access-desktop body, .quick-access-desktop #ro
 .quick-desktop-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quick-desktop-row small { display: block; color: #5c6876; font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
 .quick-desktop-panel .quick-desktop-remove { color: #6a7580; width: 28px; padding: 4px; }
+.quick-desktop-panel .quick-access-recent-file { justify-content: flex-start; padding: 4px; }
 .quick-desktop-empty { margin: 48px 10px; text-align: center; color: #586a7c; line-height: 2; }
 .quick-desktop-panel footer { display: flex; align-items: center; border-top: 1px solid #d4dbe1; }
 .quick-desktop-panel footer span { font-size: 10px; color: #63707c; }

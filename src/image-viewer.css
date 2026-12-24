@@ -1,0 +1,60 @@
+:root { --ease:cubic-bezier(.18,.87,.26,1); color-scheme:normal }
+* { box-sizing:border-box }
+body { font:14px "Segoe UI","Microsoft YaHei UI",sans-serif; color:#f7faff; user-select:none; overflow:hidden }
+main,.stage,main::before,main::after { position:fixed; inset:0 }
+main { isolation:isolate }
+main::before,main::after { content:""; opacity:0; pointer-events:none; transition:opacity 200ms var(--ease); z-index:-1 }
+main::before {
+  background:radial-gradient(ellipse at 15% 15%,#719ce73d,transparent 56%),
+    radial-gradient(ellipse at 92% 76%,#41c5b22e,transparent 50%),#10192c61;
+}
+main::after { background:#0c1018 }
+main[data-mode="1"]::before,main[data-mode="2"]::after { opacity:1 }
+.stage { cursor:grab; touch-action:none }
+.stage:active { cursor:grabbing }
+img { position:absolute; top:0; left:0; pointer-events:none; visibility:hidden }
+img.loaded {
+  visibility:visible; box-shadow:0 0 0 1px #0a182426,0 3px 10px #060e1a38,0 18px 54px #040c1940;
+  animation:reveal 210ms var(--ease);
+}
+@keyframes reveal { from { opacity:.2; scale:.975 } }
+@keyframes arrive { from { opacity:0; translate:0 9px } }
+header,button,.glass { display:flex; align-items:center; gap:7px }
+.glass {
+  color:#f6f9ff; border:1px solid #ffffff30; background:#18212ff0;
+  backdrop-filter:blur(22px) saturate(125%); border-radius:16px;
+  box-shadow:0 2px 6px #06101f24,0 8px 24px #06122533,inset 0 1px #ffffff0f;
+}
+header { position:fixed; inset:14px 16px auto; pointer-events:none; animation:arrive 160ms var(--ease) }
+header>* { pointer-events:auto }
+.info { margin-right:auto; padding:0 14px; height:42px; font-size:13px; font-variant-numeric:tabular-nums }
+.info strong { font-weight:500 }
+.info svg { color:#a2daca }
+.modes { padding:4px; gap:2px; font-size:13px }
+button { color:inherit; font:inherit; background:none; border:0; padding:0 10px; height:36px; border-radius:11px; cursor:pointer; justify-content:center; transition:background-color 140ms,scale 150ms var(--ease),color 140ms }
+button:hover { background-color:#ffffff20 }
+button:active { scale:.94 }
+button:focus-visible { outline:2px solid #a4f5de; outline-offset:-2px }
+button[aria-pressed=true] { color:#e3fff8; background-color:#8ddfc835 }
+svg { width:18px; height:18px; flex:none }
+.swatch { width:14px; height:14px; border-radius:50%; border:1px solid #ffffff85; background:repeating-conic-gradient(#a2aab3 0 25%,white 0 50%) 50%/6px 6px }
+.modes button:nth-child(2) .swatch { background:linear-gradient(135deg,#9dbeff,#9cefcf) }
+.modes button:nth-child(3) .swatch { background:#070b13 }
+.close,.restore { width:44px; height:44px }
+.close:hover { background-color:#ba394c }
+.restore { position:fixed; top:14px; right:16px; opacity:0; transition:opacity 150ms }
+.restore:hover,.restore:focus-visible { opacity:1 }
+nav,aside { position:fixed; left:50%; transform:translateX(-50%); bottom:16px; white-space:nowrap; animation:arrive 210ms var(--ease) }
+nav { max-width:calc(100vw - 24px); overflow-x:auto; gap:3px!important; padding:6px }
+aside { bottom:78px; padding:10px 20px; white-space:normal; overflow-wrap:anywhere }
+output { min-width:55px; text-align:center; font-variant-numeric:tabular-nums; color:#a8f1db }
+i { width:1px; height:18px; background:#ffffff30; margin:0 4px; flex:none }
+@media (max-width:660px) {
+  nav span,.info { display:none }
+  .modes { margin-right:auto }
+  button { padding:0 7px }
+}
+@media (prefers-reduced-motion:reduce) {
+  *,*::before,*::after { animation:none!important; transition:none!important }
+  button:active { scale:none }
+}

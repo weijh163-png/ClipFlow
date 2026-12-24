@@ -1,0 +1,6 @@
+{
+  "identifier": "shot-line",
+  "description": "Desktop screenshot line and individual floating cards",
+  "windows": ["shot-line","shot-pin-*"],
+  "permissions": ["core:default","core:window:allow-start-dragging","core:window:allow-close","core:window:allow-set-size","core:window:allow-set-always-on-top","dialog:allow-save","fs:allow-write-file"]
+}

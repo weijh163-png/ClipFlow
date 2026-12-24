@@ -1,5 +1,6 @@
 export type Bar = { time: string; open: number; high: number; low: number; close: number; volume: number }
-export type ValueHistory = { bars: Bar[]; from: string; through: string; source: string; adjustment: string; issue?: string; listed?: string; fullCoverage?: boolean }
+export type ClosePosition = { price: number; from: string; through: string; samples: number; below: number; equal: number; percentile: number }
+export type ValueHistory = { bars: Bar[]; from: string; through: string; source: string; adjustment: string; issue?: string; listed?: string; fullCoverage?: boolean; position?: ClosePosition }
 export const horizons = {
   intraday: { label: "当日买卖点", days: 0 },
   ultra: { label: "超短线 1–3 个交易日", days: 3 },
@@ -27,6 +28,7 @@ export type ValuePlan = {
 }
 export type ValueData = {
   history?: ValueHistory; historyIssue?: string; price?: number; priceTime?: string; priceIssue?: string
+  closePosition?: ClosePosition
   sameBasis?: boolean; plans: Partial<Record<PlanKey, ValuePlan>>
   localPlans?: Partial<Record<PlanKey, ValuePlan>>
   fundamentals?: { asOf: string; source: string; fields: Record<string, number | string | null> }

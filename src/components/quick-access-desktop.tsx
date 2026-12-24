@@ -6,6 +6,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { FolderOpen, FileText, Grip, Plus, X, Trash2 } from 'lucide-react'
 import { useDesktopSettings, useQuickAccessItems, type QuickAccessItem } from '@/lib/quick-access'
 import { shortcutIcon, fitPanel, type Area } from '@/lib/quick-access-geometry'
+import { QuickAccessRecentFiles, RecentFilesToggle, type RecentQuickAccessFile } from './quick-access-recent-files'
 import './quick-access-desktop.css'
 
 const POSITION_KEY = 'app-quick-access-desktop-position'
@@ -16,6 +17,7 @@ export default function QuickAccessDesktop() {
   const [collapsed, setCollapsed] = useState(true)
   const [hovered, setHovered] = useState(false)
   const [error, setError] = useState('')
+  const [recentFolder, setRecentFolder] = useState<string | null>(null)
   const control = useRef({ reveal: () => {}, enter: () => {}, leave: () => {}, collapse: () => {} })
   const pointer = useRef({ x: 0, y: 0, dragged: false })
   const latest = useRef(settings)
@@ -55,6 +57,7 @@ export default function QuickAccessDesktop() {
       if (!panel || !area) return
       isCollapsed = true
       setCollapsed(true)
+      setRecentFolder(null)
       void apply(shortcutIcon(panel, area, scale))
     }
     const leave = () => {
@@ -122,12 +125,13 @@ export default function QuickAccessDesktop() {
 
   useEffect(() => { control.current.leave() }, [settings.autoHide])
 
-  const openItem = async (item: QuickAccessItem) => {
+  const openItem = async (item: QuickAccessItem, file?: RecentQuickAccessFile) => {
+    const target = file ?? item
     setError('')
     try {
-      await invoke('open_quick_access_path', { path: item.path, kind: item.kind })
+      await invoke('open_quick_access_path', { path: target.path, kind: file ? 'file' : item.kind })
       setItems(current => current.map(entry => entry.id === item.id ? { ...entry, lastOpenedAt: Date.now() } : entry))
-    } catch (failure) { setError(`无法打开“${item.name}”：${String(failure)}`) }
+    } catch (failure) { setError(`无法打开“${target.name}”：${String(failure)}`) }
   }
   const addEntry = async (kind: 'file' | 'folder') => {
     busyDialog.current = true
@@ -147,12 +151,22 @@ export default function QuickAccessDesktop() {
         <button className="quick-desktop-drag" title="拖动到任意位置；靠边后可自动收起" aria-label="拖动快捷文件夹" onPointerDown={event => { if (event.button === 0) void getCurrentWindow().startDragging().catch(failure => setError(String(failure))) }}><Grip size={15} /><span>快捷文件夹</span><small>{items.length}</small></button>
         <button title="收起为快捷图标" aria-label="收起为快捷图标" onClick={() => control.current.collapse()}><X size={16} /></button>
       </header>
-      <div className="quick-desktop-list">
+      <div className="quick-desktop-list" data-quick-access-list>
         {items.length === 0 && <p className="quick-desktop-empty">把常用文件夹放在这里<br />需要时移入展开，点击打开</p>}
-        {[...items].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt || b.addedAt - a.addedAt).map(item => <div className="quick-desktop-row" key={item.id}>
-          <button title={item.path} onClick={() => void openItem(item)}>{item.kind === 'folder' ? <FolderOpen size={19} /> : <FileText size={19} />}<span>{item.name}<small>{item.path}</small></span></button>
-          <button className="quick-desktop-remove" aria-label={`移除${item.name}快捷入口`} title="仅移除快捷入口" onClick={() => setItems(current => current.filter(entry => entry.id !== item.id))}><Trash2 size={14} /></button>
-        </div>)}
+        {[...items].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt || b.addedAt - a.addedAt).map(item => {
+          const expanded = item.kind === 'folder' && recentFolder === item.id
+          const panelId = `desktop-recent-files-${item.id}`
+          return <div key={item.id}>
+            <div className="quick-desktop-row">
+              <button title={item.path} onClick={() => void openItem(item)}>{item.kind === 'folder' ? <FolderOpen size={19} /> : <FileText size={19} />}<span>{item.name}<small>{item.path}</small></span></button>
+              {item.kind === 'folder' && <RecentFilesToggle name={item.name} panelId={panelId} expanded={expanded}
+                onToggle={() => setRecentFolder(expanded ? null : item.id)} />}
+              <button className="quick-desktop-remove" aria-label={`移除${item.name}快捷入口`} title="仅移除快捷入口" onClick={() => setItems(current => current.filter(entry => entry.id !== item.id))}><Trash2 size={14} /></button>
+            </div>
+            {expanded && <QuickAccessRecentFiles key={item.path} panelId={panelId} path={item.path}
+              onOpen={file => void openItem(item, file)} />}
+          </div>
+        })}
       </div>
       {error && <p role="alert" className="quick-desktop-error">{error}</p>}
       <footer><button onClick={() => void addEntry('folder')}><Plus size={15} />添加文件夹</button><button onClick={() => void addEntry('file')}><FileText size={15} />添加文件</button></footer>

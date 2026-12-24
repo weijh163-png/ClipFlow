@@ -1,3 +1,4 @@
+import { BusinessHints } from "./components/business-hints"
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { CloudReconPanel } from '@/components/cloud-recon-panel'
@@ -384,6 +385,7 @@ export default function App() {
               <span style={{ fontSize: 11, color: T.t3, fontWeight: 400 }}>银行流水与账套明细核对</span>
             </div>
           </div>
+          <button type="button" title="查询项目、付款单位及来源" style={{fontSize:12,color:T.brand,flexShrink:0}} onClick={()=>void invoke('lookup_business',{query:window.getSelection()?.toString()||''})}>客商反查</button>
           {/* 文件选择 + 操作 */}
           <div style={{ display: 'flex', gap: 8, flex: 1, alignItems: 'center' }}>
             <DropZone disabled={loading || cloudBusy} file={fileA} label="来源A：银行科目明细" onFile={v => { if (!loading && !busyRef.current) { setFileA(v); setResult(null); setCloud(null) } }} />
@@ -397,6 +399,7 @@ export default function App() {
         {/* 数据信息栏 */}
         <div style={{ padding: '6px 20px 10px 56px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, fontSize: 12, color: T.t3 }}>
           <label style={{ color: T.t2, display: 'flex', alignItems: 'center', gap: 5 }}><input type="checkbox" disabled={loading || cloudBusy} checked={autoCloud} onChange={e => { setAutoCloud(e.target.checked); LS.set('autoCloud', e.target.checked) }} />本地完成后运行 AI辅助增强</label>
+          {result&&<BusinessHints input={[...(result.unmatched_book||[]),...(result.unmatched_bank||[])]} account={currentLearningScope()||undefined}/>}
           <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>规则适用企业/账户 <input aria-label="规则适用企业或账户" value={learningScope} disabled={loading || cloudBusy} placeholder="如：科桥-中行3965" onChange={e => { setLearningScope(e.target.value); LS.set('learningScope', e.target.value) }} style={{ width: 160, border: `1px solid ${T.border}`, borderRadius: 6, background: T.card, padding: '4px 8px', color: T.t1 }} /></label>
           <button disabled={loading || cloudBusy || !fileA || !fileB} onClick={() => runCloud()} style={{ background: T.blueBg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 10px', color: T.brand, fontSize: 12, cursor: 'pointer' }}>AI辅助增强</button>
           {aiProvider === 'deepseek' && <span style={{ color: '#B45309', fontWeight: 600 }}>当前为 DeepSeek Flash（收费）</span>}
@@ -602,7 +605,7 @@ export default function App() {
                                 {splitBadges(splitIndices)}
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
                                 {card.isBank ? (
-                                  <><span style={{ fontSize: 10, color: T.t3, flexShrink: 0, width: colWidths.bkDate || 72, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }}>{it.date}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('bkDate', dx)} /><span style={{ fontSize: 10, color: T.t2, fontWeight: 600, flexShrink: 0, width: colWidths.bkCp || 64, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={it.counterparty}>{it.counterparty}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('bkCp', dx)} /><span style={{ flex: 1, fontSize: 10, color: T.t2, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={smartRemark(it)}>{smartRemark(it)}</span></>
+                                  <><span style={{ fontSize: 10, color: T.t3, flexShrink: 0, width: colWidths.bkDate || 72, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }}>{it.date}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('bkDate', dx)} /><span style={{ fontSize: 10, color: T.t2, fontWeight: 600, flexShrink: 0, width: colWidths.bkCp || 64, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={it.counterparty+" · 点击反查项目"}><button type="button" style={{textDecoration:"underline",cursor:"pointer"}} onClick={ev=>{ev.stopPropagation();void invoke("lookup_business",{query:it.counterparty})}}>{it.counterparty}</button></span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('bkCp', dx)} /><span style={{ flex: 1, fontSize: 10, color: T.t2, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={smartRemark(it)}>{smartRemark(it)}</span></>
                                 ) : (
                                   <><span style={{ fontSize: 10, color: T.t2, fontWeight: 600, flexShrink: 0, width: colWidths.entVoucher || 54, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }} title={it.voucher_no}>{it.voucher_no}</span><span style={{ color: T.t3, flexShrink: 0 }}>·</span><ResizeHandle onResize={dx => resizeCol('entVoucher', dx)} /><span style={{ flex: 1, fontSize: 10, overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap', color: isMarked ? T.t3 : T.t2 }}>{it.summary}</span></>
                                 )}

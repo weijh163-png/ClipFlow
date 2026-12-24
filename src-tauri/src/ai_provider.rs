@@ -1,5 +1,6 @@
 //! Shared cost/model policy for every AI entry point. Never falls back to paid service.
 use crate::deepseek_client::AIConfig;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -24,13 +25,125 @@ pub fn routes(config:&AIConfig)->Vec<String>{
 }
 
 
+pub const KIMI_BASE_URL: &str = "https://api.moonshot.cn/v1";
+
+/// 设置页的服务商预设；由后端统一提供，避免前端硬编码地址与模型。
+#[derive(Debug, Serialize, Clone)]
+pub struct ProviderPreset {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+    pub base_url: String,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub editable_base_url: bool,
+    pub editable_model: bool,
+    pub note: String,
+}
+
+fn entry(id: &str, group: &str, label: &str, base: &str, default_model: &str,
+         models: &[&str], editable_base_url: bool, note: &str) -> ProviderPreset {
+    ProviderPreset {
+        id: id.into(), label: label.into(), group: group.into(),
+        base_url: base.into(), default_model: default_model.into(),
+        models: models.iter().map(|s| s.to_string()).collect(),
+        editable_base_url,
+        editable_model: !matches!(id, "openrouter" | "deepseek"),
+        note: note.into(),
+    }
+}
+
+/// 常用 OpenAI 兼容国产大模型服务商。收费服务只由用户显式选择，永不自动回退或替换。
+pub fn presets() -> Vec<ProviderPreset> {
+    const FREE: &str = "免费 / 默认";
+    const VENDOR: &str = "厂商官方直连";
+    const PLATFORM: &str = "云平台与模型聚合";
+    vec![
+        entry("openrouter", FREE, "OpenRouter · 免费模型自动切换（默认）", "https://openrouter.ai/api/v1",
+            DEFAULT_FREE_MODEL, &[DEFAULT_FREE_MODEL], false,
+            "仅使用零价免费模型；失败不会自动切换到收费服务。"),
+        entry("deepseek", VENDOR, "DeepSeek 深度求索", "https://api.deepseek.com",
+            "deepseek-flash", &["deepseek-flash", "deepseek-v4-pro"], false,
+            "默认 Flash；Pro 仅手动选择，失败不会自动切换。"),
+        entry("kimi", VENDOR, "Kimi · 月之暗面", KIMI_BASE_URL,
+            "kimi-k2.6", &["kimi-k2.6", "kimi-k3", "moonshot-v1-8k", "moonshot-v1-32k"], false,
+            "Kimi 官方端点；可输入账户支持的任意 Kimi 模型 ID，按账户计费。"),
+        entry("doubao", VENDOR, "豆包 · 火山方舟", "https://ark.cn-beijing.volces.com/api/v3",
+            "doubao-seed-2-1-pro-260915", &["doubao-seed-2-1-pro-260915", "doubao-seed-2-1-lite-260915", "doubao-seed-2-2-turbo-261215", "doubao-seed-evolving"], true,
+            "可填模型 ID 或方舟推理接入点 ID（ep-...），按火山引擎账户计费。"),
+        entry("ant-ling", VENDOR, "蚂蚁百灵 · Ant Ling", "https://api.ant-ling.com/v1",
+            "Ling-3.2-flash", &["Ling-3.2-flash", "Ling-3.2-air", "Ling-3.1-flash", "Ling-1T", "Ring-1T"], true,
+            "蚂蚁百灵 Chat Completions 端点；可输入账户可用的 Ling / Ring 模型 ID。"),
+        entry("qwen", VENDOR, "通义千问 · 阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "qwen3.7-plus", &["qwen3.7-plus", "qwen3.8-flash", "qwen4-max", "qwen-plus", "qwen-turbo"], true,
+            "API Key 需与地址地域一致，也支持业务空间专属域名，按百炼账户计费。"),
+        entry("minimax", VENDOR, "MiniMax · 稀宇科技", "https://api.minimax.cn/v1",
+            "MiniMax-M3", &["MiniMax-M3", "MiniMax-M3.1-Flash-Preview", "MiniMax-Text-01"], true,
+            "国内端点 api.minimax.cn/v1，国际站点可改为 api.minimax.io/v1；按 MiniMax 账户计费。"),
+        entry("zhipu", VENDOR, "智谱 GLM · BigModel", "https://open.bigmodel.cn/api/paas/v4",
+            "glm-4.7-flash", &["glm-4.7-flash", "glm-4.5-flash", "glm-4.5-air", "glm-4-flash"], true,
+            "智谱开放平台 OpenAI 兼容端点；路径必须保留 /api/paas/v4。"),
+        entry("baidu", VENDOR, "文心一言 · 百度千帆", "https://qianfan.baidubce.com/v2",
+            "ernie-speed-128k", &["ernie-speed-128k", "ernie-speed-8k", "ernie-lite-8k", "ernie-4.5-turbo-128k"], true,
+            "千帆 OpenAI 兼容端点；路径必须保留 /v2，模型以控制台开通为准。"),
+        entry("stepfun", VENDOR, "阶跃星辰 · StepFun", "https://api.stepfun.com/v1",
+            "step-5", &["step-5", "step-2-16k"], true,
+            "阶跃星辰 OpenAI 兼容端点；可输入账户已开通的模型 ID。"),
+        entry("xfyun", VENDOR, "讯飞星火 · iFlytek", "https://spark-api-open.xf-yun.com/v1",
+            "generalv3.5", &["generalv3.5", "spark-lite", "4.0Ultra", "x1"], true,
+            "星火 OpenAI 兼容端点；鉴权使用 APIPassword，模型 ID 以控制台为准。"),
+        entry("baichuan", VENDOR, "百川智能 · Baichuan", "https://api.baichuan-ai.com/v1",
+            "Baichuan4", &["Baichuan4", "Baichuan3-Turbo"], true,
+            "百川 OpenAI 兼容端点；可输入账户已开通的模型 ID。"),
+        entry("lingyi", VENDOR, "零一万物 · Yi", "https://api.lingyiwanwu.com/v1",
+            "yi-large", &["yi-large", "yi-medium"], true,
+            "零一万物 OpenAI 兼容端点；可输入账户已开通的模型 ID。"),
+        entry("tencent", PLATFORM, "腾讯 TokenHub（混元 / 多厂商）", "https://tokenhub.tencentmaas.com/v1",
+            "hy4-flash", &["hy4-flash", "hy4", "hy3", "minimax-m3", "glm-5.3"], true,
+            "一个 Key 可调用混元及平台聚合的多家模型；广州与新加坡站点 Key 不互通。"),
+        entry("siliconflow", PLATFORM, "硅基流动 · SiliconFlow", "https://api.siliconflow.cn/v1",
+            "Qwen/Qwen3-8B", &["Qwen/Qwen3-8B", "deepseek-ai/DeepSeek-V3", "THUDM/glm-4-9b-chat"], true,
+            "聚合平台，模型 ID 需带发布者前缀；按控制台开通情况选择。"),
+        entry("modelscope", PLATFORM, "魔搭 · ModelScope 模型推理", "https://api-inference.modelscope.cn/v1",
+            "Qwen/Qwen3.8-27B", &["Qwen/Qwen3.8-27B", "deepseek-ai/DeepSeek-V4.1-Flash", "MiniMax/MiniMax-M3"], true,
+            "魔搭推理 API；使用魔搭 Access Token，模型 ID 带发布者前缀。"),
+        entry("infini", PLATFORM, "无问芯穹 · Infini AI", "https://cloud.infini-ai.com/maas/v1",
+            "deepseek-v3", &["deepseek-v3", "deepseek-r1"], true,
+            "无问芯穹 MaaS 端点；可输入平台已开通的模型 ID。"),
+        entry("gitee", PLATFORM, "模力方舟 · Gitee AI", "https://ai.gitee.com/v1", "", &[], true,
+            "填写 Gitee AI 控制台提供的模型 ID。"),
+        entry("ppio", PLATFORM, "派欧云 · PPIO", "https://api.ppio.com/openai/v1", "", &[], true,
+            "填写 PPIO 控制台提供的模型 ID。"),
+        entry("huawei", PLATFORM, "华为云 MaaS", "https://api.modelarts-maas.com/openai/v1", "", &[], true,
+            "填写华为云 ModelArts 控制台提供的模型 ID。"),
+        entry("ctyun", PLATFORM, "天翼云息壤", "https://wishub-x6.ctyun.cn/v1", "", &[], true,
+            "填写天翼云息壤控制台提供的模型 ID。"),
+        entry("ucloud", PLATFORM, "优刻得 · UModelVerse", "https://api.modelverse.cn/v1", "", &[], true,
+            "填写优刻得控制台提供的模型 ID。"),
+        entry("360", PLATFORM, "360 智脑", "https://api.360.cn/v1", "", &[], true,
+            "填写 360 智脑控制台提供的模型 ID。"),
+        entry("custom", PLATFORM, "自定义中转站（OpenAI 兼容）", "", "", &[], true,
+            "填写中转站的 OpenAI 兼容地址与模型 ID；仅在你明确选择后使用，不会自动回退或替换。"),
+    ]
+}
+
+/// 显式选择的 OpenAI 兼容收费/BYO 服务：不参与免费池，也不注入 OpenRouter 零价参数。
+pub fn is_custom_provider(provider: &str) -> bool {
+    !matches!(provider, "openrouter" | "deepseek" | "mock")
+}
+
+/// 兼容 /v1、/v2、/v3、/v4、已带 /chat/completions 的中转地址，同时保持既有 OpenRouter/DeepSeek 行为。
+pub fn chat_completions_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/chat/completions") { return base.to_string(); }
+    if (1..=9).any(|v| base.ends_with(&format!("/v{v}"))) { format!("{base}/chat/completions") }
+    else { format!("{base}/v1/chat/completions") }
+}
+
 pub fn preset(provider: &str) -> Result<AIConfig, String> {
-    let (base, model) = match provider {
-        "openrouter" => ("https://openrouter.ai/api/v1", DEFAULT_FREE_MODEL),
-        "deepseek" => ("https://api.deepseek.com", "deepseek-flash"),
-        _ => return Err("仅支持OpenRouter免费模型或DeepSeek Flash备用".into()),
-    };
-    Ok(AIConfig { provider: provider.into(), api_key: String::new(), base_url: base.into(), model: model.into() })
+    presets().into_iter().find(|item| item.id == provider)
+        .map(|item| AIConfig { provider: item.id, api_key: String::new(), base_url: item.base_url, model: item.default_model })
+        .ok_or_else(|| "不支持的 AI 服务商；请在设置中重新选择".into())
 }
 
 pub fn validate(config: &AIConfig) -> Result<(), String> {
@@ -44,6 +157,20 @@ pub fn validate(config: &AIConfig) -> Result<(), String> {
     // 分片、覆盖与“绝不自动回落免费模型”。生产构建不含此分支，端点仍锁定官方地址。
     #[cfg(test)]
     if config.provider == "deepseek" && config.base_url.starts_with("http://127.0.0.1:") { return Ok(()); }
+    if is_custom_provider(&config.provider) {
+        let base = config.base_url.trim().trim_end_matches('/');
+        if base.is_empty() { return Err("请填写 API 地址".into()); }
+        let local = base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost");
+        if !base.starts_with("https://") && !local {
+            return Err("API 地址必须使用 https，或本机 http://127.0.0.1 / localhost".into());
+        }
+        if reqwest::Url::parse(base).is_err() { return Err("API 地址格式不正确".into()); }
+        if config.provider == "kimi" && base != KIMI_BASE_URL {
+            return Err("Kimi 官方 API 地址不可替换；如需中转站请选择「自定义中转站」".into());
+        }
+        if config.model.trim().is_empty() { return Err("请填写模型 ID".into()); }
+        return Ok(());
+    }
     let expected = preset(&config.provider)?;
     if config.base_url.trim_end_matches('/') != expected.base_url || (config.provider=="openrouter" && !valid_selection(&config.model) || config.provider=="deepseek" && !valid_deepseek_selection(&config.model)) {
         return Err("AI配置不符合费用限制：OpenRouter仅允许免费优先队列；DeepSeek 仅允许用户明确选择 Flash 或 Pro，地址不可替换".into());
@@ -266,7 +393,15 @@ pub async fn council_catalog_snapshot(config:&AIConfig)->Result<Value,String>{
     match config.provider.as_str(){
         "openrouter"=>public_catalog_snapshot(config).await,
         "deepseek"=>deepseek_catalog_snapshot(config).await,
-        _=>Err("委员会仅支持 OpenRouter 免费模型或 DeepSeek 官方 API".into()),
+        // 其他显式选择的 OpenAI 兼容服务只有一个已配置模型，不枚举目录，
+        // 也不虚构“免费模型”；委员会模型方案直接使用这个模型。
+        _ if is_custom_provider(&config.provider) => Ok(json!({"data":[{
+            "id": config.model,
+            "context_length": 128000,
+            "architecture": {"output_modalities": ["text"]},
+            "supported_parameters": ["temperature", "max_tokens", "tools"]
+        }]})),
+        _=>Err("委员会仅支持已配置的 AI 服务商".into()),
     }
 }
 pub fn invalidate_catalog(config: &AIConfig) {
@@ -338,7 +473,6 @@ impl CallFailure {
 
 pub async fn chat_single(config:&AIConfig,model:&str,mut body:Value,timeout:u64)->Result<(Value,u64),CallFailure>{
     validate(config).map_err(CallFailure::new)?;
-    if !matches!(config.provider.as_str(),"openrouter"|"deepseek"){return Err(CallFailure::new("候选资格测试仅支持 OpenRouter 或 DeepSeek"));}
     if config.api_key.trim().is_empty(){return Err(CallFailure::new("请先配置所选服务的 API Key"));}
     let client=client(config).map_err(CallFailure::new)?;
     body.as_object_mut().ok_or_else(||CallFailure::new("请求体必须是对象"))?.remove("strict_free_pool");
@@ -348,13 +482,11 @@ pub async fn chat_single(config:&AIConfig,model:&str,mut body:Value,timeout:u64)
         body["provider"]=zero_price_provider();
         pace_free_request(config,None).await;
     } else {
-        // DeepSeek 测试是用户显式授权的付费短题；关闭思考以稳定测试时长与成本。
         body.as_object_mut().unwrap().remove("provider");
-        body["thinking"]=json!({"type":"disabled"});
+        if config.provider=="deepseek" { body["thinking"]=json!({"type":"disabled"}); }
     }
     body["stream"]=json!(false);
-    let base=config.base_url.trim_end_matches('/');
-    let url=if base.ends_with("/v1"){format!("{base}/chat/completions")}else{format!("{base}/v1/chat/completions")};
+    let url=chat_completions_url(&config.base_url);
     let started=Instant::now();
     let response=client.post(&url).bearer_auth(&config.api_key).json(&body)
         .timeout(Duration::from_secs(timeout)).send().await
@@ -472,8 +604,7 @@ async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[Stri
     if models.is_empty(){return Err("配置的免费模型当前均未满足零价格、工具能力或容量要求；未调用收费服务".into());}
     if active.is_empty() && config.provider=="openrouter" {return Err("可用免费模型本轮均处于失败冷却期；已停止重复请求，未调用收费服务".into());}
     if !active.is_empty(){models=active;}
-    let base=config.base_url.trim_end_matches('/');
-    let url=if base.ends_with("/v1"){format!("{base}/chat/completions")}else{format!("{base}/v1/chat/completions")};
+    let url=chat_completions_url(&config.base_url);
     let mut attempts=vec![];
     for model in models {
         body["model"]=json!(model);
@@ -496,13 +627,14 @@ async fn send_routed(config:&AIConfig,mut body:Value,timeout:u64,excluded:&[Stri
             Err(e)=>(if e.is_timeout(){"连接超时".to_string()}else{"网络连接失败".to_string()},None),
         };
         match block_secs {Some(secs)=>cool_for(config,&model,secs),None=>mark_unproductive(config,&model)}
-        progress(&format!("{model} 未完成：{error}；自动尝试下一个免费模型"));
+        progress(&format!("{model} 未完成：{error}；自动尝试下一个候选模型"));
         attempts.push(json!({"model":model,"error":error}));
     }
     if attempts.iter().any(|a|a["error"].as_str().is_some_and(|e|e.contains("context length") || e.contains("maximum context"))) {
         return Err(format!("AI_CONTEXT_LIMIT：服务端报告本片超过模型上下文容量，将缩小分片重新核对。{}",json!(attempts)));
     }
-    Err(format!("免费模型本轮均未成功，已停止重复请求；已完成分片保留。{}",json!(attempts)))
+    let label=if config.provider=="openrouter" {"免费模型"} else {"所选服务模型"};
+    Err(format!("{label}本轮均未成功，已停止重复请求；已完成分片保留。{}",json!(attempts)))
 }
 pub async fn send_chat(config:&AIConfig,body:Value,timeout:u64)->Result<reqwest::Response,String>{
     send_routed(config,body,timeout,&[],&|_|{}).await.map(|x|x.0)
@@ -662,21 +794,20 @@ pub async fn council_chat_single(config: &AIConfig, model: &str, body: Value, pr
 /// 上层。它只用于界面草稿；最终落库、主席阅读和报告仍只取完整结束的正文。
 pub async fn council_chat_single_with_delta(config: &AIConfig, model: &str, mut body: Value, progress: &(dyn Fn(&str)+Sync), delta_sink: &(dyn Fn(&str)+Sync)) -> Result<Value,CallFailure> {
     validate(config).map_err(CallFailure::new)?;
-    if !matches!(config.provider.as_str(),"openrouter"|"deepseek") || config.api_key.is_empty() {return Err(CallFailure::new("委员会需要所选服务商的 API Key"));}
+    if config.api_key.is_empty() {return Err(CallFailure::new("委员会需要所选服务商的 API Key"));}
     if config.provider=="deepseek" && model!=config.model {return Err(CallFailure::new("DeepSeek 委员会只使用 AI 设置中明确选择的模型，不会自动切换到其他收费模型"));}
     body["model"]=json!(model); body["stream"]=json!(true);
     if config.provider=="openrouter" {
         body["provider"]=zero_price_provider();
         pace_free_request(config,Some(progress)).await;
     } else {
-        // DeepSeek 只有在用户明确切换并应用了官方模型方案时才会到达这里。
-        // 默认关闭推理，避免一条普通群聊意见被隐藏思考拉长；需要推理的角色
-        // 仍由分配方案选择能力更强的官方模型。
+        // 显式选择的收费/BYO 服务不得携带 OpenRouter 零价参数；
+        // DeepSeek 关闭推理以稳定时长与成本，Kimi/中转站保持服务端默认。
         body.as_object_mut().unwrap().remove("provider");
-        body["thinking"]=json!({"type":"disabled"});
+        if config.provider=="deepseek" { body["thinking"]=json!({"type":"disabled"}); }
     }
     let started=Instant::now();
-    let url=format!("{}/chat/completions",config.base_url.trim_end_matches('/'));
+    let url=chat_completions_url(&config.base_url);
     let client=client(config).map_err(CallFailure::new)?;
     let mut response=tokio::time::timeout(Duration::from_secs(COUNCIL_FIRST_PACKET_SECS),client.post(url).bearer_auth(&config.api_key).json(&body).timeout(Duration::from_secs(COUNCIL_TOTAL_SECS)).send()).await
         .map_err(|_|CallFailure::new("模型35秒内未返回响应头"))?.map_err(|_|CallFailure::new("模型连接失败"))?;
@@ -1261,5 +1392,48 @@ mod tests {
         }
         // 全零价仍正常通过。
         assert_eq!(free_models(&json!({"data":[free]}),&body).len(),1);
+    }
+    #[test]
+    fn generic_provider_presets_validate_without_weakening_free_guard() {
+        let list = presets();
+        assert!(list.len() >= 20, "常用国产服务商应一次性内置");
+        let mut seen = std::collections::HashSet::new();
+        for item in &list {
+            assert!(seen.insert(item.id.as_str()), "重复的服务商 ID：{}", item.id);
+            if item.id == "custom" || item.default_model.is_empty() { continue; }
+            let cfg = preset(&item.id).unwrap();
+            assert!(validate(&cfg).is_ok(), "{} 预设应通过校验", item.id);
+            if item.id == "openrouter" {
+                assert_eq!(routes(&cfg), FREE_PRIORITY);
+            } else {
+                assert_eq!(routes(&cfg), vec![cfg.model.clone()]);
+                assert_eq!(plan_models(&cfg).len(), 1, "{} 不得追加免费候补池", item.id);
+            }
+        }
+        for id in ["kimi", "doubao", "ant-ling", "qwen", "minimax", "zhipu", "baidu", "tencent"] {
+            assert!(seen.contains(id), "缺少预设：{id}");
+        }
+        assert_eq!(chat_completions_url(&preset("doubao").unwrap().base_url), "https://ark.cn-beijing.volces.com/api/v3/chat/completions");
+        assert_eq!(chat_completions_url(&preset("zhipu").unwrap().base_url), "https://open.bigmodel.cn/api/paas/v4/chat/completions");
+        assert_eq!(chat_completions_url(&preset("baidu").unwrap().base_url), "https://qianfan.baidubce.com/v2/chat/completions");
+        let kimi = preset("kimi").unwrap();
+        assert!(validate(&kimi).is_ok());
+        assert_eq!(routes(&kimi), vec![kimi.model.clone()]);
+        assert!(plan_models(&kimi).len() == 1, "Kimi 不得追加免费候补池");
+        let bad_kimi = AIConfig { base_url: "https://relay.example.com/v1".into(), ..kimi.clone() };
+        assert!(validate(&bad_kimi).is_err(), "Kimi 官方地址不可替换");
+        let custom = AIConfig { provider: "custom".into(), api_key: "sk-relay".into(),
+            base_url: "https://relay.example.com/api/v3".into(), model: "moonshot-v1-8k".into() };
+        assert!(validate(&custom).is_ok());
+        assert!(validate(&AIConfig { base_url: "http://relay.example.com/v1".into(), ..custom.clone() }).is_err());
+        assert!(validate(&AIConfig { model: String::new(), ..custom.clone() }).is_err());
+        assert_eq!(chat_completions_url(&custom.base_url), "https://relay.example.com/api/v3/chat/completions");
+        assert_eq!(chat_completions_url("https://api.moonshot.cn/v1"), "https://api.moonshot.cn/v1/chat/completions");
+        assert_eq!(chat_completions_url("https://relay.example.com/my/chat/completions"), "https://relay.example.com/my/chat/completions");
+        // OpenRouter 零价限制保持原样
+        let mut openrouter = preset("openrouter").unwrap();
+        assert!(validate(&openrouter).is_ok());
+        openrouter.model = "openai/gpt-5".into();
+        assert!(validate(&openrouter).is_err());
     }
 }

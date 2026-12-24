@@ -1,6 +1,7 @@
+import { copyNoteContent } from "@/lib/note-clipboard"
 import { invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
-import { currentMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/window"
+import { getCurrentWindow } from "@tauri-apps/api/window"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useTheme } from "@/lib/theme-context"
 import { Copy, PanelRightClose, Pin, PinOff, Sparkles } from "lucide-react"
@@ -44,11 +45,12 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
   const versionRef = useRef(note.updated_at)
   const createdAsDraftRef = useRef(note.updated_at === 0)
   const dirtyRef = useRef(false)
+  const pendingEdits = useRef(new Set<Promise<void>>())
+  const [feedback, setFeedback] = useState("")
   const savingRef = useRef<Promise<void> | null>(null)
   const onSavedRef = useRef(onSaved)
   const onCloseWindowRef = useRef(onCloseWindow)
   const lastCloseRequest = useRef(0)
-  const expandedBounds = useRef<{ position: PhysicalPosition; size: PhysicalSize } | null>(null)
 
   useEffect(() => {
     onSavedRef.current = onSaved
@@ -77,6 +79,7 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
   }
 
   const save = useCallback(async (): Promise<void> => {
+    while (pendingEdits.current.size) await Promise.all([...pendingEdits.current])
     if (savingRef.current) return savingRef.current
     const work = (async () => {
       while (dirtyRef.current) {
@@ -110,6 +113,13 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
     return () => window.clearTimeout(timer)
   }, [draft, dirty, save])
 
+  // Even during continuous typing, checkpoint without waiting indefinitely for a pause.
+  useEffect(() => {
+    if (!dirty) return
+    const timer = window.setTimeout(() => { void save().catch(() => {}) }, 1800)
+    return () => window.clearTimeout(timer)
+  }, [dirty, save])
+
   /** 编辑区改动：普通输入交给 300 毫秒防抖，勾选等操作立即落盘。 */
   const changeContent = (content: string, immediate?: boolean) => {
     if (content === draftRef.current.content) return
@@ -118,57 +128,45 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
     if (immediate) void save().catch(() => {})
   }
 
-  const flushSave = async () => {
-    await save()
-    if (dirtyRef.current) await save()
-  }
+  const flushSave = useCallback(async () => {
+    do { await save() } while (dirtyRef.current || pendingEdits.current.size)
+  }, [save])
 
-  const expandForActionAdvice = async () => {
-    if (expandedBounds.current) return
-    try {
-      const appWindow = getCurrentWindow()
-      if (await appWindow.isMaximized()) return
-      const [position, size, monitor] = await Promise.all([
-        appWindow.outerPosition(), appWindow.outerSize(), currentMonitor(),
-      ])
-      if (!monitor) return
-      const scale = monitor.scaleFactor || 1
-      const work = monitor.workArea
-      const nextSize = new PhysicalSize(
-        Math.min(work.size.width, Math.max(size.width, Math.round(540 * scale))),
-        Math.min(work.size.height, Math.max(size.height, Math.round(820 * scale))),
-      )
-      if (nextSize.width === size.width && nextSize.height === size.height) return
+  useEffect(() => {
+    if (!feedback) return
+    const timer = window.setTimeout(() => setFeedback(""), 1300)
+    return () => clearTimeout(timer)
+  }, [feedback])
 
-      expandedBounds.current = { position, size }
-      const nextPosition = new PhysicalPosition(
-        Math.max(work.position.x, Math.min(position.x - Math.round((nextSize.width - size.width) / 2), work.position.x + work.size.width - nextSize.width)),
-        Math.max(work.position.y, Math.min(position.y, work.position.y + work.size.height - nextSize.height)),
-      )
-      await appWindow.setSize(nextSize)
-      await appWindow.setPosition(nextPosition)
-    } catch {
-      // Keep the result usable when native window resizing is unavailable.
-      expandedBounds.current = null
+  const saveNow = useCallback(() => {
+    void flushSave().then(() => {
+      if (versionRef.current > 0) setFeedback("已保存")
+    }).catch(e => setError(String(e)))
+  }, [flushSave])
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !e.isComposing) {
+        e.preventDefault()
+        saveNow()
+      }
     }
-  }
+    window.addEventListener("keydown", handler)
+    return () => window.removeEventListener("keydown", handler)
+  }, [saveNow])
 
-  const restoreEditorBounds = async () => {
-    const previous = expandedBounds.current
-    if (!previous) return
-    expandedBounds.current = null
+  const copy = async () => {
     try {
-      const appWindow = getCurrentWindow()
-      await appWindow.setSize(previous.size)
-      await appWindow.setPosition(previous.position)
-    } catch {
-      // The editor remains usable if restoring the previous bounds fails.
-    }
+      const element = textRef.current
+      const value = element?.value.slice(element.selectionStart, element.selectionEnd)
+      if (value) await navigator.clipboard.writeText(value)
+      else await copyNoteContent(draftRef.current.content)
+      setFeedback(value ? "已复制选中内容" : "已复制")
+    } catch (e) { setError(String(e)) }
   }
 
   const closeMagicResult = () => {
     setMagicResult(null)
-    void restoreEditorBounds()
   }
 
   const presentPendingAction = useCallback(async () => {
@@ -196,7 +194,7 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
   }, [note.id, presentPendingAction])
 
   useEffect(() => {
-    const flush = () => { if (dirtyRef.current) void save().catch(() => {}) }
+    const flush = () => { if (dirtyRef.current || pendingEdits.current.size) void save().catch(() => {}) }
     window.addEventListener("blur", flush)
     return () => { window.removeEventListener("blur", flush); flush() }
   }, [save])
@@ -204,11 +202,10 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
   useEffect(() => {
     if (!closeRequested || closeRequested === lastCloseRequest.current) return
     lastCloseRequest.current = closeRequested
-    void save().then(async () => {
-      if (dirtyRef.current) await save()
+    void flushSave().then(async () => {
       await onCloseWindowRef.current?.()
     }).catch(e => setError(String(e)))
-  }, [closeRequested, save])
+  }, [closeRequested, flushSave])
 
   const runAi = async (action: NoteAiAction) => {
     const current = draftRef.current.content
@@ -226,7 +223,6 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
   }
 
   const runMagic = async (action: "note_key_points" | "note_actions") => {
-    await restoreEditorBounds()
     setBusy(true); setError(""); setPreview(null); setMagicResult(null)
     try {
       await flushSave()
@@ -249,7 +245,6 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
       if (draftRef.current.content !== snapshot) { setError("生成期间便签内容已改变，请重新操作"); return }
       if (!value || typeof value.output !== "string" || !value.output.trim()) throw new Error("AI 未返回可用结果")
       setMagicResult({ action, output: value.output, model: value.model, advice: normalizeActionAdvice(value.advice) })
-      if (action === "note_actions") void expandForActionAdvice()
     } catch (cause) { setError(String(cause).replace(/^Error:\s*/, "")) }
     finally { setBusy(false) }
   }
@@ -279,28 +274,30 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
 
   const leave = async () => {
     try {
-      await save()
-      if (dirtyRef.current) await save()
+      await flushSave()
       if (createdAsDraftRef.current && !draftRef.current.title.trim() && !draftRef.current.content.trim()) await discardBlankNote(note.id)
-      await restoreEditorBounds()
       onBack?.()
     } catch { /* keep editor open with unsaved text */ }
   }
 
   const noteTitle = draft.title.trim() || suggestNoteTitle(draft.content)
-  const body = <NoteBody content={draft.content} onChange={changeContent} noteId={note.id} noteTitle={noteTitle}
+  const body = <NoteBody pendingEdits={pendingEdits} content={draft.content} onChange={changeContent} noteId={note.id} noteTitle={noteTitle}
     floating={floating} ensureSaved={flushSave} onError={setError} activeInputRef={textRef}
     showToolbar={showToolbar} onHideNote={onHideNote} menuTheme={theme} />
 
   if (floating) return <div className="relative flex h-full min-h-0 flex-col">
     {body}
-    {error && <p role="alert" className="absolute inset-x-2 bottom-2 rounded bg-white/90 p-2 text-xs text-red-700 shadow">{error}</p>}
+    {feedback && !dirty && <span className="note-save-feedback" role="status">{feedback}</span>}
+    {error && <p role="alert" className="absolute inset-x-2 bottom-2 rounded bg-white/95 p-2 text-xs text-red-700 shadow">{error}
+      {dirty && <button type="button" className="ml-2 underline" onClick={saveNow}>重试保存</button>}
+      <button type="button" className="ml-2 underline" onClick={() => void copy()}>复制</button>
+      <button type="button" className="ml-2" onClick={() => setError("")}>关闭</button></p>}
   </div>
 
   return <div className={`note-editor-screen note-editor-skin-${appTheme === "light" ? "jade" : "apple"} flex h-full min-h-0 flex-col gap-2 text-foreground`}>
     <div className="flex items-center gap-1">
       {!floating && <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => void leave()}>← 列表</Button>}
-      <span className="flex-1 truncate text-[11px] text-muted-foreground" aria-live="polite">{dirty && error ? "保存失败" : dirty ? "保存中…" : !savedOnce ? "草稿未保存" : "已保存"}</span>
+      <button type="button" onClick={saveNow} title="立即保存 (Ctrl+S)" className="flex-1 truncate text-left text-[11px] text-muted-foreground hover:text-primary" aria-live="polite">{dirty && error ? "保存失败 · 重试" : dirty ? "保存中…" : feedback || (!savedOnce ? "输入后自动保存" : "已保存")}</button>
       <button title={pinned ? "取消置顶" : "置顶悬浮便签"} aria-label={pinned ? "取消置顶" : "置顶"}
         className="rounded-md p-1.5 hover:bg-secondary" onClick={() => void changeOptions(!pinned, autoHide)}>
         {pinned ? <Pin className="h-3.5 w-3.5 text-primary" /> : <PinOff className="h-3.5 w-3.5" />}
@@ -344,7 +341,7 @@ export function NoteEditor({ note, floating, onSaved, onBack, closeRequested = 0
       <button type="button" className="note-quick-action note-quick-action-advice" disabled={busy}
         onClick={() => void runMagic("note_actions")}><Sparkles className="h-3.5 w-3.5" />行动建议</button>
       <button type="button" className="note-quick-action note-quick-action-copy"
-        onClick={() => void navigator.clipboard.writeText(draft.content).catch(e => setError(String(e)))}><Copy className="h-3.5 w-3.5" />复制</button>
+        onMouseDown={e => e.preventDefault()} onClick={() => void copy()}><Copy className="h-3.5 w-3.5" />复制</button>
     </div>
     <details className="note-magic-menu">
       <summary><Sparkles className="h-4 w-4 text-primary" />魔法处理</summary>

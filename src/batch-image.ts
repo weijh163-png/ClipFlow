@@ -23,7 +23,7 @@ function openCv(): Promise<Cv> {
         const scope = window as Window & { cv?: Cv | Promise<Cv> }
         const raw = scope.cv
         if (!raw) throw new Error('OpenCV 未初始化')
-        const cv = typeof raw.then === 'function' ? await raw : raw
+        const cv = await raw
         if (cv.Mat) { scope.cv = cv; window.clearTimeout(timeout); resolve(cv); return }
         cv.onRuntimeInitialized = () => { scope.cv = cv; window.clearTimeout(timeout); resolve(cv) }
       } catch (error) { window.clearTimeout(timeout); reject(error) }

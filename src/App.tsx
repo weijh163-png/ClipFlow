@@ -1,8 +1,7 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, type ComponentType } from 'react'
 import { ThemeProvider } from './lib/theme-context'
 import { SettingsProvider } from './lib/settings-context'
 
-const MainApp = lazy(() => import('./components/main-app'))
 const QuickAccessDesktop = lazy(() => import('./components/quick-access-desktop'))
 const AiNewsApp = lazy(() => import('./ai-news-app'))
 
@@ -21,19 +20,16 @@ function LoadingFallback() {
   )
 }
 
-export default function App() {
-  const params = new URLSearchParams(window.location.search)
+export function AuxiliaryWindow({ params }: { params: URLSearchParams }) {
   if (params.has('quick-access')) return <Suspense fallback={null}><QuickAccessDesktop /></Suspense>
-  if (params.get('window') === 'ai-news') {
-    return <ThemeProvider><Suspense fallback={<LoadingFallback />}><AiNewsApp /></Suspense></ThemeProvider>
-  }
+  return <ThemeProvider><Suspense fallback={<LoadingFallback />}><AiNewsApp /></Suspense></ThemeProvider>
+}
 
+export default function App({ MainApp }: { MainApp: ComponentType }) {
   return (
     <ThemeProvider>
       <SettingsProvider>
-        <Suspense fallback={<LoadingFallback />}>
-          <MainApp />
-        </Suspense>
+        <MainApp />
       </SettingsProvider>
     </ThemeProvider>
   )

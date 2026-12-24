@@ -303,7 +303,7 @@ pub struct ReconSummary {
 
 static DB_INIT: std::sync::OnceLock<Mutex<bool>> = std::sync::OnceLock::new();
 
-fn db_path() -> PathBuf {
+pub(crate) fn db_path() -> PathBuf {
     #[cfg(test)]
     {
         // 每个测试线程一个独立库文件，避免并行测试共享同一 SQLite 文件导致
@@ -1317,7 +1317,7 @@ fn normalize_project_name(value: &str) -> String {
         .to_lowercase()
 }
 
-fn split_aliases(value: &str) -> Vec<String> {
+pub(crate) fn split_aliases(value: &str) -> Vec<String> {
     value
         .split(['、', ',', '，', ';', '；', '/', '|', '\n', '\r'])
         .map(sanitize_project_name)

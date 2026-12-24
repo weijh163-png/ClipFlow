@@ -101,7 +101,7 @@ pub async fn scan(app: tauri::AppHandle) -> Result<Value, String> {
     let _reset = Reset;
     CANCEL.store(false, Ordering::SeqCst);
     let config = crate::deepseek_client::load_ai_config();
-    if !matches!(config.provider.as_str(),"openrouter"|"deepseek") || config.api_key.is_empty() { return Err("请先在 AI 设置中配置 OpenRouter 或 DeepSeek 官方 API Key".into()); }
+    if config.api_key.is_empty() { return Err("请先在 AI 设置中配置所选服务的 API Key".into()); }
     // 委员会每次点击都强制读取目录；避免把上一次只有少数模型的结果误作
     // “全部免费模型”。普通 AI 与对账模块的目录缓存不受影响。
     if config.provider=="openrouter" {crate::ai_provider::invalidate_public_catalog(&config);} else {crate::ai_provider::invalidate_deepseek_catalog(&config);}

@@ -10,9 +10,11 @@ use tauri::{Emitter, Manager, PhysicalPosition};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{TrayIconBuilder, MouseButton, MouseButtonState, TrayIconEvent};
 use serde::Serialize;
-use base64::Engine;
+pub mod clipboard_image;
 
 mod clipboard_win;
+mod clipboard_sync;
+mod efficiency_backup;
 mod reconciliation;
 pub(crate) mod invoice_db;
 mod joint_reconciliation;
@@ -27,7 +29,7 @@ mod fast_ai;
 mod ai_free_pool;
 mod clipboard_ai;
 mod action_advice;
-mod notes;
+pub mod notes;
 mod ai_batch;
 mod focus_guard;
 mod mouse_hook;
@@ -38,8 +40,11 @@ mod ai_match_engine;
 mod cloud_reconciliation;
 mod format_adapter;
 mod knowledge_graph;
-mod batch_print;
-mod light_screenshot;
+mod business_knowledge;
+pub mod batch_print;
+pub mod light_screenshot;
+pub mod shot_line;
+mod quick_access;
 pub mod decision_council;
 mod stock_research;
 use reconciliation::run_recon;
@@ -82,36 +87,25 @@ async fn set_quick_access_desktop(app: tauri::AppHandle, enabled: bool) -> Resul
 }
 
 #[tauri::command]
-fn open_quick_access_path(path: String, kind: String) -> Result<(), String> {
-    use std::path::Path;
-    let target = Path::new(&path);
-    if !target.is_absolute() {
-        return Err("路径必须是本地绝对路径".into());
-    }
-    let metadata = std::fs::metadata(target).map_err(|error| format!("路径不可用：{error}"))?;
-    match kind.as_str() {
-        "folder" if !metadata.is_dir() => return Err("该常用入口已不再是文件夹".into()),
-        "file" if !metadata.is_file() => return Err("该常用入口已不再是文件".into()),
-        "folder" | "file" => {},
-        _ => return Err("不支持的常用入口类型".into()),
-    }
-
-    #[cfg(windows)] {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) } as isize;
-        if result <= 32 {
-            return Err(format!("Windows 无法打开此路径（代码 {result}）"));
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    { Err("常用本地文件入口目前仅支持 Windows".into()) }
+async fn open_quick_access_path(path: String, kind: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || quick_access::open(std::path::Path::new(&path), &kind))
+        .await.map_err(|error| error.to_string())?
 }
 
+#[tauri::command]
+async fn list_quick_access_recent_files(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<Vec<quick_access::RecentFile>, String> {
+    if !matches!(window.label(), "main" | "quick-access-desktop") {
+        return Err("请在常用入口或桌面快捷面板查看最近文件".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        quick_access::recent_files(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
 
 
 fn default_shortcut_config() -> HashMap<String, String> {
@@ -121,6 +115,8 @@ fn default_shortcut_config() -> HashMap<String, String> {
         ("clipboard".into(), "Ctrl+Shift+V".into()),
         ("ai_reply".into(), "Alt+Z".into()),
         ("display_off".into(), "Ctrl+Alt+O".into()),
+        ("business_lookup".into(), "Ctrl+Alt+K".into()),
+        ("stock_privacy".into(), "Ctrl+Alt+J".into()),
     ])
 }
 
@@ -254,7 +250,7 @@ mod shortcut_tests {
         ];
         for (payload, expected) in requests {
             let request = serde_json::from_str::<InstanceRequest>(payload);
-            assert_eq!(matches!(request, Ok(InstanceRequest::MainWindow { show: true })), expected);
+            assert_eq!(matches!(request, Ok(InstanceRequest::MainWindow { show: true, .. })), expected);
         }
     }
 
@@ -463,7 +459,7 @@ fn wake_existing_instance(manifest: Option<&std::path::Path>) -> bool {
 #[serde(untagged, deny_unknown_fields)]
 enum InstanceRequest {
     BatchPrint { batch_print_manifest: std::path::PathBuf },
-    MainWindow { show: bool },
+    MainWindow { show: bool, #[serde(default)] acknowledge: bool },
 }
 
 fn batch_print_manifest_arg(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<PathBuf>, &'static str> {
@@ -851,9 +847,9 @@ async fn open_invoice_recon(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn open_knowledge_graph(app: tauri::AppHandle) -> Result<(), String> {
     let label = "knowledge";
-    if let Some(w) = app.get_webview_window(label) { let _ = w.set_focus(); return Ok(()); }
+    if let Some(w) = app.get_webview_window(label) { let _ = w.unminimize(); let _ = w.show(); let _ = w.set_focus(); return Ok(()); }
     tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("knowledge.html".into()))
-        .title("语义知识库").inner_size(760.0, 680.0).min_inner_size(520.0, 440.0).center()
+        .title("语义知识库").inner_size(980.0, 730.0).min_inner_size(520.0, 440.0).center()
         .build().map_err(|e| format!("{}", e))?;
     Ok(())
 }
@@ -1028,7 +1024,7 @@ fn record_clipboard_change(app: &tauri::AppHandle, payload: ClipboardPayload) ->
         log::error!("保存剪贴板记录失败，稍后重试: {}", error);
         return false;
     }
-    let _ = app.emit("clipboard-change", payload);
+    let _ = app.emit("clipboard-change", serde_json::json!({"type":payload.r#type}));
     let _ = app.emit("clipboard-recorded", ());
     true
 }
@@ -1186,6 +1182,7 @@ fn get_shortcut_config(state: tauri::State<'_, ShortcutMap>) -> Result<HashMap<S
     result.insert("screenshot".into(), config.active.get("screenshot").cloned().unwrap_or_default());
     result.insert("screenshot_preferred".into(), config.preferred.get("screenshot").cloned().unwrap_or_default());
     // 空字符串代表用户明确关闭该快捷键；必须原样返回前端，不能回退到默认值。
+    result.insert("business_lookup".into(), config.active.get("business_lookup").cloned().unwrap_or_default());
     result.insert("display_off".into(), config.active.get("display_off").cloned().unwrap_or_default());
     Ok(result)
 }
@@ -1193,7 +1190,6 @@ fn get_shortcut_config(state: tauri::State<'_, ShortcutMap>) -> Result<HashMap<S
 #[cfg(windows)]
 pub(crate) fn launch_screenshot_from_hotkey() {
     thread::spawn(|| {
-        clipboard_win::wait_for_screenshot_keys_released();
         if let Some(app) = mouse_hook::app_handle() {
             if let Err(error) = light_screenshot::open(&app) {
                 log::error!("打开截图窗口失败：{error}");
@@ -1248,10 +1244,12 @@ pub fn run() {
         .manage(Arc::new(Mutex::new(edge_auto_hide::EdgeAutoHideState::default())))
         .manage(notes::HoverState::default())
         .manage(notes::PrivacyState::default())
+        .manage(stock_research::mobile::MobileState::default())
         .manage(AiReplyState::default())
         .manage(Mutex::new(initial_print_files.clone()))
         .invoke_handler(tauri::generate_handler![
             open_quick_access_path,
+            list_quick_access_recent_files,
             set_quick_access_desktop,
             joint_reconciliation::joint_review_create,
             joint_reconciliation::joint_rerun_local,
@@ -1273,16 +1271,35 @@ pub fn run() {
             // AI 决策委员会（独立模块，只新增命令，不改动既有 AI 路由）
             decision_council::dc_open,
             stock_research::stock_open,
+            stock_research::stock_entry_visible,
+            stock_research::stock_set_entry_visible,
+            stock_research::stock_set_opacity,
+            stock_research::mobile::stock_mobile_status,
+            stock_research::mobile::stock_mobile_start,
+            stock_research::mobile::stock_mobile_stop,
+            stock_research::mobile::stock_mobile_invite,
+            stock_research::mobile::stock_mobile_snapshot_qr,
+            stock_research::mobile::stock_mobile_snapshot_pages,
+            stock_research::mobile::stock_mobile_approve,
+            stock_research::mobile::stock_mobile_revoke,
+            stock_research::mobile::stock_mobile_cards,
             stock_research::stock_status,
             stock_research::stock_check_models,
             stock_research::stock_test_models,
             stock_research::stock_install,
             stock_research::stock_remove,
             stock_research::stock_run,
+            stock_research::stock_update_history,
             stock_research::stock_intraday_refresh,
             stock_research::stock_screen,
             stock_research::stock_market_screen,
+            stock_research::stock_odds_reference,
             stock_research::stock_screen_export,
+            stock_research::stock_structure_chart,
+            stock_research::stock_structure_update,
+            stock_research::stock_structure_candidates,
+            stock_research::stock_quick_selection,
+            stock_research::stock_etf_watch,
             stock_research::stock_cancel,
             stock_research::stock_history,
             stock_research::stock_archive_size,
@@ -1338,8 +1355,9 @@ pub fn run() {
             decision_council::dc_skill_sources,
             decision_council::dc_list_lens_runs,
             // 「历史抉择镜鉴」V6.2（委员会内部子能力，不新增顶层窗口）
-            paste_snippet, trigger_screenshot, light_screenshot::screenshot_get_capture, light_screenshot::screenshot_ready,
+            paste_snippet, trigger_screenshot, light_screenshot::screenshot_get_capture, light_screenshot::screenshot_ready, light_screenshot::screenshot_show,
             light_screenshot::screenshot_copy, light_screenshot::screenshot_cancel,
+            shot_line::shot_line, shot_line::shot_hang,
             quit_app, open_batch_print, batch_print_take_pending,
             batch_print::batch_print_inspect, batch_print::batch_print_image_data,
             batch_print::batch_print_list_folder,
@@ -1352,7 +1370,8 @@ pub fn run() {
             format_adapter::ai_format_confirm,
             update_global_shortcut, get_shortcut_config, open_clipboard_popup, hide_clipboard_popup, hide_radial_menu,
             focus_guard::paste_text, focus_guard::paste_existing_clipboard,
-            get_clipboard_records, get_all_snippets,
+            clipboard_image::clipboard_copy_image, clipboard_image::image_viewer_open, clipboard_image::image_viewer_take,
+            get_clipboard_records, clipboard_sync::get_clipboard_changes, efficiency_backup::restore_efficiency_backup, get_all_snippets,
             // Invoice Recon commands
             invoice_db::init_invoice_db,
             invoice_db::import_invoices,
@@ -1422,6 +1441,7 @@ pub fn run() {
             ai_match_engine::ai_reject_match,
             ai_match_engine::ai_load_config,
             ai_match_engine::ai_load_provider_config,
+            ai_match_engine::ai_provider_presets,
             ai_match_engine::ai_save_config,
             clipboard_ai::clipboard_ai_transform,
             clipboard_ai::note_ai_transform, clipboard_ai::ai_reply,
@@ -1448,6 +1468,10 @@ pub fn run() {
             ai_match_engine::ai_match_invoice,
             ai_match_engine::ai_match_tax,
             // Knowledge Graph commands
+            business_knowledge::business_index,business_knowledge::business_change,
+            business_knowledge::business_import,business_knowledge::business_export,
+            business_knowledge::lookup_business,business_knowledge::take_business_search,
+            batch_print::print_ai_match,batch_print::print_checks,batch_print::print_pdf_hints,
             knowledge_graph::kg_status,
             knowledge_graph::kg_sync,
             knowledge_graph::kg_import_files,
@@ -1593,12 +1617,12 @@ pub fn run() {
             let h_tcp = app.handle().clone();
             let tcp_slide: Arc<Mutex<SlideState>> = app.state::<Arc<Mutex<SlideState>>>().inner().clone();
             thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
+                for mut stream in listener.incoming().flatten() {
                     let app_handle = h_tcp.clone();
                     let state = tcp_slide.clone();
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut payload = String::new();
-                    if stream.take(4097).read_to_string(&mut payload).is_err() || payload.len() > 4096 {
+                    if (&mut stream).take(4097).read_to_string(&mut payload).is_err() || payload.len() > 4096 {
                         continue;
                     }
                     match serde_json::from_str::<InstanceRequest>(&payload) {
@@ -1613,9 +1637,12 @@ pub fn run() {
                                 });
                             }
                         }
-                        Ok(InstanceRequest::MainWindow { show: true }) => {
+                        Ok(InstanceRequest::MainWindow { show: true, acknowledge }) => {
                             tauri::async_runtime::spawn(async move {
-                                let _ = show_main_window_impl(app_handle, state).await;
+                                if show_main_window_impl(app_handle, state).await.is_ok() && acknowledge {
+                                    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+                                    let _ = stream.write_all(b"XMS_WINDOW_SHOWN\n");
+                                }
                             });
                         }
                         _ => {}
@@ -1656,7 +1683,16 @@ pub fn run() {
                             }
                             if event.state != ShortcutState::Pressed { return; }
 
-                            if matches_action("ai_reply") {
+                            if matches_action("business_lookup") {
+                                business_knowledge::shortcut(hk_app2.clone());
+                            } else if matches_action("stock_privacy") {
+                                let app = hk_app2.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err(error) = stock_research::toggle_stock_window(&app).await {
+                                        log::warn!("股票研判隐私快捷键失败：{error}");
+                                    }
+                                });
+                            } else if matches_action("ai_reply") {
                                 let app_handle = hk_app2.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let text = arboard::Clipboard::new()
@@ -1685,6 +1721,12 @@ pub fn run() {
                         .build(),
                 )?;
 
+                let warm_app=app.handle().clone();
+                thread::spawn(move||{
+                    thread::sleep(std::time::Duration::from_millis(1200));
+                    if let Err(e)=light_screenshot::warm(&warm_app){ log::warn!("截图预热失败 {e}") }
+                    shot_line::warm(&warm_app);
+                });
                 if !mouse_hook::install_toggle_hotkey(app.handle()) {
                     log::warn!("Failed to register native Alt+C hotkey; using keyboard hook fallback");
                 }
@@ -1698,7 +1740,7 @@ pub fn run() {
                     }
                 }
                 let configured = shortcut_config.lock().unwrap().preferred.clone();
-                for action in ["clipboard", "screenshot", "ai_reply", "display_off"] {
+                for action in ["clipboard", "screenshot", "ai_reply", "display_off", "stock_privacy", "business_lookup"] {
                     let Some(preferred) = configured.get(action) else { continue };
                     if preferred.trim().is_empty() {
                         shortcut_config.lock().unwrap().active.insert(action.into(), String::new());
@@ -1808,6 +1850,7 @@ pub fn run() {
                             if sequence != 0 && clipboard_win::clipboard_sequence_number() != sequence { continue; }
                             let key = format!("text:{cleaned}");
                             if last_clipboard_key != key {
+                                shot_line::clipboard_text(&handle, &cleaned, sequence);
                                 if record_clipboard_change(&handle, ClipboardPayload {
                                     r#type: "text".into(),
                                     content: cleaned,
@@ -1823,24 +1866,10 @@ pub fn run() {
 
                     if let Ok(image_data) = clipboard.get_image() {
                         if sequence != 0 && clipboard_win::clipboard_sequence_number() != sequence { continue; }
-                        let fp = format!("{}x{}-{:?}", image_data.width, image_data.height,
-                            &image_data.bytes.iter().take(64).collect::<Vec<_>>());
-                        let key = format!("image:{fp}");
+                        let key = clipboard_image::fingerprint(&image_data);
                         if last_clipboard_key != key {
-                            let payload = if image_data.bytes.len() > 10_000_000 {
-                                Some(ClipboardPayload {
-                                    r#type: "image".into(),
-                                    content: format!("data:image/png;base64,(图片过大:{}MB)", image_data.bytes.len() / 1_000_000),
-                                    files: None,
-                                })
-                            } else {
-                                image_to_data_url(&image_data).map(|data_url| ClipboardPayload {
-                                    r#type: "image".into(),
-                                    content: data_url,
-                                    files: None,
-                                })
-                            };
-                            if payload.is_some_and(|payload| record_clipboard_change(&handle, payload)) {
+                            shot_line::clipboard_image(&handle, &image_data, sequence);
+                            if clipboard_image::record(&handle, &image_data) {
                                 last_clipboard_key = key;
                                 last_sequence = sequence;
                             }
@@ -1895,22 +1924,6 @@ pub fn run() {
         });
 }
 
-fn image_to_data_url(img: &arboard::ImageData) -> Option<String> {
-    let w = img.width as u32;
-    let h = img.height as u32;
-    if w == 0 || h == 0 || img.bytes.len() < 4 { return None; }
-    let rgba: Vec<u8> = img.bytes.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
-    let img_buffer = image::RgbaImage::from_raw(w, h, rgba)?;
-    let thumb = if w > 800 || h > 800 {
-        let ratio = 800.0 / w.max(h) as f64;
-        image::imageops::resize(&img_buffer, (w as f64 * ratio) as u32, (h as f64 * ratio) as u32, image::imageops::FilterType::Triangle)
-    } else { img_buffer };
-    let mut png_bytes = Vec::new();
-    { let mut cursor = std::io::Cursor::new(&mut png_bytes); thumb.write_to(&mut cursor, image::ImageFormat::Png).ok()?; }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-    Some(format!("data:image/png;base64,{}", b64))
-}
-
 #[cfg(all(test, feature = "custom-protocol"))]
 mod portable_asset_tests {
     #[test]
@@ -1918,6 +1931,7 @@ mod portable_asset_tests {
         let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
         assert!(!tauri::is_dev(), "发布版不能连接开发服务器");
         assert!(context.assets().iter().any(|(key, _)| key.as_ref() == "/index.html"), "缺少主页面");
+        assert!(context.assets().iter().any(|(key, _)| key.as_ref() == "/image-viewer.html"), "缺少原图查看器");
         assert!(context.assets().iter().any(|(key, _)| key.as_ref().starts_with("/assets/") && key.as_ref().ends_with(".js")), "缺少前端脚本");
     }
 }

@@ -18,6 +18,8 @@ try {
     New-Item -ItemType Directory -Path $folder | Out-Null
 
     Copy-Item -LiteralPath 'src-tauri/target/release/app.exe' -Destination (Join-Path $folder 'finance-assistant.exe')
+    & rustc.exe --edition=2021 -C opt-level=s -C strip=symbols scripts/portable-launcher.rs -o (Join-Path $folder 'finance-assistant-launcher.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'Desktop launcher build failed.' }
     Copy-Item -LiteralPath 'src-tauri/icons/icon.ico' -Destination (Join-Path $folder 'icon.ico')
 
     $shellDir = Join-Path $folder 'shell-extension'
@@ -30,6 +32,7 @@ try {
 
     $required = @(
         'finance-assistant.exe',
+        'finance-assistant-launcher.exe',
         'shell-extension\\BatchPrintShell.msix',
         'shell-extension\\BatchPrintShell.cer',
         'shell-extension\\BatchPrintCommand.dll',
@@ -45,7 +48,15 @@ try {
         }
     }
     $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $shellDir 'BatchPrintShell.msix')
-    if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate -or $signature.SignerCertificate.Subject -ne 'CN=CaiWuXiaoMiShu') {
+    $certificate = Get-PfxCertificate -LiteralPath (Join-Path $shellDir 'BatchPrintShell.cer')
+    $trustedChain = $signature.Status -eq 'Valid'
+    $expectedSelfSigned = $signature.Status -eq 'UnknownError' -and
+        $signature.SignerCertificate -and
+        $certificate -and
+        $signature.SignerCertificate.Thumbprint -eq $certificate.Thumbprint
+    if (($trustedChain -or $expectedSelfSigned) -eq $false -or
+        -not $signature.SignerCertificate -or
+        $signature.SignerCertificate.Subject -ne 'CN=CaiWuXiaoMiShu') {
         throw 'Explorer context-menu extension signature verification failed.'
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -67,7 +78,8 @@ Keep this folder intact. The Explorer first-level context-menu item requires:
 - shell-extension folder
 - Assets folder
 
-Run finance-assistant.exe, open Toolbox > Batch Print, then choose Enable Explorer context menu.
+Open finance-assistant-launcher.exe for normal use. The launcher wakes an existing instance or starts finance-assistant.exe.
+Open Toolbox > Batch Print, then choose Enable Explorer context menu.
 Windows will request administrator confirmation once to install the local signed extension.
 After that, moving this complete folder is supported: start the application once and it repairs the target path automatically.
 Do not copy only the EXE if you need the Explorer context-menu feature.

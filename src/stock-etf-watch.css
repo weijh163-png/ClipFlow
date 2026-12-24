@@ -1,0 +1,38 @@
+.etf-watch {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0,1fr);
+  font-variant-numeric: tabular-nums;
+}
+.etf-watch .sr-actions { font-size: 13px; }
+.etf-watch .sr-field { padding: 6px; }
+.etf-watch summary { cursor: pointer; }
+.etf-kpis, .etf-grid, .etf-events { display: grid; gap: 12px; }
+.etf-kpis { grid-template-columns: repeat(4, 1fr); margin-block: 16px 12px; }
+.etf-kpis > div { background: #f5f8fc; border-radius: 10px; padding: 12px 14px; font-size: 12px; color: var(--sr-muted); }
+.etf-kpis strong { display: block; font-size: clamp(17px, 2.2vw, 24px); font-weight: 650; }
+.etf-kpis strong:not(.sr-rise,.sr-fall) { color: #1d3854; }
+.etf-grid { grid-template-columns: repeat(auto-fit,minmax(min(100%,440px),1fr)); }
+.etf-grid article { min-width: 0; font-size: 13px; }
+.etf-grid h3 { font-size: 15px; }
+.etf-grid small { color: var(--sr-muted); font-weight: 400; margin-left: 5px; }
+.etf-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-block: 12px; color: var(--sr-muted); font-size: 11px; }
+.etf-legend span::before { content: ""; display: inline-block; width: 14px; margin-right: 4px; vertical-align: middle; border-top: 2px solid #ba3940; }
+.etf-legend span:nth-child(2)::before { border-color:#798697; border-top-style:dashed; }
+.etf-legend span:nth-child(3)::before { border-color:#bf8327; border-top-style:dotted; }
+.etf-legend span:nth-child(4)::before { border-color:#5385b4; }
+.etf-legend span:last-child::before { border-color:#dfb8a7; border-width: 5px; }
+.etf-warning { color: #835200; background: #fff7e9; padding: 8px; }
+.etf-lead { margin-block: 12px; line-height: 1.8; }
+.etf-events { grid-template-columns: repeat(auto-fit, minmax(min(100%,235px), 1fr)); max-height: 240px; overflow-y: auto; margin-block: 12px; }
+.etf-events > div { padding: 8px 12px; border-left: 3px solid #b22d3b; background: #fff6f5; border-radius: 5px; font-size: 13px; }
+.etf-events strong { color: #a82b34; margin-left: 6px; }
+.etf-events p { color: var(--sr-muted); font-size: 12px; margin-top: 4px; }
+.etf-dates { margin-block: 12px; }
+.etf-dates button { flex: 1; }
+.etf-dates strong { display: block; font-size: 16px; }
+.etf-watch table { white-space: nowrap; font-size: 13px; }
+@media(max-width: 780px) {
+  .etf-kpis { grid-template-columns: repeat(2,1fr); gap: 6px; }
+  .etf-kpis > div { padding: 10px; }
+}

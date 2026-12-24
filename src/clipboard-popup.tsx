@@ -1,9 +1,13 @@
+import { copyHistoryImage, viewOriginal } from "@/lib/image-actions"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listen, emit } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { createTaskFromClipboard, loadOpenTaskSourceKeys, deleteTaskFromDb, findOpenTaskForClipboard } from "@/lib/db"
 import { suggestClipboardTask, clipboardTaskKey } from "@/lib/clipboard-task"
+import { createClipboardReader } from "@/lib/clipboard-sync"
+
+const readClipboard = createClipboardReader()
 
 interface RawClip {
   id: string
@@ -199,24 +203,8 @@ function clipDisplay(item: RawClip) {
   return item.content
 }
 
-async function writeImageDataUrlToClipboard(dataUrl: string) {
-  if (!dataUrl.startsWith("data:image/") || !("ClipboardItem" in window) || !navigator.clipboard?.write) return false
-  const blob = await (await fetch(dataUrl)).blob()
-  await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })])
-  return true
-}
-
 async function pasteItem(item: PopupItem) {
-  if (item.type === "image") {
-    try {
-      if (await writeImageDataUrlToClipboard(item.content)) {
-        await invoke("paste_snippet", { content: "" })
-        return
-      }
-    } catch (error) {
-      console.warn("[ClipboardPopup] image clipboard write failed:", error)
-    }
-  }
+  if (item.type === "image") return copyHistoryImage(item.id.slice("clip-".length), true)
   await invoke("paste_snippet", { content: item.content })
 }
 
@@ -247,6 +235,7 @@ function ItemRow({
   onMouseEnter,
   onClick,
   onCreate,
+  onPreview,
   onEdit,
   onAi,
   creating,
@@ -258,6 +247,7 @@ function ItemRow({
   onMouseEnter: () => void
   onClick: () => void
   onCreate: () => void
+  onPreview: () => void
   onEdit: () => void
   onAi?: () => void
   creating: boolean
@@ -327,6 +317,9 @@ function ItemRow({
       <span style={{ fontSize: 10, color: palette.subtle, whiteSpace: "nowrap" }}>
         {formatTime(item.timestamp)}
       </span>
+      {item.type === "image" && <img src={item.content} alt="图片" style={{ width: 66, height: 36, objectFit: "contain" }}/>}
+      {item.type === "image" && item.clip && <button type="button" title="全屏查看原图" style={{background:palette.badge,color:palette.textStrong,border:0,borderRadius:6,padding:"5px",cursor:"zoom-in",fontSize:11,whiteSpace:"nowrap"}}
+        onClick={event=>{event.stopPropagation();onPreview()}}>原图</button>}
       {item.source === "clip" && item.type !== "image" && <button type="button" disabled={creating} onClick={event => { event.stopPropagation(); onCreate() }} style={{ fontSize: 10, color: palette.textStrong, background: palette.badge, border: 0, borderRadius: 5, padding: "3px 5px", cursor: "pointer" }}>{creating ? "创建中" : created ? "查看待办" : "创建待办"}</button>}
       {item.source === "clip" && item.type !== "image" && onAi && <button type="button" title="回复对方并查看处理建议" onClick={event => { event.stopPropagation(); onAi() }} style={{ fontSize: 10, color: palette.textStrong, background: palette.badge, border: 0, borderRadius: 5, padding: "3px 5px", cursor: "pointer" }}>回复对方</button>}
       {item.source === "clip" && item.type !== "image" && <button type="button" onClick={event => { event.stopPropagation(); onEdit() }} style={{ fontSize: 10, color: palette.subtle, background: "transparent", border: 0, cursor: "pointer" }}>编辑</button>}
@@ -349,6 +342,7 @@ export default function ClipboardPopup() {
   const [openSequence, setOpenSequence] = useState(0)
   const searchRef = useRef<HTMLInputElement>(null)
   const openedAtRef = useRef(0)
+  const loadVersion = useRef(0)
   const palette = PALETTES[theme]
 
   const syncTheme = useCallback(() => {
@@ -361,15 +355,18 @@ export default function ClipboardPopup() {
   }, [])
 
   const loadData = useCallback(async () => {
+    const version = ++loadVersion.current
     setLoading(true)
     try {
-      const clipRows = await invoke<RawClip[]>("get_clipboard_records", { limit: 80 }).catch(() => [])
-      setClips(clipRows)
-      const keys = await loadOpenTaskSourceKeys()
+      const [clipRows, keys] = await Promise.all([readClipboard(80), loadOpenTaskSourceKeys()])
       const linked = await Promise.all(clipRows.map(async clip => ({ id: `clip-${clip.id}`, key: await clipboardTaskKey({ id: clip.id, content: clip.content, type: clip.type, timestamp: clip.timestamp, fileName: clip.file_name, filePath: clip.file_path }) })))
+      if (version !== loadVersion.current) return
+      setClips(clipRows)
       setCreatedIds(new Set(linked.filter(item => keys.has(item.key)).map(item => item.id)))
+    } catch (error) {
+      console.error("剪贴板同步失败", error)
     } finally {
-      setLoading(false)
+      if (version === loadVersion.current) setLoading(false)
     }
   }, [])
 
@@ -386,11 +383,14 @@ export default function ClipboardPopup() {
 
   useEffect(() => {
     syncTheme()
-    resetForOpen()
+    const refreshVisible = () => void getCurrentWindow().isVisible().then(visible => {
+      if (visible) void loadData()
+    }).catch(() => {})
+    refreshVisible()
 
     const unPopupOpen = listen("clipboard-popup-open", resetForOpen)
-    const unClipChange = listen("clipboard-recorded", () => { void loadData() })
-    const unTasksChange = listen("tasks-changed", () => { void loadData() })
+    const unClipChange = listen("clipboard-recorded", refreshVisible)
+    const unTasksChange = listen("tasks-changed", refreshVisible)
 
     const unFocus = getCurrentWindow().onFocusChanged(({ payload }) => {
       if (payload) resetForOpen()
@@ -406,7 +406,7 @@ export default function ClipboardPopup() {
       unTasksChange.then((fn) => fn())
       unFocus.then((fn) => fn())
     }
-  }, [resetForOpen, syncTheme])
+  }, [loadData, resetForOpen, syncTheme])
 
   const items = useMemo<PopupItem[]>(() => {
     const normalizedQuery = query.trim().toLowerCase()
@@ -445,7 +445,7 @@ export default function ClipboardPopup() {
       await pasteItem(item)
       await hidePopup()
     } catch (error) {
-      console.error("[ClipboardPopup] paste failed:", error)
+      setCreateMessage(String(error))
     }
   }, [])
 
@@ -471,7 +471,7 @@ export default function ClipboardPopup() {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (editing && event.target instanceof HTMLInputElement) return
+      if ((editing && event.target instanceof HTMLInputElement) || (event.key === "Enter" && event.target instanceof HTMLButtonElement)) return
       if (event.key === "ArrowDown") {
         event.preventDefault()
         setActiveIdx((idx) => Math.min(idx + 1, Math.max(items.length - 1, 0)))
@@ -549,6 +549,9 @@ export default function ClipboardPopup() {
             active={index === activeIdx}
             palette={palette}
             onMouseEnter={() => setActiveIdx(index)}
+            onPreview={() => {
+              if(item.clip) void viewOriginal({id:item.clip.id}).then(hidePopup).catch(e=>setCreateMessage(String(e)))
+            }}
             onClick={() => handleSelect(item)}
             onCreate={() => { if (createdIds.has(item.id)) void handleView(item).catch(error => setCreateMessage(`查看失败：${String(error)}`)); else void handleCreate(item) }}
             onAi={aiEntryEnabled && item.type !== "image" ? () => {

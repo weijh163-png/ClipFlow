@@ -177,17 +177,6 @@ pub fn trigger_native_screenshot() {
     }
 }
 
-pub fn wait_for_screenshot_keys_released() {
-    let start = std::time::Instant::now();
-    while start.elapsed() < std::time::Duration::from_secs(3) {
-        let down = unsafe {
-            [0x11, 0x10, 0x12].iter().any(|&key| GetAsyncKeyState(key) as u16 & 0x8000 != 0)
-        };
-        if !down { return; }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 // ─── 事件驱动剪贴板监听 ──────────────────────────
 
 pub fn start_clipboard_listener(flag: Arc<AtomicBool>) {

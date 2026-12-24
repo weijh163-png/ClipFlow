@@ -1,0 +1,13 @@
+{
+  "identifier": "image-viewer",
+  "description": "Fullscreen local image inspector",
+  "windows": [
+    "image-viewer-*"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-close",
+    "dialog:allow-save",
+    "fs:allow-write-file"
+  ]
+}

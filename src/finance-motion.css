@@ -85,3 +85,43 @@
   .finance-workspace .finance-disclosure-caret { transition: none; }
   .finance-workspace .joint-spinner, .animate-spin { animation: none !important; }
 }
+
+/* One moving selection per switch. Keep the full click targets stationary. */
+.module-switch { position:relative; isolation:isolate }
+.module-indicator {
+  position:absolute; inset:4px auto 4px 4px; width:calc((100% - 8px) / 3);
+  pointer-events:none; box-shadow:0 1px 4px #11182714,0 0 0 1px #11182706;
+}
+.module-switch button[aria-pressed=true] svg { color:var(--primary) }
+
+@media (prefers-reduced-motion:no-preference) {
+  .module-indicator { transition:transform 265ms cubic-bezier(.21,1.18,.31,1) }
+  .module-switch button[aria-pressed=true] svg { animation:fin-confirm 230ms var(--fin-ease-out) }
+  [data-motion=settings] svg, .clip-preview img, .clip-preview span {
+    transition:transform 190ms var(--fin-ease-out), background-color 150ms;
+  }
+  [data-motion=settings]:is(:hover,[data-state=open]) svg { transform:rotate(35deg) }
+  .clip-preview:is(:hover,:focus-visible) img { transform:scale(1.028) }
+  .clip-preview:is(:hover,:focus-visible) span { transform:translate(-2px,-2px); background-color:#122233df }
+  .clip-preview:active img { transform:scale(.988) }
+  .note-card-time [role=status] { display:inline-block; color:var(--primary); animation:fin-confirm 220ms var(--fin-ease-out) }
+  .note-card-dot, .note-card-action svg { transition:transform 160ms var(--fin-ease-out) }
+  .note-list-card:is(:hover,:focus-within) .note-card-dot { transform:scale(1.32) }
+  .note-card-action:hover svg { transform:translateY(-1px) }
+  .plan,.plan-confirm,.biz-modal>section { animation:fin-panel 185ms var(--fin-ease-out) }
+  .plan-missing,.biz [role=status] { animation:fin-detail-enter 150ms var(--fin-ease-out) }
+  .biz button,.biz article,.plan button,.plan article,[data-queue-row] {
+    transition:background-color 130ms var(--fin-ease-out), border-color 130ms var(--fin-ease-out);
+  }
+  .biz .biz-ops button:active,.plan button:enabled:active { scale:.975 }
+  .biz details[open]>p:first-of-type { animation:fin-detail-enter 150ms var(--fin-ease-out) }
+}
+@keyframes fin-confirm {
+  from { transform:scale(.83); opacity:.5 }
+  60% { transform:scale(1.08) }
+  to { transform:scale(1); opacity:1 }
+}
+@keyframes fin-panel {
+  from { opacity:.4; translate:0 7px; scale:.992 }
+  to { opacity:1; translate:0 0; scale:1 }
+}

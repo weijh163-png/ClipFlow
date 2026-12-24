@@ -57,9 +57,9 @@ export function InvoiceAssignmentDialog({ review, draft, initialDimension, onClo
   const difference = p ? p.ledger_total - p.invoice_total : 0
   const tax = p?.tax
   const taxDifference = tax ? tax.ledger_total - tax.invoice_total : 0
-  const requiresReplacement = p?.replaces_confirmed || (syncTax && tax?.replaces_confirmed)
-  const requiresDifference = (p && !p.already_assigned && difference !== 0)
-    || (syncTax && tax && !tax.already_assigned && taxDifference !== 0)
+  const requiresReplacement = Boolean(p?.replaces_confirmed || (syncTax && tax?.replaces_confirmed))
+  const requiresDifference = Boolean((p && !p.already_assigned && difference !== 0)
+    || (syncTax && tax && !tax.already_assigned && taxDifference !== 0))
   const selection = { dimension, numbers, ledgerIds }
   const args = { id: review.id, draft, selection }
   const invalidate = () => {

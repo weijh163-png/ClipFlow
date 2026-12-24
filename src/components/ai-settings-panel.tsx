@@ -11,6 +11,24 @@ interface AIConfig {
   model: string
 }
 
+interface ProviderPreset {
+  id: string
+  label: string
+  group: string
+  base_url: string
+  default_model: string
+  models: string[]
+  editable_base_url: boolean
+  editable_model: boolean
+  note: string
+}
+
+// 仅作后端命令不可用时的最小兜底；完整列表由 ai_provider_presets 提供。
+const FALLBACK_PRESETS: ProviderPreset[] = [
+  { id: 'openrouter', group: '免费 / 默认', label: 'OpenRouter · 免费模型自动切换（默认）', base_url: 'https://openrouter.ai/api/v1', default_model: 'nvidia/nemotron-3-ultra-550b-a55b:free', models: ['nvidia/nemotron-3-ultra-550b-a55b:free'], editable_base_url: false, editable_model: false, note: '仅使用零价免费模型；失败不会自动切换到收费服务。' },
+  { id: 'deepseek', group: '厂商官方直连', label: 'DeepSeek 深度求索', base_url: 'https://api.deepseek.com', default_model: 'deepseek-flash', models: ['deepseek-flash', 'deepseek-v4-pro'], editable_base_url: false, editable_model: false, note: '默认 Flash；Pro 仅手动选择。' },
+]
+
 interface TestResult {
   success: boolean
   model?: string
@@ -35,6 +53,7 @@ interface QuickReplyConfig {
 }
 
 interface FastAiConfig {
+  provider: string
   enabled: boolean
   model: string
   backup_a: string
@@ -76,6 +95,7 @@ const STATE_LABEL: Record<string, string> = {
 export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   const reducedMotion = useReducedMotion()
   const [config, setConfig] = useState<AIConfig>({ provider: 'openrouter', api_key: '', base_url: 'https://openrouter.ai/api/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b:free' })
+  const [presets, setPresets] = useState<ProviderPreset[]>(FALLBACK_PRESETS)
   const [profiles, setProfiles] = useState<Record<string, AIConfig>>({})
   const [switching, setSwitching] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -92,7 +112,8 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
   const [qrTesting, setQrTesting] = useState(false)
   const [qrTest, setQrTest] = useState<QuickReplyTestResult | null>(null)
   const [qrMsg, setQrMsg] = useState('')
-  const [fast, setFast] = useState<FastAiConfig>({ enabled: true, model: 'nvidia/nemotron-3.5-lightning:free', backup_a: 'nvidia/nemotron-3-ultra-550b-a55b:free', backup_b: 'nvidia/nemotron-3.5-super-vl:free', streaming: true, auto_failover: true, timeout_quick_reply_secs: 8, timeout_note_secs: 12, timeout_summary_secs: 15, timeout_title_secs: 8 })
+  const [fast, setFast] = useState<FastAiConfig>({ provider: 'openrouter', enabled: true, model: 'nvidia/nemotron-3.5-lightning:free', backup_a: 'nvidia/nemotron-3-ultra-550b-a55b:free', backup_b: 'nvidia/nemotron-3.5-super-vl:free', streaming: true, auto_failover: true, timeout_quick_reply_secs: 8, timeout_note_secs: 12, timeout_summary_secs: 15, timeout_title_secs: 8 })
+  const activePreset = presets.find(p => p.id === config.provider) ?? FALLBACK_PRESETS[0]
   const [fastModels, setFastModels] = useState<QuickReplyCandidate[]>([])
   const [fastMsg, setFastMsg] = useState('')
   const [modelsRefreshing, setModelsRefreshing] = useState(false)
@@ -154,6 +175,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
 
   useEffect(() => {
     if (open) {
+      invoke<ProviderPreset[]>('ai_provider_presets').then(list => { if (list.length) setPresets(list) }).catch(() => {})
       invoke<AIConfig>('ai_load_config').then(c => setConfig(c)).catch(() => {})
       setProfiles({})
       setTestResult(null)
@@ -240,11 +262,16 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
         <div style={{ padding: '16px 20px' }}>
           <label style={{ display: 'block', fontSize: 14, marginBottom: 8 }}>全软件默认 AI 服务</label>
           <select aria-label="AI 服务商" value={config.provider} disabled={switching || testing || saving} onChange={e => switchProvider(e.target.value)} style={{ width: '100%', padding: 10, fontSize: 14, marginBottom: 12 }}>
-            <option value="openrouter">OpenRouter · 免费模型自动切换（默认）</option>
-            <option value="deepseek">DeepSeek 官方 API · 收费（默认 Flash）</option>
+            {[...new Set(presets.map(p => p.group))].map(group => <optgroup key={group} label={group}>
+              {presets.filter(p => p.group === group).map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+            </optgroup>)}
           </select>
           <p style={{ fontSize: 13, lineHeight: 1.6, color: '#4B5563', marginBottom: 14 }}>
-            {config.provider === 'openrouter' ? '主备固定为 Ultra → Lightning：首选 Ultra，不可用时回退 Lightning；主备都不可用时，才会轮到下方"合格候补"里通过全部测试的免费模型。每次调用都核验 prompt/completion/request/image 全部为零价并遵循账户隐私设置。云端容量不足时最多拆成 3 片，超出容量会明确留下未完成记录；本地核对不分片。' : '使用 DeepSeek 官方 API，默认服务模型为 Flash。决策委员会可以完整测试官方目录，但方案只使用你在下方明确选择的模型；未选择 Pro 时，Pro 不会自动参与讨论或候补。测试和讨论会按你的 DeepSeek 账户计费。'}
+            {config.provider === 'openrouter'
+              ? '主备固定为 Ultra → Lightning：首选 Ultra，不可用时回退 Lightning；主备都不可用时，才会轮到下方"合格候补"里通过全部测试的免费模型。每次调用都核验 prompt/completion/request/image 全部为零价并遵循账户隐私设置。云端容量不足时最多拆成 3 片，超出容量会明确留下未完成记录；本地核对不分片。'
+              : config.provider === 'deepseek'
+                ? '使用 DeepSeek 官方 API，默认服务模型为 Flash。决策委员会可以完整测试官方目录，但方案只使用你在下方明确选择的模型；未选择 Pro 时，Pro 不会自动参与讨论或候补。测试和讨论会按你的 DeepSeek 账户计费。'
+                : activePreset.note}
           </p>
           {config.provider === 'openrouter' && <label style={{display:'block',fontSize:13,marginBottom:12}}>免费模型队列
             <select aria-label="免费模型策略" value={config.model} disabled={switching || testing || saving} onChange={e=>setConfig(c=>({...c,model:e.target.value}))} style={{width:'100%',padding:10,marginTop:6}}>
@@ -256,6 +283,13 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               <option value="deepseek-flash">DeepSeek Flash（默认；委员会全部角色使用）</option>
               <option value="deepseek-v4-pro">DeepSeek V4 Pro（仅手动选择后使用）</option>
             </select>
+          </label>}
+          {activePreset.editable_model && <label style={{display:'block',fontSize:13,marginBottom:12}}>模型 ID
+            <input aria-label="模型 ID" list="ai-model-suggestions" value={config.model} disabled={switching || testing || saving}
+              onChange={e => setConfig(c => ({ ...c, model: e.target.value }))}
+              placeholder={activePreset.default_model || '中转站支持的模型 ID，如 moonshot-v1-8k'}
+              style={{ width: '100%', padding: 10, marginTop: 6, border: '1px solid #E5E7EB', borderRadius: 8, fontSize: 13, boxSizing: 'border-box' }} />
+            <datalist id="ai-model-suggestions">{activePreset.models.map(id => <option key={id} value={id} />)}</datalist>
           </label>}
           {/* V5.0 §11：合格候补（只增必要设置） */}
           {config.provider === 'openrouter' && pool && (
@@ -311,15 +345,21 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               <strong>正在使用 DeepSeek 官方 API（收费）。</strong>这是手动选项，不会在 OpenRouter 免费模型失败后自动切换过来。默认仅使用 Flash；只有你在上方明确改为 Pro 并保存后，委员会才会使用 Pro，Flash 失败也不会自动切换到 Pro。决策委员会中，只有你主动点击“测试全部官方模型”或开始已应用的 DeepSeek 方案后才会产生费用。
             </div>
           )}
+          {activePreset.editable_model && (
+            <div style={{ padding: '10px 12px', borderRadius: 8, background: '#FFF7ED', border: '1px solid #FDBA74', marginBottom: 14, fontSize: 11, color: '#9A3412', lineHeight: 1.6 }}>
+              <strong>正在使用「{activePreset.label}」（按所选服务计费）。</strong>
+              这是你手动选择的 OpenAI 兼容服务；不会在 OpenRouter 免费模型失败后自动切换过来，也不会附加免费候补池。测试连接与正式调用都会向该地址发送本次内容并按服务商规则计费。
+            </div>
+          )}
           {[
-            { label: 'API 地址', key: 'base_url', placeholder: 'https://api.deepseek.com' },
+            { label: 'API 地址', key: 'base_url', placeholder: activePreset.editable_base_url ? 'https://your-relay.example.com/v1' : activePreset.base_url },
             { label: 'API Key', key: 'api_key', placeholder: 'sk-...', type: 'password' },
           ].map(field => (
             <div key={field.key} style={{ marginBottom: 12 }}>
               <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 4 }}>{field.label}</label>
               <input
                 type={(field as any).type || 'text'}
-                readOnly={field.key !== 'api_key'}
+                readOnly={field.key === 'base_url' && !activePreset.editable_base_url}
                 disabled={switching || testing || saving}
                 value={(config as any)[field.key] || ''}
                 onChange={e => setConfig(prev => ({ ...prev, [field.key]: e.target.value }))}
@@ -336,7 +376,16 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
               <Sparkles size={14} color="var(--fin-accent, #315f59)" /> 普通 AI 极速模式
               {fastMsg && <span style={{ marginLeft: 'auto', fontWeight: 400, fontSize: 11, color: fastMsg.startsWith('保存失败') || fastMsg.startsWith('免费模型目录读取失败') ? '#DC2626' : '#059669' }}>{fastMsg}</span>}
             </div>
-            <p style={{ fontSize: 11, color: '#6B7280', lineHeight: 1.6, marginBottom: 10 }}>只供便签、剪贴板等普通 AI 功能使用。请求强制零费用上限；银行对账和 AI 决策委员会不读取这套配置。</p>
+            <p style={{ fontSize: 11, color: '#6B7280', lineHeight: 1.6, marginBottom: 10 }}>只供便签、剪贴板等普通 AI 功能使用；银行对账和 AI 决策委员会不读取这套配置。</p>
+            <label style={{ display: 'block', fontSize: 11, fontWeight: 600, color: '#6B7280', marginBottom: 8 }}>普通 AI 服务来源
+              <select aria-label="普通 AI 服务来源" value={fast.provider} onChange={e => void saveFast({ ...fast, provider: e.target.value })} style={{ width: '100%', padding: 7, marginTop: 4, border: '1px solid #E5E7EB', borderRadius: 7, fontSize: 11 }}>
+                <option value="openrouter">OpenRouter 免费模型队列（零费用上限）</option>
+                <option value="default">跟随全软件默认 AI 服务（Kimi / 中转站 / DeepSeek）</option>
+              </select>
+            </label>
+            {fast.provider === 'default' && config.provider !== 'openrouter'
+              ? <p style={{ fontSize: 11, color: '#9A3412', lineHeight: 1.6, marginBottom: 10 }}>便签与剪贴板普通 AI 现使用「{activePreset.label}」的 {config.model || '（未填写模型 ID）'}，按该服务计费；快捷回复仍独立使用免费队列。</p>
+              : <>
             <button type="button" disabled={modelsRefreshing} onClick={() => void refreshModels()} style={{ fontSize: 11, marginBottom: 10 }}>{modelsRefreshing ? '正在读取免费目录…' : '刷新免费模型目录（不调用模型）'}</button>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, marginBottom: 10 }}><input type="checkbox" checked={fast.enabled} onChange={e => void saveFast({ ...fast, enabled: e.target.checked })} /> 极速路由（延迟优先）</label>
             {([['主模型', 'model'], ['候补 A', 'backup_a'], ['候补 B', 'backup_b']] as const).map(([label, key]) => (
@@ -348,7 +397,7 @@ export function AISettingsPanel({ open, onClose }: AISettingsPanelProps) {
                   })}
                 </select>
               </label>
-            ))}
+            ))}</>}
             <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 11, marginBottom: 8 }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}><input type="checkbox" checked={fast.streaming} onChange={e => void saveFast({ ...fast, streaming: e.target.checked })} /> 流式响应</label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}><input type="checkbox" checked={fast.auto_failover} onChange={e => void saveFast({ ...fast, auto_failover: e.target.checked })} /> 自动切换候补</label>

@@ -1077,3 +1077,8 @@ pub async fn ai_match_tax(
 pub async fn ai_load_provider_config(provider:String)->Result<deepseek_client::AIConfig,String> {
     deepseek_client::load_provider_config(&provider)
 }
+
+#[tauri::command]
+pub async fn ai_provider_presets() -> Result<Vec<crate::ai_provider::ProviderPreset>, String> {
+    Ok(crate::ai_provider::presets())
+}

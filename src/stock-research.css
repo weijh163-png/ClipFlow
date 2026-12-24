@@ -27,6 +27,13 @@
 }
 
 .sr-page > * + * { margin-top: 14px; }
+.sr-stock-contents > * + * { margin-top: 14px; }
+.sr-stock-contents[hidden] { display: none; }
+.sr-office-settings input[type="range"] { display: block; width: 10rem; }
+.sr-mobile-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 8px; }
+.sr-mobile-form label { display: grid; gap: 4px; }
+.sr-mobile-pair { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.sr-mobile-shares { display: flex; flex-wrap: wrap; gap: 8px 14px; }
 .sr-page h1 { font-size: 23px; font-weight: 680; letter-spacing: -.02em; }
 .sr-page h2 { font-size: 16px; font-weight: 660; }
 .sr-page h3 { font-size: 13px; font-weight: 650; }
@@ -76,6 +83,10 @@
 .sr-quote dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(85px, 1fr)); gap: 10px; margin-block: 14px; }
 .sr-quote dt { color: var(--sr-muted); font-size: 12px; }
 .sr-quote dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; }
+.sr-quote .sr-quote-core { grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); }
+.sr-quote-core > div { padding-top: 7px; border-top: 1px solid var(--sr-border); }
+.sr-quote-core dd { font-size: 17px; font-weight: 650; }
+.sr-quote-position > p { flex: 1 1 260px; }
 .sr-last { display: grid; justify-items: end; font-variant-numeric: tabular-nums; }
 .sr-last strong { font-size: 26px; font-weight: 680; }
 .sr-rise { color: #b22d3b; }
@@ -86,7 +97,10 @@
 .sr-chart { height: 310px; width: 100%; aspect-ratio: auto; }
 .sr-chart-range { height: 26px; width: 100%; aspect-ratio: auto; }
 .sr-chart-windows { margin-top: 8px; }
-.sr-intraday { scroll-margin-top: 12px; }
+.sr-intraday, .sr-market-chart { scroll-margin-top: 12px; }
+.sr-change-summary { margin-top: 10px; font-variant-numeric: tabular-nums; }
+.sr-change-summary > strong { margin-right: auto; }
+.sr-change-strip { font-variant-numeric: tabular-nums; }
 .sr-intraday-analysis { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 12px; border-top: 1px solid var(--sr-border); padding-top: 10px; }
 .sr-intraday-analysis > label { justify-self: start; }
 .sr-intraday-analysis .sr-price-card { border-top: 2px solid #24785e; }
@@ -120,7 +134,15 @@
   font-variant-numeric: tabular-nums;
 }
 .sr-value-limit span { color: var(--sr-muted); }
-.sr-discipline > summary, .sr-price-evidence > summary { cursor: pointer; color: var(--sr-accent); font-weight: 650; }
+.sr-value-limit strong { font-size: 19px; line-height: 1.35; }
+.sr-value-limit[data-tone="risk"] { background: #fff1f1; color: #832d37; }
+.sr-value-limit[data-tone="review"] { background: #edf5f1; color: #205943; }
+.sr-decision-actions { margin-block: 9px; }
+.sr-decision-actions > div { display: grid; grid-template-columns: 6em minmax(0, 1fr); gap: 6px; padding-block: 5px; }
+.sr-decision-actions dt { font-weight: 650; }
+.sr-decision-actions dd { margin: 0; overflow-wrap: anywhere; }
+.sr-discipline > summary, .sr-price-evidence summary, .sr-stock-charts > summary { cursor: pointer; color: var(--sr-accent); font-weight: 650; }
+.sr-price-evidence > details, .sr-stock-charts > section { margin-top: 10px; }
 .sr-discipline-rules { display: grid; gap: 8px; margin-top: 10px; }
 .sr-discipline-rules div { border-top: 1px solid var(--sr-border); padding-top: 8px; }
 .sr-discipline-rules dt { font-weight: 650; }
@@ -176,6 +198,43 @@
 .sr-screen .sr-hot-overlap { background: #e7f1fc; }
 .sr-screen .sr-hot-sources { display: block; margin-top: 3px; }
 .sr-screen-events { display: grid; gap: 5px; padding-left: 1.2em; }
+.sq { gap: 14px; font-variant-numeric: tabular-nums; }
+.sq .sr-meta { margin-block: 0; }
+.sq-tabs { display: flex; border-bottom: 1px solid var(--sr-border); gap: clamp(4px, 2.6vw, 30px); }
+.sq-tabs button { padding: 5px 2px 10px; color: var(--sr-muted); border-bottom: 3px solid transparent; }
+.sq-tabs button[aria-pressed=true] { color: #234f7e; border-color: var(--sr-accent); font-weight: 650; }
+.sq-tabs button:hover { color: #193d65; }
+.sq-tabs span { display: inline-block; min-width: 25px; font-size: 12px; background: #eff3f7; padding: 1px 6px; border-radius: 5px; }
+.sq-tabs [aria-pressed=true] span { color: white; background: var(--sr-accent); }
+.sq-controls { padding: 10px 12px; background: #f5f8fb; border-radius: 8px; gap: 10px 18px; }
+.sq-controls input[type=number] { width: 5.2rem; }
+.sq-controls .sq-link { margin-left: auto; }
+.sq-link { color: var(--sr-accent); font-size: 13px; padding: 4px; }
+.sq .sq-link:hover, .sq-table button:enabled:hover { text-decoration: underline; }
+.sq-table { max-height: 58vh; overflow: auto; }
+.sq-table table { border-collapse: separate; border-spacing: 0; margin: 0; font-size: 13px; }
+.sq-table thead th { position: sticky; top: 0; background: #f1f5f9; z-index: 1; }
+.sq-table :is(td,th) { white-space: nowrap; vertical-align: middle; padding: 10px 9px; }
+.sq-table .sq-reason { min-width: 14em; max-width: 24em; white-space: normal; color: var(--sr-muted); }
+.sq-table tbody tr:hover { background: #f4f8fe; }
+.sq-number { font-weight: 650; color: #204e7a; }
+.sq-warn { color: #935019; font-size: 13px; }
+.sq-empty { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px; background: #f6f8fb; }
+.sq-pages { justify-content: flex-end; }
+.sq-wait { display: grid; grid-template-columns: 1.35fr 1fr 1fr 1.3fr 1fr; align-items: center; gap: 8px; border-bottom: 1px solid var(--sr-border); font-size: 13px; padding: 5px 0; }
+.sq-wait button { text-align: left; }
+.sq-compare { font-size: 13px; color: var(--sr-muted); }
+.sq-compare .sr-actions { padding-block: 6px; border-bottom: 1px solid var(--sr-border); }
+.sq-simple { display: grid; gap: 12px; }
+.sq-simple-buy { color: #b22d3b; }
+.sq-simple-sell { color: #147455; }
+.sq-simple-wait { color: #647689; }
+.sq-simple .sq-reason p { margin: 5px 0; }
+.sq details { color: var(--sr-muted); font-size: 13px; }
+@media (max-width: 740px) {
+  .sq-wait { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .sq-tabs button { flex: 1; font-size: 13px; }
+}
 .sr-copy, .sr-experts .cv-chat-content { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; }
 .sr-experts .cv-chat-bubble { min-width: 0; max-width: 90%; border-color: var(--sr-border); }
 .sr-expert-feed .sr-experts { max-height: min(54vh, 540px); overflow-y: auto; padding-right: 8px; }

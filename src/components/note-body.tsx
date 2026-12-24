@@ -1,3 +1,6 @@
+import { ViewportMenu } from "@/components/viewport-menu"
+import { copyDataImage, viewOriginal } from "@/lib/image-actions"
+import { noteImageData, readCopiedNote } from "@/lib/note-clipboard"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { open as openDialog } from "@tauri-apps/plugin-dialog"
@@ -9,17 +12,17 @@ import { createNoteTask, errorText, loadNoteTaskLinks, openNoteTask } from "@/li
 import type { NoteTaskLink } from "@/lib/notes"
 import { noteTextOnly } from "@/lib/note-title"
 import {
-  buildNoteMenu, clampNoteMenu, menuStateFor, rangeTaskIds, selectedTaskBlocks,
+  buildNoteMenu, menuStateFor, rangeTaskIds, selectedTaskBlocks,
   type NoteMenuAction, type NoteMenuState,
 } from "@/lib/note-menu"
 import {
   blockTitle, continuationOf, createBlock, itemKeysIn, isListItem, newItemKey,
-  nextOrderedNumber, parseInline, parseNote, serializeNote, type BlockKind, type NoteBlock,
+  nextOrderedNumber, parseInline, parseNote, pasteNoteText, splitNoteImage, serializeNote, type BlockKind, type NoteBlock,
 } from "@/lib/note-markdown"
 
 type FocusTarget = { id: string; caret: number | "end" }
 
-interface MenuState { blockId: string; x: number; y: number; image: boolean; state: NoteMenuState; selectedText: string }
+interface MenuState { range: { start: number; end: number; text: string }; blockId: string; x: number; y: number; image: boolean; state: NoteMenuState; selectedText: string }
 
 /**
  * 便签正文编辑区。
@@ -28,7 +31,8 @@ interface MenuState { blockId: string; x: number; y: number; image: boolean; sta
  * 只在「格式」组末尾追加一个动态槽位：未选中清单任务时插入待办任务，
  * 选中一项或多项时同一位置变成加入小秘书待办提醒。
  */
-export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensureSaved, onError, activeInputRef, showToolbar, onHideNote, menuTheme }: {
+export function NoteBody({ pendingEdits, content, onChange, noteId, noteTitle, floating, ensureSaved, onError, activeInputRef, showToolbar, onHideNote, menuTheme }: {
+  pendingEdits: { current: Set<Promise<void>> }
   content: string
   onChange: (content: string, immediate?: boolean) => void
   noteId: string
@@ -76,6 +80,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
   const commit = useCallback((next: NoteBlock[], immediate = false) => {
     const serialized = serializeNote(next)
     serializedRef.current = serialized
+    blocksRef.current = next
     setBlocks(next)
     onChange(serialized, immediate)
   }, [onChange])
@@ -152,6 +157,8 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
 
   useEffect(() => {
     if (!menu) return
+    const onBlur = () => setMenu(null)
+    window.addEventListener("blur", onBlur)
     const onPointer = (event: MouseEvent) => {
       if (menuRef.current?.contains(event.target as Node)) return
       setMenu(null)
@@ -165,7 +172,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     }
     window.addEventListener("mousedown", onPointer)
     window.addEventListener("keydown", onKey)
-    return () => { window.removeEventListener("mousedown", onPointer); window.removeEventListener("keydown", onKey) }
+    return () => { window.removeEventListener("blur", onBlur); window.removeEventListener("mousedown", onPointer); window.removeEventListener("keydown", onKey) }
   }, [menu])
 
   const inputFor = (id: string) =>
@@ -217,7 +224,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
 
     if (event.key === "Enter") {
       event.preventDefault()
-      const before = block.text.slice(0, start) + block.text.slice(end)
+      const before = block.text.slice(0, start)
       if (isListItem(block) && !block.text.trim()) {
         // 空白项回车：退出清单，保留这一行继续写普通文字
         const next = blocksRef.current.map(item => item.id === block.id
@@ -356,7 +363,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     if (element) { element.focus(); element.select(); return }
     // 阅读态下“全选”选中全部清单任务，便于批量加入待办
     const ids = blocksRef.current.filter(block => block.kind === "task").map(block => block.id)
-    if (!ids.length) return
+    if (!ids.length) { startEdit(targetId); requestAnimationFrame(() => inputFor(targetId)?.select()); return }
     setSelected(new Set(ids))
     anchorRef.current = ids[0]
   }
@@ -379,98 +386,128 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     const end = element ? element.selectionEnd : block.text.length
     const task = { ...createBlock("task"), text: block.text.slice(end) }
     const next = [...list]
-    next[index] = { ...block, text: block.text.slice(0, start) + block.text.slice(end) }
+    next[index] = { ...block, text: block.text.slice(0, start) }
     next.splice(index + 1, 0, task)
     snapshot()
     commit(next)
     startEdit(task.id, 0)
   }
 
-  const copyText = async (targetId: string) => {
-    const chosen = selectedTaskBlocks(blocksRef.current, selectedRef.current)
-    const block = blocksRef.current.find(item => item.id === targetId)
-    const value = chosen.length
-      ? chosen.map(item => blockTitle(item)).join("\n")
-      : block ? blockTitle(block) : ""
-    if (!value) return
-    await navigator.clipboard.writeText(value).catch(error => onError(errorText(error)))
+  const rangeFor = (id: string) => {
+    const block = blocksRef.current.find(row => row.id === id)
+    const input = inputFor(id)
+    const start = input?.selectionStart ?? block?.text.length ?? 0
+    return { start, end: input?.selectionEnd ?? start, text: block?.text ?? "" }
   }
 
-  const pasteInto = async (targetId: string) => {
-    try {
-      const text = await navigator.clipboard.readText()
-      if (!text) return
-      const list = blocksRef.current
-      const index = list.findIndex(block => block.id === targetId)
-      if (index < 0) return
-      const element = editingIdRef.current === targetId ? inputFor(targetId) : null
-      if (element && !text.includes("\n")) {
-        const start = element.selectionStart
-        const end = element.selectionEnd
-        const block = list[index]
-        const nextText = block.text.slice(0, start) + text + block.text.slice(end)
-        snapshot()
-        commit(list.map(item => item.id === targetId ? { ...item, text: nextText } : item))
-        startEdit(targetId, start + text.length)
-        return
-      }
-      const pasted = parseNote(text.replace(/\r\n/g, "\n"))
-      const next = [...list]
-      next.splice(index + 1, 0, ...pasted)
-      snapshot()
-      commit(next, true)
-    } catch (error) {
-      onError(`读取剪贴板失败，请用 Ctrl+V 粘贴：${errorText(error)}`)
-    }
-  }
-
-  const insertImage = useCallback((src: string, alt: string) => {
+  const replaceAt = (id: string, range: ReturnType<typeof rangeFor>, value: string, imageAlt?: string) => {
     const list = blocksRef.current
-    const index = targetIndex()
-    snapshot()
-    const image = { ...createBlock("image"), src, alt }
-    const paragraph = createBlock("paragraph")
-    const next = [...list.slice(0, index + 1), image, paragraph, ...list.slice(index + 1)]
-    commit(next, true)
-    pendingFocus.current = { id: paragraph.id, caret: 0 }
-    setEditingId(paragraph.id)
-  }, [commit, snapshot])
-
-  const pickImage = async () => {
-    try {
-      const path = await openDialog({ multiple: false, filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] }] })
-      if (!path || typeof path !== "string") return
-      const bytes = await readFile(path)
-      const dataUrl = await imageToDataUrl(new Blob([bytes as unknown as BlobPart]))
-      insertImage(dataUrl, path.split(/[\\/]/).pop() || "图片")
-    } catch (error) {
-      onError(errorText(error))
+    const index = list.findIndex(block => block.id === id)
+    const block = list[index]
+    if (!block || block.text !== range.text) {
+      onError("插入位置已变化，请重新粘贴")
+      return
     }
+    const { start, end } = range
+    const result = imageAlt ? splitNoteImage(block, start, end, value, imageAlt)
+      : pasteNoteText(block.kind === "image" ? createBlock("paragraph") : block, start, end, value)
+    if (block.kind === "image" && !imageAlt) result.rows.unshift(block)
+    const next = [...list]
+    next.splice(index, 1, ...result.rows)
+    snapshot()
+    pendingFocus.current = result.focus
+    setEditingId(result.focus.id)
+    commit(next, true)
   }
 
-  const onPaste = async (event: React.ClipboardEvent<HTMLTextAreaElement>, index: number) => {
-    const items = Array.from(event.clipboardData?.items ?? [])
-    const imageItem = items.find(item => item.type.startsWith("image/"))
-    if (imageItem) {
-      const file = imageItem.getAsFile()
-      if (file) {
-        event.preventDefault()
-        try {
-          insertImage(await imageToDataUrl(file), "粘贴的图片")
-        } catch (error) {
-          onError(errorText(error))
+  const copyText = async (current: MenuState, cut = false) => {
+    const chosen = current.state.contextInSelection ? selectedTaskBlocks(blocksRef.current, selectedRef.current) : []
+    const value = current.selectedText || (chosen.length ? chosen.map(item => blockTitle(item)).join("\n") : current.range.text)
+    if (!value) return
+    try {
+      await navigator.clipboard.writeText(value)
+      if (cut && current.selectedText) replaceAt(current.blockId, current.range, "")
+      else menuReturnFocus.current?.focus({ preventScroll: true })
+    } catch (error) { onError(errorText(error)) }
+  }
+
+  const track = (work: Promise<void>) => {
+    pendingEdits.current.add(work)
+    void work.catch(error => onError(errorText(error))).finally(() => pendingEdits.current.delete(work))
+  }
+
+  const pasteInto = async ({ blockId, range }: MenuState) => {
+    let text = ""
+    try {
+      const entries = await navigator.clipboard.read()
+      for (const entry of entries) {
+        if (entry.types.includes("text/html")) {
+          text = readCopiedNote(await (await entry.getType("text/html")).text())
+          if (text) break
         }
-        return
+        const type = entry.types.find(t => t.startsWith("image/"))
+        if (type) {
+          const data = await noteImageData(await entry.getType(type))
+          replaceAt(blockId, range, data, "粘贴的图片")
+          return
+        }
+        if (entry.types.includes("text/plain")) text = await (await entry.getType("text/plain")).text()
+        if (text) break
       }
+    } catch {
+      text = await navigator.clipboard.readText()
     }
-    const text = event.clipboardData?.getData("text/plain") ?? ""
-    if (!text.includes("\n")) return
+    if (!text) throw new Error("剪贴板中没有可粘贴的文字或图片")
+    replaceAt(blockId, range, text)
+  }
+
+  const pickImage = async (id = blocksRef.current[targetIndex()].id) => {
+    const range = rangeFor(id)
+    const path = await openDialog({ multiple: false, filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] }] })
+    if (!path || typeof path !== "string") return
+    const bytes = await readFile(path)
+    const data = await noteImageData(new Blob([bytes as unknown as BlobPart]))
+    replaceAt(id, range, data, path.split(/[\\/]/).pop() || "图片")
+  }
+
+  const onPaste = (event: React.ClipboardEvent | ClipboardEvent, block: NoteBlock) => {
+    if (!event.clipboardData) return
+    const range = rangeFor(block.id)
+    const mixed = readCopiedNote(event.clipboardData.getData("text/html"))
+    if (mixed) {
+      event.preventDefault()
+      replaceAt(block.id, range, mixed)
+      return
+    }
+    const file = Array.from(event.clipboardData.items).find(item => item.type.startsWith("image/"))?.getAsFile()
+    if (file) {
+      event.preventDefault()
+      track(noteImageData(file).then(src => replaceAt(block.id, range, src, "粘贴的图片")))
+      return
+    }
+    const text = event.clipboardData.getData("text/plain")
+    if (!text || (!/[\r\n]/.test(text) && event.target instanceof HTMLTextAreaElement)) return
     event.preventDefault()
-    const pasted = parseNote(text.replace(/\r\n/g, "\n"))
-    const next = [...blocksRef.current]
-    next.splice(index + 1, 0, ...pasted)
-    snapshot()
-    commit(next, true)
+    replaceAt(block.id, range, text)
+  }
+
+  useEffect(() => {
+    const paste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented || e.target !== document.body || batch || menu) return
+      const list = blocksRef.current
+      onPaste(e, list[list.length - 1])
+    }
+    window.addEventListener("paste", paste)
+    return () => window.removeEventListener("paste", paste)
+  })
+
+  const focusEnd = () => {
+    const list = blocksRef.current
+    const last = list[list.length - 1]
+    if (last.kind !== "image") { startEdit(last.id); return }
+    const paragraph = createBlock("paragraph")
+    commit([...list, paragraph])
+    startEdit(paragraph.id)
   }
 
   const selectRow = (event: React.MouseEvent, block: NoteBlock) => {
@@ -496,38 +533,33 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
     event.preventDefault()
     const state = menuStateFor(blocksRef.current, selectedRef.current, block.id)
     const image = block.kind === "image"
-    const input = editingIdRef.current ? inputFor(editingIdRef.current) : null
-    const selectedText = input && input.selectionEnd > input.selectionStart ? input.value.slice(input.selectionStart, input.selectionEnd) : ""
+    const range = rangeFor(block.id)
+    const selection = window.getSelection()
+    const picked = selection && !selection.isCollapsed && bodyRef.current?.contains(selection.anchorNode) &&
+      bodyRef.current.contains(selection.focusNode) && selection.containsNode(event.currentTarget, true)
+      ? selection.toString() : ""
+    const selectedText = range.text.slice(range.start, range.end) || picked
     menuReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setAiOpen(false)
-    // 首帧贴鼠标；边界修正在下方 useLayoutEffect 里按菜单真实尺寸完成（估算不准是显示不全的根因）。
     setMenu({
       blockId: block.id,
       x: event.clientX,
       y: event.clientY,
       image,
       state,
-      selectedText,
+      selectedText, range,
     })
     if (!image) void refreshLinks()
   }
-
-  // 菜单渲染后按真实宽高修正位置：贴近右缘自动左移、贴近下缘自动上移；
-  // AI 处理子菜单展开后高度变化也会重算。窗口比菜单还矮时贴顶并由
-  // .note-menu 的 max-height + overflow-y 提供内部滚动。
-  useLayoutEffect(() => {
-    if (!menu) return
-    const element = menuRef.current
-    if (!element) return
-    const rect = element.getBoundingClientRect()
-    const { x, y } = clampNoteMenu(menu.x, menu.y, rect.width, rect.height, window.innerWidth, window.innerHeight)
-    if (x !== menu.x || y !== menu.y) setMenu(previous => previous ? { ...previous, x, y } : previous)
-  }, [menu, aiOpen])
 
   useEffect(() => {
     if (!menu) return
     menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true })
   }, [menu?.blockId])
+
+  useLayoutEffect(() => {
+    if (aiOpen) menuRef.current?.querySelector(".note-menu-child:last-child")?.scrollIntoView({ block: "nearest" })
+  }, [aiOpen])
 
   const openBatch = () => {
     const tasks = selectedTaskBlocks(blocksRef.current, selectedRef.current)
@@ -537,21 +569,12 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
 
   const removeBlock = (block: NoteBlock) => {
     const list = blocksRef.current
-    if (list.length <= 1) return
     snapshot()
-    commit(list.filter(item => item.id !== block.id), true)
+    commit(list.length === 1 ? [createBlock("paragraph")] : list.filter(item => item.id !== block.id), true)
     setMenu(null)
   }
 
-  const copyImage = async (block: NoteBlock) => {
-    const src = block.src ?? ""
-    try {
-      const blob = await (await fetch(src)).blob()
-      await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })])
-    } catch {
-      onError("当前环境不支持直接复制图片，可先删除再重新插入")
-    }
-  }
+  const copyImage = (block: NoteBlock) => copyDataImage(block.src ?? "").catch(error => onError(errorText(error)))
 
   const submitBatch = async (payload: BatchPayload[]): Promise<BatchResult[]> => {
     const list = blocksRef.current
@@ -623,11 +646,11 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       case "list": applyKind("bullet", current.blockId); break
       case "code": wrapCodeBlock(current.blockId); break
       case "link": insertLink(current.blockId); break
-      case "image": void pickImage(); break
+      case "image": track(pickImage(current.blockId)); break
       case "insertTask": insertTaskAt(current.blockId); break
       case "addTodo": openBatch(); break
-      case "copy": void copyText(current.blockId); break
-      case "paste": void pasteInto(current.blockId); break
+      case "copy": void copyText(current); break
+      case "paste": track(pasteInto(current)); break
       case "selectAll": selectAllIn(current.blockId); break
     }
   }
@@ -662,14 +685,17 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       <button type="button" className="note-tool" title="斜体" aria-label="斜体"
         onMouseDown={event => event.preventDefault()} onClick={() => wrapInline("*")}><Italic className="h-3.5 w-3.5" /></button>
       <button type="button" className="note-tool" title="插入图片" aria-label="插入图片"
-        onMouseDown={event => event.preventDefault()} onClick={() => void pickImage()}><ImageIcon className="h-3.5 w-3.5" /></button>
+        onMouseDown={event => event.preventDefault()} onClick={() => track(pickImage())}><ImageIcon className="h-3.5 w-3.5" /></button>
       <span className="note-tool-divider" aria-hidden="true" />
       <button type="button" className="note-tool" title="撤销（勾选、插入、回车等操作）" aria-label="撤销"
         onMouseDown={event => event.preventDefault()} onClick={undo}><Undo2 className="h-3.5 w-3.5" /></button>
       <button type="button" className="note-tool" title="重做" aria-label="重做"
         onMouseDown={event => event.preventDefault()} onClick={redo}><Redo2 className="h-3.5 w-3.5" /></button>
     </div>}
-    <div ref={bodyRef} className={`note-body min-h-0 flex-1 overflow-y-auto ${floating ? "note-body-floating" : ""}`}>
+    <div ref={bodyRef} tabIndex={-1}
+      onClick={e => { if (e.target === e.currentTarget) focusEnd() }}
+      onContextMenu={e => { if (e.target === e.currentTarget) openMenu(e, blocks[blocks.length - 1]) }}
+      onPaste={e => onPaste(e, blocks[targetIndex()])} className={`note-body min-h-0 flex-1 overflow-y-auto ${floating ? "note-body-floating" : ""}`}>
       {blocks.map((block, index) => <div key={block.id}
         className={`note-block note-block-${block.kind} ${block.checked ? "is-checked" : ""} ${selected.has(block.id) ? "is-selected" : ""}`}
         data-kind={block.kind}
@@ -680,7 +706,17 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
           if (target.tagName === "TEXTAREA" || target.tagName === "INPUT") return
           if (event.ctrlKey || event.metaKey || event.shiftKey) { selectRow(event, block); return }
           if (selectedRef.current.size) { setSelected(new Set()); anchorRef.current = null }
-          if (editingId !== block.id) startEdit(block.id, "end")
+          if (!window.getSelection()?.isCollapsed && window.getSelection()?.containsNode(event.currentTarget, true)) return
+          if (editingId !== block.id) {
+            const point = document.caretRangeFromPoint(event.clientX, event.clientY)
+            const raw = target.closest(".note-block-text")
+            if (raw && raw.textContent === block.text && point && raw.contains(point.startContainer)) {
+              const prefix = document.createRange()
+              prefix.selectNodeContents(raw)
+              prefix.setEnd(point.startContainer, point.startOffset)
+              startEdit(block.id, prefix.toString().length)
+            } else startEdit(block.id, "end")
+          }
         }}>
         {block.kind === "task" && <input type="checkbox" className="note-check" checked={block.checked}
           aria-label={block.checked ? "标记为未完成" : "标记为已完成"}
@@ -688,13 +724,12 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
         {block.kind === "bullet" && <span className="note-glyph" aria-hidden="true">•</span>}
         {block.kind === "ordered" && <span className="note-glyph" aria-hidden="true">{block.number}{block.delimiter}</span>}
         {block.kind === "image"
-          ? <img className="note-image" src={block.src} alt={block.alt || "便签图片"} draggable={false} />
+          ? <img title="点击全屏查看原图" onClick={() => void viewOriginal({ data: block.src || "" }).catch(e => onError(String(e)))} className="note-image" src={block.src} alt={block.alt || "便签图片"} draggable={false} />
           : editingId === block.id
             ? <textarea className="note-block-input" value={block.text} rows={1} data-block-id={block.id}
                 aria-label="便签内容" placeholder={placeholderFor(block)}
                 onChange={event => updateText(block.id, event.target.value)}
                 onKeyDown={event => onKeyDown(event, block, index)}
-                onPaste={event => void onPaste(event, index)}
                 onFocus={event => { if (activeInputRef) activeInputRef.current = event.currentTarget }}
                 onBlur={event => {
                   if (event.relatedTarget && menuRef.current?.contains(event.relatedTarget as Node)) return
@@ -709,7 +744,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       {notice.taskId && <button type="button" className="note-notice-action" onClick={() => void openNoteTask(notice.taskId as string)}>在主界面查看待办</button>}
       <button type="button" className="note-notice-close" aria-label="关闭提示" onClick={() => setNotice(null)}><X className="h-3 w-3" /></button>
     </div>}
-    {menu && menuBlock && <div ref={menuRef} className="note-menu" role="menu" onKeyDown={event => {
+    {menu && menuBlock && <ViewportMenu menuRef={menuRef} x={menu.x} y={menu.y} className="note-menu" role="menu" onKeyDown={event => {
       const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
       const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
       if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) && buttons.length) {
@@ -724,7 +759,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
       if (event.key === "ArrowLeft" && aiOpen) { event.preventDefault(); setAiOpen(false) }
     }}
       style={{
-        left: menu.x, top: menu.y,
+        width: 202,
         ["--note-menu-bg" as string]: menuTheme?.paper,
         ["--note-menu-ink" as string]: menuTheme?.ink,
       }}>
@@ -735,12 +770,20 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
             <button type="button" role="menuitem" className="note-menu-item is-danger" onClick={() => removeBlock(menuBlock)}>删除图片引用</button>
           </>
         : <>
-            {buildNoteMenu(menu.state).map((entry, index) => {
+            <div className="note-menu-tools">
+              <button role="menuitem" type="button" onClick={() => runAction("copy")}>复制</button>
+              <button role="menuitem" type="button" disabled={menu.range.start === menu.range.end} onClick={() => { setMenu(null); void copyText(menu, true) }}>剪切</button>
+              <button role="menuitem" type="button" onClick={() => runAction("paste")}>粘贴</button>
+              <button role="menuitem" type="button" onClick={() => runAction("selectAll")}>全选</button>
+            </div>
+            <div className="note-menu-grid">
+            {buildNoteMenu(menu.state).filter(entry => entry.kind === "item" && !["copy", "paste", "selectAll"].includes(entry.action || "")).map((entry, index) => {
               if (entry.kind === "header") return <div key={index} className="note-menu-header">{entry.label}</div>
               if (entry.kind === "separator") return <div key={index} className="note-menu-sep" role="separator" />
               return <button key={index} type="button" role="menuitem" className={`note-menu-item ${entry.dynamic ? "is-dynamic" : ""}`}
                 onClick={() => runAction(entry.action as NoteMenuAction)}>{entry.label}</button>
             })}
+            </div>
             {onHideNote && <>
               <div className="note-menu-sep" role="separator" />
               <button type="button" role="menuitem" className="note-menu-item"
@@ -757,7 +800,7 @@ export function NoteBody({ content, onChange, noteId, noteTitle, floating, ensur
                 onClick={() => runNoteAi("note_actions", menuBlock)}>行动建议</button>
             </>}
           </>}
-    </div>}
+    </ViewportMenu>}
     {batch && <NoteBatchDialog items={batchItems} floating={floating}
       onCancel={() => setBatch(null)}
       onSubmit={submitBatch}
@@ -792,21 +835,4 @@ function renderInline(text: string) {
     }
     return <span key={index}>{token.text}</span>
   })
-}
-
-/** 便签图片统一压到 1280 像素内，避免正文被大图撑爆。 */
-async function imageToDataUrl(file: Blob): Promise<string> {
-  const bitmap = await createImageBitmap(file)
-  const max = 1280
-  const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height))
-  const width = Math.max(1, Math.round(bitmap.width * scale))
-  const height = Math.max(1, Math.round(bitmap.height * scale))
-  const canvas = document.createElement("canvas")
-  canvas.width = width
-  canvas.height = height
-  const context = canvas.getContext("2d")
-  if (!context) throw new Error("无法读取图片")
-  context.drawImage(bitmap, 0, 0, width, height)
-  const png = canvas.toDataURL("image/png")
-  return png.length > 900_000 ? canvas.toDataURL("image/jpeg", 0.82) : png
 }
