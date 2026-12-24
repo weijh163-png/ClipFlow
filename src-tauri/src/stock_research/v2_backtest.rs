@@ -177,7 +177,21 @@ pub fn load_stock(root: &Path, code: &str) -> Result<Option<UniverseStock>, Stri
                 bars.sort_by(|a, b| a.time.cmp(&b.time));
                 bars.dedup_by(|a, b| a.time == b.time);
                 if !bars.is_empty() {
-                    return Ok(Some(UniverseStock { code: code.to_string(), name, bars }));
+                    // 合并日常行情库中比多年库更新的新增交易日（只追加更晚日期，避免不同复权基准直接混拼）。
+                    let last_history = bars.last().map(|bar| bar.time.clone()).unwrap_or_default();
+                    if let Some(daily_path) = root.join("market-library/daily.sqlite3").is_file().then(|| root.join("market-library/daily.sqlite3")) {
+                        if let Ok(daily) = Connection::open_with_flags(daily_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                            if let Ok(extra) = daily.query_row("SELECT payload FROM bars WHERE code=?", [code], |row| row.get::<_, Vec<u8>>(0)) {
+                                if let Ok(mut latest) = decode_payload(&extra) {
+                                    latest.retain(|bar| bar.valid() && bar.time > last_history);
+                                    latest.sort_by(|a, b| a.time.cmp(&b.time));
+                                    latest.dedup_by(|a, b| a.time == b.time);
+                                    bars.extend(latest);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Some(UniverseStock { code: code.to_string(), name: name.clone(), bars }));
                 }
             }
         }

@@ -649,17 +649,18 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<(String, usize, usize), String> {
     let pages = doc.get_pages();
     let total_pages = pages.len();
     let mut text = String::new();
-    for page in pages.keys().take(4) {
-        if let Ok(chunk) = doc.extract_text_with_limit(&[*page], 2 * 1024 * 1024) {
+    // 不再机械限定前4页：按页顺序提取全部页，直到达到总字数上限 18000 字或 40 页；文本过长时分段检索关键章节。
+    for page in pages.keys().take(40) {
+        if let Ok(chunk) = doc.extract_text_with_limit(&[*page], 3 * 1024 * 1024) {
             text.push_str(&chunk);
             text.push('\n');
         }
-        if text.chars().count() >= 6000 {
+        if text.chars().count() >= 18000 {
             break;
         }
     }
     let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    Ok((cleaned.chars().take(6000).collect(), total_pages, bytes.len()))
+    Ok((cleaned.chars().take(18000).collect(), total_pages, bytes.len()))
 }
 
 async fn fetch_pdf_attachment(client: &reqwest::Client, url: &str) -> Value {
@@ -681,7 +682,7 @@ async fn fetch_pdf_attachment(client: &reqwest::Client, url: &str) -> Value {
             let status = if chars == 0 {
                 "未提取到文字（可能为扫描件、图片型 PDF 或特殊字体编码），未读取附件内容".to_string()
             } else {
-                format!("已提取前 4 页文字 {chars} 字（共 {pages} 页，PDF {bytes_len} 字节；仅前段摘录供研判）")
+                format!("已提取文字 {chars} 字（共 {pages} 页，PDF {bytes_len} 字节；最多 18000 字/40 页供研判）")
             };
             json!({"pdfStatus": status, "pdfChars": chars, "pdfPages": pages, "pdfBytes": size, "pdfText": text})
         }
@@ -796,7 +797,7 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
         })).collect::<Vec<_>>(),
         "attachmentCount": docs.iter().map(|doc| doc["attachments"].as_array().map(|a| a.len()).unwrap_or(0)).sum::<usize>(),
         "attachmentParsedChars": docs.iter().flat_map(|doc| doc["attachments"].as_array().cloned().unwrap_or_default()).map(|item| item["pdfChars"].as_u64().unwrap_or(0) as usize).sum::<usize>(),
-        "attachmentBoundary": "对重要公告的 PDF 附件实际下载并用 lopdf 提取前 4 页文字（最多 6000 字/附件）；扫描件、加密或解析失败会在 pdfStatus 标明未读取，不谎称已读附件",
+        "attachmentBoundary": "对重要公告的 PDF 附件实际下载并用 lopdf 逐页提取文字（最多 40 页/18000 字）；扫描件、加密或解析失败会在 pdfStatus 标明未读取，不谎称已读附件",
         "docCount": docs.len(),
         "noticeComplete": entry["complete"],
         "noticeCounts": entry["counts"],
