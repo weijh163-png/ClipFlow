@@ -1109,14 +1109,18 @@ pub async fn intraday(root:&Path, code:&str, force:bool)->Result<Value,String>{
             let qt=&block["qt"][&symbol]; let name=qt[1].as_str().unwrap_or("").to_string();
             let prev=qt[4].as_str().and_then(|s|s.parse::<f64>().ok());
             let last=qt[3].as_str().and_then(|s|s.parse::<f64>().ok());
-            let mut points=Vec::new(); let mut prev_vol=0f64;
+            // 按时间戳去重（同一分钟重复只保留最后一条）、跳过非交易时段及午休时段；分钟量=累计量差分（手）。
+            let mut by_time:BTreeMap<String,(f64,f64,f64)>=BTreeMap::new();
             for line in lines{ let parts:Vec<&str>=line.as_str().unwrap_or("").split_whitespace().collect(); if parts.len()<4{continue}
-                let raw=parts[0]; if raw.len()<4{continue}; let hhmm=format!("{}:{}",&raw[..2],&raw[2..]);
+                let raw=parts[0]; if raw.len()<4{continue}; let hh:u32=raw[..2].parse().unwrap_or(0); let mm:u32=raw[2..4].parse().unwrap_or(0); let mins=hh*60+mm;
+                if mins < 9*60+15 || mins > 15*60 || (mins > 11*60+30 && mins < 13*60) { continue; }
+                let hhmm=format!("{}:{}",&raw[..2],&raw[2..]);
                 let price=parts[1].parse::<f64>().unwrap_or(0.0); let cum_vol=parts[2].parse::<f64>().unwrap_or(0.0); let cum_amt=parts[3].parse::<f64>().unwrap_or(0.0);
-                let vol=(cum_vol-prev_vol).max(0.0); prev_vol=cum_vol;
-                let avg=if cum_vol>0.0{cum_amt/(cum_vol*100.0)}else{price};
-                points.push(json!({"time":hhmm,"price":price,"avg":avg,"volume":vol,"amount":cum_amt}));
+                if price<=0.0 {continue;}
+                by_time.insert(hhmm,(price,cum_vol,cum_amt));
             }
+            let mut points=Vec::new(); let mut prev_vol=0f64;
+            for (hhmm,(price,cum_vol,cum_amt)) in by_time { let vol=(cum_vol-prev_vol).max(0.0); prev_vol=cum_vol; let avg=if cum_vol>0.0{cum_amt/(cum_vol*100.0)}else{price}; points.push(json!({"time":hhmm,"price":price,"avg":avg,"volume":vol,"amount":cum_amt})); }
             let d=block["data"]["date"].as_str().unwrap_or("");
             let date=if d.len()==8{format!("{}-{}-{}",&d[..4],&d[4..6],&d[6..])}else{"".to_string()};
             let updated=qt[30].as_str().unwrap_or("").to_string();
@@ -1141,30 +1145,53 @@ pub async fn refresh_history(root:&Path, code:&str, force_full:bool)->Result<Val
     let existing:Option<Vec<u8>>=db.query_row("SELECT payload FROM bars WHERE code=?",[code],|r|r.get(0)).ok();
     let mut old_bars=existing.as_deref().map(|b|decode_payload_for_history(b)).transpose().map_err(|e|e.to_string())?.unwrap_or_default();
     let client=client()?;
-    let chunks:Vec<(&str,&str)>=if old_bars.is_empty()||force_full{vec![("2021-01-01","2023-12-31"),("2024-01-01","2026-12-31")]}else{vec![(old_bars.last().map(|b|b.0.as_str()).unwrap_or("2021-01-01"),"2026-12-31")]};
+    let today=today_east8(); let end_year=today.year(); let today_str=today.format("%Y-%m-%d").to_string();
+    let mut rebuild=force_full||old_bars.is_empty();
+    let mut ranges:Vec<(String,String)>=Vec::new();
+    if rebuild {
+        // 按当前日期动态向前分段（每段约两年），直到数据源返回空区间或最早 2005 年；不写死年份。
+        let mut y=end_year;
+        while y>=2006 { let start=format!("{:04}-01-01",(y-1).max(2005)); let end=if y==end_year{today_str.clone()}else{format!("{y:04}-12-31")}; ranges.push((start,end)); y-=2; }
+    } else {
+        let last_date=old_bars.last().map(|b|b.0.clone()).unwrap_or_else(||format!("{}-01-01",end_year));
+        let last_year:i32=last_date[..4].parse().unwrap_or(end_year);
+        let mut y:i32=last_year;
+        while y<=end_year { let start=if y==last_year{last_date.clone()}else{format!("{y:04}-01-01")}; let end=if y==end_year{today_str.clone()}else{format!("{y:04}-12-31")}; ranges.push((start,end)); y+=1; }
+    }
     let mut fetched:BTreeMap<String,(f64,f64,f64,f64,f64)>=BTreeMap::new(); let mut name=String::new();
-    for (start,end) in chunks{
+    let mut empty_streak=0usize; let mut first_window:Option<(String,String)>=None;
+    for (start,end) in &ranges{
         let param=format!("{symbol},day,{start},{end},800,qfq");
         let v=tx_get_json(&client,"newfqkline/get",&[("param",&param)]).await?;
         let block=&v["data"][&symbol]; if name.is_empty(){name=block["qt"].as_object().and_then(|o|o.get(&symbol)).and_then(|a|a.get(1)).and_then(|x|x.as_str()).unwrap_or("").to_string();}
         let rows=block["qfqday"].as_array().or_else(||block["day"].as_array()).cloned().unwrap_or_default();
+        if rows.is_empty(){ empty_streak+=1; if rebuild && empty_streak>=2 {break;} continue; }
+        empty_streak=0; if first_window.is_none(){first_window=Some((start.clone(),end.clone()));}
         for row in rows{ let arr=row.as_array().cloned().unwrap_or_default(); if arr.len()<6{continue} let Some(t)=arr[0].as_str()else{continue};
             let f=|i:usize|arr[i].as_str().and_then(|x|x.parse::<f64>().ok()).unwrap_or(0.0);
             fetched.insert(t.to_string(),(f(1),f(3),f(4),f(2),f(5)));
         }
     }
-    let mut adjusted_note=""; let mut basis_ok=true;
-    if !old_bars.is_empty()&&!force_full{
+    let mut adjusted_note=String::new(); let mut basis_ok=true;
+    if !old_bars.is_empty()&&!rebuild{
         let check:Vec<_>=old_bars.iter().rev().take(5).filter_map(|b|fetched.get(&b.0).map(|n|(b.1,n.0))).collect();
         let mismatch=check.iter().any(|(o,n)|(*o-*n).abs()>0.01);
-        if mismatch{basis_ok=false;adjusted_note="新旧前复权价格重叠部分不一致（可能除权除息），拒绝直接追加，需定向重建";}
+        if mismatch{
+            // 优先自动执行定向全量重建：已在上方用动态区间重新抓取完整序列；若抓取结果覆盖旧序列则替换，否则保留旧缓存。
+            let fetched_first=fetched.keys().next().cloned().unwrap_or_default();
+            let old_first=old_bars.first().map(|b|b.0.clone()).unwrap_or_default();
+            if !fetched.is_empty() && fetched_first <= old_first {
+                rebuild=true; adjusted_note="检测到前复权基准变化（如除权除息），已自动抓取完整区间并定向重建".to_string();
+            } else {
+                basis_ok=false; adjusted_note="检测到前复权基准变化但自动重建覆盖不足，已保留原缓存，需稍后重试".to_string(); }
+        }
     }
-    if force_full||old_bars.is_empty(){ old_bars.clear(); }
+    if rebuild && basis_ok { old_bars.clear(); }
     let mut added=0usize;
     if basis_ok{
         let last=old_bars.last().map(|b|b.0.clone()).unwrap_or_default();
         for (t,v) in &fetched{
-            if force_full||old_bars.is_empty()||t.as_str()>last.as_str(){old_bars.push((t.clone(),v.0,v.1,v.2,v.3,v.4));added+=1;}
+            if rebuild||old_bars.is_empty()||t.as_str()>last.as_str(){old_bars.push((t.clone(),v.0,v.1,v.2,v.3,v.4));added+=1;}
         }
         old_bars.sort_by(|a,b|a.0.cmp(&b.0)); old_bars.dedup_by(|a,b|a.0==b.0);
         if added>0||force_full{
@@ -1173,7 +1200,7 @@ pub async fn refresh_history(root:&Path, code:&str, force_full:bool)->Result<Val
             db.execute("INSERT OR REPLACE INTO bars(code,payload,rows,from_date,to_date,name,fetched_at) VALUES (?,?,?,?,?,?,?)",rusqlite::params![code,comp,old_bars.len(),old_bars.first().map(|b|b.0.clone()),old_bars.last().map(|b|b.0.clone()),name,now]).map_err(|e|e.to_string())?;
         }
     }
-    Ok(json!({"code":code,"basisConsistent":basis_ok,"note":adjusted_note,"added":added,"rows":old_bars.len(),"from":old_bars.first().map(|b|b.0.clone()),"to":old_bars.last().map(|b|b.0.clone()),"incremental":!force_full&&!old_bars.is_empty(),"cache":"v2-history.sqlite3"}))
+    Ok(json!({"code":code,"basisConsistent":basis_ok,"note":adjusted_note,"added":added,"rows":old_bars.len(),"from":old_bars.first().map(|b|b.0.clone()),"to":old_bars.last().map(|b|b.0.clone()),"incremental":!rebuild,"rebuilt":rebuild,"requestWindow":first_window,"cache":"v2-history.sqlite3","coverageNote":"若数据源最早无更早区间，返回实际覆盖起点，不宣称上市以来完整"}))
 }
 
 fn decode_payload_for_history(bytes:&[u8])->Result<Vec<(String,f64,f64,f64,f64,f64)>,String>{
