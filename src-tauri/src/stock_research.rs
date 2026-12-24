@@ -15,6 +15,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
+mod czsc_engine;
 mod model_matching;
 mod market_index;
 mod market_odds;

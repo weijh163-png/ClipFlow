@@ -344,7 +344,7 @@ fn extract_ids(text: &str) -> Vec<String> {
 /// 只在数字附近出现"元/万/¥/金额/合计/差额"时才认为它是金额，
 /// 避免把日期、编号、数量误当成金额。
 fn extract_amounts(text: &str) -> Vec<f64> {
-    let mut out = Vec::new();
+    let mut out: Vec<f64> = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {

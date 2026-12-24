@@ -57,6 +57,7 @@ sha2 = "0.10"
 native-tls = "0.2"
 httparse = "1"
 qrcodegen = { path = "../third_party/qrcodegen-1.8.0" }
+czsc-core = "1.0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_UI_Shell_Common","Win32_System_Ole"] }

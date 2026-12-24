@@ -49,6 +49,44 @@
 收口结论：达成完成定义，停止动作。未推送远端。
 回退方法：对智能体说「退回到 checkpoint-20261224-before-refactor」。
 
+## 任务块 S1：股票分析模块 V2.0 升级（进行中）
+
+目标：按《股票分析模块 V2.0》施工指令升级，不碰其他模块；保持轻量，不引入 Python 新环境，不部署本地模型。
+
+总完成定义：CZSC 价格结构接入 + 统一观察/买入/卖出信号 + 四段真实历史验证 + 选股与个股研判页优化 + 交易明细与施工报告。
+
+### S1.1 现有模块审计（已完成）
+- [x] 股票模块现状：Rust `stock_research/*` 约 8300 行，旧算法族 `structure-5-confirmed`（B1/B2/B3 + 日线回放）
+- [x] 数据源：全市场前复权日线 `market-library/daily.sqlite3`（腾讯证券，约 5581 只，覆盖到 2026-12-22），另有 `structures.sqlite3` 旧结构缓存
+- [x] 值博率：既有「净值博率」公式与分位逻辑在 `market_odds.rs` 与前端 `stock-odds.tsx`；本次不改公式
+- [x] 现有 Python sidecar（tradingagents / a-stock-data）保留不动；新算法全部 Rust 实现
+- [x] CZSC 1.0.3 核实：MIT 许可，Rust workspace 9 个 crate，核心 `czsc-core`（FX/BI/ZS/CZSC）；强制依赖 `polars 0.52`，重量待实测
+
+### S1.2 CZSC 接入（进行中）
+- [x] 引入 `czsc-core` 1.0.3（MIT），Cargo.toml 已加；依赖树拉动 `polars 0.52` 全家桶（24 个 polars crate），首次 `cargo check` 2m5s
+- [x] 适配层 `stock_research/czsc_engine.rs`：本地 `Bar` → `RawBar` → `CZSC::new` → 笔/中枢摘要（可序列化）
+- [x] 修复依赖引入触发的既有类型推断错误：`decision_council/quality_gate.rs` `out` 标注 `Vec<f64>`（一行，不涉逻辑）
+- [x] 合成序列单测通过：`stock_research::czsc_engine` 2/2（空/单根返回 None；锯齿序列识别出笔）
+- [x] 构建镜像落盘：`src-tauri/.cargo/config.toml` 使用 rsproxy（因 crates.io 直连 502）
+- [ ] 真实日线数据的结构验证（从 `market-library/daily.sqlite3` 解码后跑 CZSC）
+- [ ] 包体 / 运行耗时实测（release 构建后记录）
+
+### S1.3 统一信号引擎（未开始）
+- [ ] 状态机：空仓 / 观察中 / 买入待执行 / 模拟持仓 / 卖出待执行 / 冷却
+- [ ] 两条退出路径：CZSC 结构退出 + Chandelier Exit（22/22/3 基线）
+- [ ] 信号唯一 ID、时间、价格、原因、算法版本、数据版本
+
+### S1.4 真实历史验证（未开始）
+- [ ] 时间切分 60/20/20，禁止重排
+- [ ] V0~V4 递进对照 + 两个参考策略
+- [ ] T+1、涨跌停、停牌、费用（佣金万三最低5元、双边滑点0.1%、印花税）
+- [ ] 验收指标与上线门槛核对，报告 + 是否替换旧算法
+
+### S1.5 选股与研判页（未开始）
+- [ ] 选股：沿用默认条件（回撤≥30%、估值分位≤30%、值博率≥1.2、买点质量、无重大风险）
+- [ ] 研判页：顶部结论、K线信号（黄观察/红买入/绿卖出）、价格吸引力、行业/公司/政策/公告研究、历史验证区
+- [ ] 界面精简与性能（缓存、增量、分阶段展示）
+
 ## HOLD 挂起项
 
 | 项 | 阻塞原因 | 已尝试 | 解除条件 | 记录时间 |
