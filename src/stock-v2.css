@@ -99,3 +99,16 @@
   white-space: pre-wrap; word-break: break-word; font: 12.5px/1.65 "Segoe UI", "Microsoft YaHei UI", sans-serif;
   margin: 8px 0 0; color: #2b3b4c; background: #fff; border-radius: 6px; padding: 8px 10px; max-height: 300px; overflow: auto;
 }
+.v2-empty { border-color: #f0d6a8; background: #fffdf7; }
+.v2-empty h3 { margin: 0 0 8px; font-size: 15px; }
+.v2-empty p { margin: 6px 0; font-size: 13px; line-height: 1.7; }
+.v2-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 6px; }
+.v2-actions button {
+  border: 1px solid #cfdae5; background: #fff; color: #27435f; border-radius: 8px; padding: 6px 12px;
+  font-size: 13px; cursor: pointer;
+}
+.v2-actions button:hover { background: #f2f7fc; }
+.v2-actions button.v2-primary { background: #365e87; border-color: #365e87; color: #fff; }
+.v2-actions button:disabled { opacity: .55; cursor: default; }
+.v2-notice-group { margin-top: 8px; }
+.v2-notice-group h4 { margin: 0 0 2px; font-size: 13px; color: #27435f; }
