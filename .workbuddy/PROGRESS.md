@@ -150,6 +150,13 @@
 - [x] UI 披露：选股与研判页加入“量化研究信号、不是收益保证、新旧算法均未通过可靠性验收”；买入机会未验收提示；附件解析状态显示；tsc 0 错、npm run build 通过
 - [x] 真机 GUI 点击验收未执行（如实列为用户检查事项）；报告 `reports/stock-v2/最终整改验收报告.md`
 
+### S2.0 投资理念统领·产品重建最终口令（2026-12-25 05:00，调查阶段，未完成）
+- [x] 施工前保护：创建回退标签 `before-price-first-rectification-20261225`（指向 `591510f8`），原有 `final-acceptance-f3849656`、`checkpoint-20261224-before-refactor` 保留；写入最高原则 `.workbuddy/PRICE_FIRST_RULE.md`
+- [x] 原始算法源码追踪：本地 Git 仅有初始应用提交与 `7ad50a9d`（首次加入股票研究，无 structure/B1/B2/B3），随后直接是 `f6f271ca` checkpoint（已包含 B1/B2/B3 与 `structure-5-confirmed`）；本地历史中**未找到** B1/B2/B3 之前的简化 B/S/观察算法源码，需从其他历史副本/备份继续查证，不得自行编造
+- [x] 原有专业图表/分时：checkpoint 中已有 `src/stock-structure.tsx`、`stock-research-main.tsx`（含分时/日线K/图表交互）等旧前端资产，尚未恢复接入；当前 V2 研判窗为折线图
+- [ ] 其余阶段（统一行情层/原始算法恢复/历史K线信号/值博率独立计算与反算等待价/观察名单/图表恢复/界面重做/AI主动研究/性能优化/真机截图验收/Windows 安装包打包）本轮因会话容量不足未执行，保留待续
+- 结论：本轮未新增功能交付、未打包新安装包、未做真机截图验收；可运行版本仍为 `591510f8` 对应 `src-tauri/target/release/app.exe`，不得宣称本最终口令已验收通过
+
 ## HOLD 挂起项
 
 | 项 | 阻塞原因 | 已尝试 | 解除条件 | 记录时间 |
