@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "stock-v2",
+  "description": "智能买卖点 V2 窗口权限",
+  "windows": ["stock-v2"],
+  "permissions": ["core:event:default", "core:window:allow-hide"]
+}

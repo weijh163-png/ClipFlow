@@ -1,0 +1,428 @@
+import { createRoot } from "react-dom/client"
+import { useEffect, useMemo, useState } from "react"
+import { invoke } from "@tauri-apps/api/core"
+import { CartesianGrid, ComposedChart, Line, ReferenceDot, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
+import "./stock-v2.css"
+
+type Signal = {
+  id: string; code: string; kind: string; state: string; signal_date: string; confirm_date: string
+  price: number; reason: string; algo_version: string; data_version: string; variant: string
+  factors: string[]; stop: number | null
+}
+type Trade = {
+  code: string; variant: string; status: string; signal_date: string; entry_date?: string | null
+  entry_price?: number | null; exit_date?: string | null; exit_price?: number | null
+  shares: number; fees: number; net_return?: number | null; mae?: number | null; mfe?: number | null
+  holding_days?: number | null; exit_reason: string; delayed_days: number
+  unfilled_reason?: string | null; touched_minus8_20d?: boolean | null; buy_reason: string
+}
+type BarRow = { time: string; open: number; high: number; low: number; close: number; volume: number }
+type Analysis = {
+  code: string; name: string; variant: string; production: string; algoVersion: string; dataVersion: string
+  bars: BarRow[]; from: string | null; through: string | null; lastClose: number | null
+  drawdown120: number | null; drawdown250: number | null
+  pricePercentile: { below: number; samples: number; through: string | null }
+  finalState: string; signals: Signal[]; trades: Trade[]; dataNotes: string[]
+}
+type SelectRow = {
+  code: string; name: string; price: number | null; drawdown120: number | null; drawdown250: number | null
+  pricePercentile: number | null; valuationPercentile: number | null; valuationNote: string
+  odds: number; oddsRank: number | null; oddsPercentile: number | null; oddsTier: string
+  state: string; latestSignal: Signal | null; v4Trades: number; v4MeanNet: number | null
+  v4WinRate: number | null; v4Touch8: number | null; bars: number; from: string; through: string
+  riskFlags: string[]; policyTag: string; policyNote: string
+}
+type SelectResult = {
+  generatedAt: string; cascade: Record<string, number>; totalCandidates: number; rows: SelectRow[]
+  odds: { session: string; complete: boolean; comparable: number; note: string }
+  filters: { minDrawdown: number; minOdds: number; requireBuy: boolean; excludeRisk: boolean }
+  dataGaps: string[]
+}
+type Metrics = {
+  settled: number; unfilled: number; pending: number; win_rate: number | null; mean_net: number | null
+  median_net: number | null; avg_win: number | null; avg_loss: number | null; payoff: number | null
+  avg_mae: number | null; mean_over_mae: number | null; touch_minus8_20d: number | null
+  avg_holding_days: number | null; signal_frequency: number | null; unfilled_rate: number | null
+  delayed_rate: number | null; profit_giveback: number | null; worst: number | null; best: number | null
+}
+type VariantReport = {
+  label: string; description: string; overall: Metrics; segments: Record<string, Metrics>
+  regimes: Record<string, Metrics>; portfolio: Record<string, { capital: number; trades_taken: number; trades_skipped: number; final_equity: number; total_return: number; max_drawdown: number }>
+  sample_trades: Trade[]; worst_trades: Trade[]
+}
+type ValidationReport = {
+  algoVersion: string; dataVersion: string; generatedAt: string; stocks: number; bars: number; tradingDays: number
+  dataSpan: { from: string; to: string }
+  split: { devEnd: string; validationEnd: string; devDays: number; validationDays: number; oosDays: number }
+  dataQuality: { warnings: string[]; zero_volume_bars: number; flat_bars: number; extreme_moves: number; stale_stocks: number; stocks_under_120_bars: number; st_named_stocks: number; delisted_covered: boolean }
+  variants: Record<string, VariantReport>
+  acceptance: { candidate: string; baseline: string; segment: string; no_lookahead_verified: boolean; passed: boolean; production_algorithm: string; note: string; gates: { name: string; passed: boolean; detail: string }[] }
+  conclusions: string[]
+  tradeFiles: Record<string, string>
+}
+type SavedReport = { found: boolean; note?: string; observed?: string; run?: { mode?: string; deep?: boolean; period?: string }; markdown?: string; sections?: Record<string, string> }
+
+const pct = (value: number | null | undefined, digits = 1) => value == null ? "—" : `${(value * 100).toFixed(digits)}%`
+const price = (value: number | null | undefined) => value == null ? "—" : value.toFixed(2)
+const kindLabel = (kind: string) => kind === "observe" ? "观察" : kind === "buy" ? "买入" : kind === "sell" ? "卖出" : kind
+const kindColor = (kind: string) => kind === "buy" ? "#c0392b" : kind === "sell" ? "#1e8449" : "#d99a00"
+const stateColor = (state: string) => state === "模拟持仓" || state === "买入待执行" ? "#c0392b" : state === "卖出待执行" || state === "冷却" ? "#1e8449" : state === "观察中" ? "#b98200" : "#5b6b7c"
+const netClass = (value: number | null | undefined) => value == null ? "" : value > 0 ? "v2-red" : value < 0 ? "v2-green" : ""
+
+const tabs = [
+  { key: "select", label: "智能选股" },
+  { key: "research", label: "个股研判" },
+  { key: "validation", label: "历史验证" },
+] as const
+type TabKey = typeof tabs[number]["key"]
+
+function SelectTab({ onOpen }: { onOpen: (code: string) => void }) {
+  const [minDrawdown, setMinDrawdown] = useState(30)
+  const [minOdds, setMinOdds] = useState(1.2)
+  const [requireBuy, setRequireBuy] = useState(true)
+  const [excludeRisk, setExcludeRisk] = useState(true)
+  const [data, setData] = useState<SelectResult>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const load = async () => {
+    setBusy(true); setError("")
+    try {
+      const result = await invoke<SelectResult>("stock_v2_select", {
+        options: { minDrawdown: minDrawdown / 100, minOdds, requireBuy, excludeRisk, limit: 300 },
+      })
+      setData(result)
+    } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
+  }
+  useEffect(() => { void load() }, [])
+  return <section className="v2-section">
+    <div className="v2-card v2-filters">
+      <label>阶段回撤 ≥ <input type="number" min={0} max={90} value={minDrawdown} onChange={event => setMinDrawdown(Number(event.target.value))} />%</label>
+      <label>值博率 ≥ <input type="number" min={0} max={5} step={0.1} value={minOdds} onChange={event => setMinOdds(Number(event.target.value))} /></label>
+      <label><input type="checkbox" checked={requireBuy} onChange={event => setRequireBuy(event.target.checked)} /> 仅看后台质量买点（买入待执行 / 模拟持仓）</label>
+      <label><input type="checkbox" checked={excludeRisk} onChange={event => setExcludeRisk(event.target.checked)} /> 排除 ST / 退市 / 面值风险</label>
+      <button className="v2-primary" disabled={busy} onClick={() => void load()}>{busy ? "筛选中…" : "重新选股"}</button>
+    </div>
+    <p className="v2-note">
+      默认偏好：阶段回撤≥30%、值博率≥1.2、智能买点达后台质量要求、无重大风险。回撤 30% 只是选股偏好，不是买卖点的门槛。
+      默认按「历史验证表现 + 值博率」综合排序；十五五关联只作信息列，不参与筛选、评分、排序或买卖点计算。
+    </p>
+    {error && <p className="v2-error">{error}</p>}
+    {data && <>
+      <div className="v2-card v2-summary">
+        <span>全市场 <b>{data.cascade.total}</b> 只</span>
+        <span>回撤通过 <b>{data.cascade.passDrawdown}</b></span>
+        <span>值博率通过 <b>{data.cascade.passOdds}</b></span>
+        <span>买点通过 <b>{data.cascade.passBuy}</b></span>
+        <span>无风险 <b>{data.cascade.passRisk}</b></span>
+        <span>最终入选 <b>{data.cascade.final}</b></span>
+        <span className="v2-muted">值博率快照 {data.odds.session || "—"} · 可比 {data.odds.comparable} 只 · {data.generatedAt}</span>
+      </div>
+      <div className="v2-card">
+        <p className="v2-note">{data.odds.note}。{data.dataGaps.slice(0, 2).join("；")}</p>
+        <div className="v2-table-wrap">
+          <table className="v2-table">
+            <thead><tr>
+              <th>代码 / 名称</th><th>价格</th><th>120日回撤</th><th>近1年价格分位</th><th>值博率</th>
+              <th>全市场分位</th><th>历史估值分位</th><th>智能状态</th><th>V4历史验证</th><th>风险</th><th>十五五（仅信息）</th>
+            </tr></thead>
+            <tbody>
+              {data.rows.map(row => <tr key={row.code} className="v2-click-row" onClick={() => onOpen(row.code)}>
+                <td><b>{row.code}</b> {row.name}</td>
+                <td>{price(row.price)}</td>
+                <td>{pct(row.drawdown120)}</td>
+                <td>{row.pricePercentile == null ? "—" : `${(row.pricePercentile * 100).toFixed(0)}%`}</td>
+                <td>{row.odds.toFixed(2)} <span className={`v2-badge ${row.oddsTier === "special" ? "v2-badge-special" : row.oddsTier === "key" ? "v2-badge-key" : "v2-badge-normal"}`}>{row.oddsTier === "special" ? "★★ ≥2" : row.oddsTier === "key" ? "★ ≥1.5" : "—"}</span></td>
+                <td>{pct(row.oddsPercentile, 0)}</td>
+                <td className="v2-muted">资料不足</td>
+                <td><span className="v2-state" style={{ color: stateColor(row.state) }}>{row.state}</span>{row.latestSignal && <div className="v2-muted">{kindLabel(row.latestSignal.kind)} · {row.latestSignal.confirm_date}</div>}</td>
+                <td>{row.v4Trades} 笔 / 均 {pct(row.v4MeanNet)} / 胜 {pct(row.v4WinRate, 0)}</td>
+                <td>{row.riskFlags.length ? row.riskFlags.join("；") : "无粗筛风险"}</td>
+                <td className="v2-muted">{row.policyTag}</td>
+              </tr>)}
+              {!data.rows.length && <tr><td colSpan={11} className="v2-muted">当前条件下没有入选股票。可放宽回撤或值博率条件，或关闭「仅看后台质量买点」。</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </>}
+  </section>
+}
+
+function SignalDetail({ signal, trades }: { signal: Signal; trades: Trade[] }) {
+  const related = trades.find(trade => trade.variant === signal.variant && trade.signal_date === signal.confirm_date)
+  return <div className="v2-card v2-signal-detail">
+    <h3><span style={{ color: kindColor(signal.kind) }}>{kindLabel(signal.kind)}</span> · {signal.confirm_date} · 收盘价 {signal.price.toFixed(2)}</h3>
+    <p>{signal.reason}</p>
+    <p className="v2-muted">结构锚定日 {signal.signal_date} · 状态 {signal.state} · 算法 {signal.algo_version} · 数据 {signal.data_version}</p>
+    {signal.factors.length > 0 && <p className="v2-muted">依据：{signal.factors.map(factor => ({
+      czsc_bottom: "CZSC 底部结构", weekly_trend: "已完成周线趋势", macd_momentum: "MACD 动能", volume_obv: "量价 / OBV",
+      market_breadth: "市场环境宽度", relative_strength: "相对强弱", chandelier: "Chandelier Exit", structure_exit: "CZSC 结构退出", reobserve: "重新观察",
+    } as Record<string, string>)[factor] ?? factor).join("、")}</p>}
+    {related && <p className="v2-muted">对应模拟交易：{related.status === "settled" ? `${related.entry_date ?? "—"} 买入 ${price(related.entry_price)} → ${related.exit_date ?? "—"} 卖出 ${price(related.exit_price)}，净收益 ${pct(related.net_return, 2)}（${related.exit_reason}）` : related.status === "unfilled" ? `未成交：${related.unfilled_reason ?? "—"}` : `持仓中 / 待执行：${related.exit_reason}`}</p>}
+  </div>
+}
+
+function ResearchTab({ initialCode }: { initialCode?: string }) {
+  const [code, setCode] = useState(initialCode ?? "")
+  const [analysis, setAnalysis] = useState<Analysis>()
+  const [selected, setSelected] = useState<Signal>()
+  const [odds, setOdds] = useState<{ net: number; rank: number | null; price: number }>()
+  const [saved, setSaved] = useState<SavedReport>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const search = async (value?: string) => {
+    const target = (value ?? code).trim()
+    if (!/^\d{6}$/.test(target)) { setError("请输入 6 位 A 股代码"); return }
+    setBusy(true); setError(""); setSaved(undefined); setOdds(undefined); setSelected(undefined)
+    try {
+      const result = await invoke<Analysis>("stock_v2_analysis", { code: target, variant: "V4" })
+      setAnalysis(result); setCode(target)
+      const last = result.signals.slice().reverse().find(signal => signal.kind !== "observe") ?? result.signals.at(-1)
+      setSelected(last)
+      void invoke<{ rows: Record<string, { net: number; rank: number | null; price: number }> }>("stock_odds_reference", { codes: [target], prepare: false, asOf: null })
+        .then(response => { const row = response.rows?.[target]; if (row) setOdds(row) }).catch(() => undefined)
+    } catch (reason) { setError(String(reason)) } finally { setBusy(false) }
+  }
+  useEffect(() => { if (initialCode) void search(initialCode) }, [initialCode])
+  const loadReport = async () => {
+    if (!analysis) return
+    try { setSaved(await invoke<SavedReport>("stock_v2_report", { code: analysis.code })) } catch (reason) { setError(String(reason)) }
+  }
+  const chartData = useMemo(() => analysis?.bars.map(bar => ({ ...bar, label: bar.time.slice(5) })) ?? [], [analysis])
+  const signalsOnChart = useMemo(() => (analysis?.signals ?? []).filter(signal => signal.confirm_date >= (analysis?.bars[0]?.time ?? "")), [analysis])
+  const latest = analysis?.signals.at(-1)
+  return <section className="v2-section">
+    <form className="v2-card v2-filters" onSubmit={event => { event.preventDefault(); void search() }}>
+      <label>股票代码 <input value={code} maxLength={6} onChange={event => setCode(event.target.value)} placeholder="例如 600000" /></label>
+      <button className="v2-primary" disabled={busy}>{busy ? "计算中…" : "开始研判"}</button>
+      <span className="v2-muted">本地确定性计算（CZSC + 多周期 + 动能量价环境 + Chandelier Exit），不调用 AI，不改写正式历史买卖点。</span>
+    </form>
+    {error && <p className="v2-error">{error}</p>}
+    {analysis && <>
+      <div className="v2-card v2-verdict">
+        <div className="v2-verdict-head">
+          <div>
+            <h2>{analysis.name || analysis.code} <span className="v2-muted">{analysis.code}</span></h2>
+            <p>最新收盘 <b>{price(analysis.lastClose)}</b> · 数据截至 {analysis.through} · 共 {analysis.bars.length} 根日线 · 算法 {analysis.algoVersion} · 数据 {analysis.dataVersion}</p>
+          </div>
+          <span className="v2-state-big" style={{ color: stateColor(analysis.finalState) }}>{analysis.finalState}</span>
+        </div>
+        {latest
+          ? <p><b style={{ color: kindColor(latest.kind) }}>最新信号：{kindLabel(latest.kind)}</b>（{latest.confirm_date} 确认，收盘 {latest.price.toFixed(2)}）— {latest.reason}</p>
+          : <p className="v2-muted">全库区间内没有形成已确认的观察信号。</p>}
+        <p className="v2-note">正式状态：{analysis.production.startsWith("V4") ? "新算法已通过样本外验收（正式算法 V4）" : "新算法未通过样本外验收，旧算法仍为正式算法；本页展示新算法研究结果，不构成替换"}。</p>
+      </div>
+
+      <div className="v2-grid2">
+        <div className="v2-card">
+          <h3>价格吸引力区</h3>
+          <ul className="v2-kv">
+            <li><span>120 日回撤</span><b>{pct(analysis.drawdown120)}</b></li>
+            <li><span>250 日回撤</span><b>{pct(analysis.drawdown250)}</b></li>
+            <li><span>近 1 年价格分位</span><b>{analysis.pricePercentile.samples ? `${(analysis.pricePercentile.below / analysis.pricePercentile.samples * 100).toFixed(0)}%（${analysis.pricePercentile.below}/${analysis.pricePercentile.samples}）` : "—"}</b></li>
+            <li><span>值博率（同一统计日）</span><b>{odds ? `${odds.net.toFixed(2)}（全市场排名 ${odds.rank ?? "—"}）` : "未准备快照"}</b></li>
+            <li><span>历史估值分位</span><b className="v2-muted">资料不足（未接入全市场 PE/PB 历史序列）</b></li>
+          </ul>
+          <p className="v2-note">价格分位基于库内约 1 年的前复权收盘价，只代表这段区间，不是上市以来全历史分位。历史估值分位缺失时不填 0、不参与排序。</p>
+        </div>
+        <div className="v2-card">
+          <h3>交易纪律</h3>
+          <ul className="v2-kv">
+            <li><span>购买确认</span><b>收盘确认，最早下一交易日尝试执行</b></li>
+            <li><span>不追高</span><b>停牌 / 开盘涨停不虚构成交，5 个交易日内无法成交则失效</b></li>
+            <li><span>卖出两条路径</span><b>CZSC 结构性退出 · Chandelier Exit（ATR22 / 22日最高 / 3倍）</b></li>
+            <li><span>成本</span><b>佣金万三最低 5 元 · 双边滑点各 0.1% · 印花税卖出 0.05%</b></li>
+          </ul>
+        </div>
+      </div>
+
+      <div className="v2-card">
+        <h3>K 线与历史信号 <span className="v2-muted">（黄=观察，红=买入，绿=卖出 · 点击圆点或下方标签查看详情）</span></h3>
+        <div className="v2-chart">
+          <ResponsiveContainer width="100%" height={300}>
+            <ComposedChart data={chartData} margin={{ top: 12, right: 12, bottom: 4, left: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e5eaf0" />
+              <XAxis dataKey="label" tick={{ fontSize: 11 }} minTickGap={28} />
+              <YAxis domain={["auto", "auto"]} tick={{ fontSize: 11 }} width={52} />
+              <Tooltip formatter={(value: unknown) => Number(value).toFixed(2)} labelFormatter={label => `日期 ${label}`} />
+              <Line type="monotone" dataKey="close" stroke="#3b4a5a" dot={false} strokeWidth={1.6} name="收盘价" />
+              {signalsOnChart.map(signal => <ReferenceDot key={signal.id} x={signal.confirm_date.slice(5)} y={signal.price} r={5}
+                fill={kindColor(signal.kind)} stroke="#fff" strokeWidth={1.5} className="v2-dot" onClick={() => setSelected(signal)} />)}
+            </ComposedChart>
+          </ResponsiveContainer>
+        </div>
+        <div className="v2-signal-list">
+          {signalsOnChart.slice().reverse().map(signal => <button key={signal.id} className={`v2-chip ${selected?.id === signal.id ? "v2-chip-active" : ""}`}
+            style={{ borderColor: kindColor(signal.kind) }} onClick={() => setSelected(signal)}>
+            <span style={{ color: kindColor(signal.kind) }}>{kindLabel(signal.kind)}</span> {signal.confirm_date.slice(5)} · {signal.price.toFixed(2)}
+          </button>)}
+        </div>
+        {selected && <SignalDetail signal={selected} trades={analysis.trades} />}
+      </div>
+
+      <div className="v2-card">
+        <h3>个股历史验证（同一算法 V4）</h3>
+        <div className="v2-table-wrap">
+          <table className="v2-table">
+            <thead><tr><th>状态</th><th>信号日</th><th>成交日 / 价格</th><th>卖出日 / 价格</th><th>净收益</th><th>最大不利偏移</th><th>20日内-8%</th><th>持有天数</th><th>退出 / 未成交原因</th></tr></thead>
+            <tbody>
+              {analysis.trades.slice().reverse().map((trade, index) => <tr key={`${trade.signal_date}:${index}`}>
+                <td>{trade.status === "settled" ? "已平仓" : trade.status === "unfilled" ? "未成交" : "持仓中"}</td>
+                <td>{trade.signal_date}</td>
+                <td>{trade.entry_date ?? "—"} / {price(trade.entry_price)}</td>
+                <td>{trade.exit_date ?? "—"} / {price(trade.exit_price)}</td>
+                <td className={netClass(trade.net_return)}>{pct(trade.net_return, 2)}</td>
+                <td>{pct(trade.mae)}</td>
+                <td>{trade.touched_minus8_20d == null ? "—" : trade.touched_minus8_20d ? "是" : "否"}</td>
+                <td>{trade.holding_days ?? "—"}</td>
+                <td>{trade.status === "unfilled" ? trade.unfilled_reason : trade.exit_reason}{trade.delayed_days > 0 ? `（延迟 ${trade.delayed_days} 个交易日）` : ""}</td>
+              </tr>)}
+              {!analysis.trades.length && <tr><td colSpan={9} className="v2-muted">这段历史区间内该算法没有产生交易。</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <p className="v2-note">
+          {analysis.dataNotes.join("；")}。失败案例同样保留在上表（负收益、未成交、延迟均在列），不删除、不修饰。
+        </p>
+      </div>
+
+      <div className="v2-card">
+        <h3>行业 / 公司 / 政策 / 公告深度研究</h3>
+        <p className="v2-note">本地只做确定性计算与资料整理；行业前景、公司业务、十五五与公告的深度研究由主股票研判窗口的 AI 专家完成。这里引用主界面最近一次保存的研判结果，AI 结论不会改写本页的正式买卖点。</p>
+        <p className="v2-note">数据缺口：本地尚未接入公告正文及附件全文数据源，无法主动检索公告并给出确认结论；公告与基本面重大风险目前只能人工核对或借助主界面 AI 研判，页面不机械显示「待核实」。</p>
+        <button className="v2-button" onClick={() => void loadReport()}>读取已保存的 AI 研判</button>
+        {saved && (saved.found ? <div className="v2-saved">
+          <p className="v2-muted">保存时间 {saved.observed ?? "—"} · 模式 {saved.run?.deep ? "专家深度" : saved.run?.mode ?? "—"} · 周期 {saved.run?.period ?? "—"}</p>
+          {saved.sections && Object.entries(saved.sections).map(([name, text]) => <details key={name} className="v2-expert">
+            <summary>{name}</summary><pre>{text}</pre>
+          </details>)}
+          {saved.markdown && <pre className="v2-markdown">{saved.markdown}</pre>}
+        </div> : <p className="v2-muted">{saved.note}</p>)}
+      </div>
+    </>}
+  </section>
+}
+
+function MetricCells({ metrics, portfolio }: { metrics?: Metrics; portfolio?: { total_return: number; max_drawdown: number; trades_taken: number; trades_skipped: number } }) {
+  if (!metrics) return <td colSpan={8}>—</td>
+  return <>
+    <td>{metrics.settled} <span className="v2-muted">/ 未成交 {metrics.unfilled}</span></td>
+    <td className={netClass(metrics.mean_net)}>{pct(metrics.mean_net, 2)}</td>
+    <td className={netClass(metrics.median_net)}>{pct(metrics.median_net, 2)}</td>
+    <td>{pct(metrics.win_rate, 0)}</td>
+    <td>{metrics.payoff == null ? "—" : metrics.payoff.toFixed(2)}</td>
+    <td>{pct(metrics.avg_mae, 2)}</td>
+    <td>{pct(metrics.touch_minus8_20d, 1)}</td>
+    <td>{portfolio ? `${pct(portfolio.total_return, 1)} / 回撤 ${pct(portfolio.max_drawdown, 1)}` : "—"}</td>
+  </>
+}
+
+function ValidationTab() {
+  const [report, setReport] = useState<ValidationReport>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const [segment, setSegment] = useState("oos(后20%)")
+  const load = async (force: boolean) => {
+    setBusy(true); setError("")
+    try { setReport(await invoke<ValidationReport>("stock_v2_validation", { force })) }
+    catch (reason) { setError(String(reason)) } finally { setBusy(false) }
+  }
+  useEffect(() => { void load(false) }, [])
+  const labels = ["V0", "V1", "V2", "V3", "V4", "R1", "R2"]
+  return <section className="v2-section">
+    <div className="v2-card v2-filters">
+      <label>评估分段 <select value={segment} onChange={event => setSegment(event.target.value)}>
+        <option value="dev(前60%)">开发段（前 60%）</option>
+        <option value="validation(中20%)">验证段（中 20%）</option>
+        <option value="oos(后20%)">样本外（后 20%，验收依据）</option>
+      </select></label>
+      <button className="v2-button" disabled={busy} onClick={() => void load(true)}>{busy ? "计算中…（全市场约 1–3 分钟）" : "重新运行全市场验证"}</button>
+      {report && <span className="v2-muted">算法 {report.algoVersion} · 数据版本 {report.dataVersion} · 生成于 {report.generatedAt}</span>}
+    </div>
+    {error && <p className="v2-error">{error}</p>}
+    {busy && !report && <p className="v2-note">首次生成验证报告需要读取全市场约 5579 只股票日线并回放 V0~V4 与两个参考策略，请稍候。</p>}
+    {report && <>
+      <div className={`v2-card v2-banner ${report.acceptance.passed ? "v2-banner-ok" : "v2-banner-warn"}`}>
+        <h3>{report.acceptance.passed ? "样本外验收通过" : "样本外验收未通过"}</h3>
+        <p><b>正式算法：</b>{report.acceptance.production_algorithm}</p>
+        <p>{report.acceptance.note}</p>
+        <p className="v2-muted">候选 {report.acceptance.candidate} · 对照 {report.acceptance.baseline} · 验收分段 {report.acceptance.segment} · 无未来函数检查：{report.acceptance.no_lookahead_verified ? "通过" : "未通过"}</p>
+      </div>
+      <div className="v2-card">
+        <h3>上线门槛逐项核对</h3>
+        <table className="v2-table">
+          <thead><tr><th>门槛</th><th>结果</th><th>详情</th></tr></thead>
+          <tbody>{report.acceptance.gates.map(gate => <tr key={gate.name}>
+            <td>{gate.name}</td><td className={gate.passed ? "v2-red" : "v2-green"}>{gate.passed ? "通过" : "未通过"}</td><td>{gate.detail}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+      <div className="v2-card">
+        <h3>V0~V4 递进对照与参考策略 <span className="v2-muted">{report.dataSpan.from} 至 {report.dataSpan.to} · {report.tradingDays} 个交易日 · {report.stocks} 只股票 · {report.bars} 根日线</span></h3>
+        <p className="v2-note">时间切分：开发段至 {report.split.devEnd}（{report.split.devDays} 日）· 验证段至 {report.split.validationEnd}（{report.split.validationDays} 日）· 样本外 {report.split.oosDays} 日。顺序固定，不打乱、不调参。</p>
+        <div className="v2-table-wrap">
+          <table className="v2-table">
+            <thead><tr><th>版本</th><th>已平仓 / 未成交</th><th>平均净收益</th><th>中位净收益</th><th>胜率</th><th>盈亏比</th><th>平均MAE</th><th>20日-8%触及</th><th>组合收益 / 最大回撤</th></tr></thead>
+            <tbody>
+              {labels.map(label => {
+                const item = report.variants[label]
+                if (!item) return null
+                return <tr key={label}>
+                  <td><b>{label}</b><div className="v2-muted v2-desc">{item.description}</div></td>
+                  <MetricCells metrics={item.segments[segment]} portfolio={item.portfolio[segment]} />
+                </tr>
+              })}
+            </tbody>
+          </table>
+        </div>
+        <p className="v2-note">盈亏比 = 平均盈利 / |平均亏损|；20日-8%触及 = 买入后 20 个交易日内最低价触及买入价 -8% 的比例；组合为 50 万资金、每笔 5 万、按开盘成交与资金约束逐日盯市。分段组合各自以 50 万独立起算。</p>
+      </div>
+      <div className="v2-card">
+        <h3>数据质量与缺口（如实披露）</h3>
+        <ul className="v2-list">
+          {report.dataQuality.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+          <li>零成交量 K 线 {report.dataQuality.zero_volume_bars} 根；单根高低价相同（涨跌停/停牌近似）{report.dataQuality.flat_bars} 根；单日波动 ≥9.5% {report.dataQuality.extreme_moves} 次；末端落后超过 5 个交易日 {report.dataQuality.stale_stocks} 只；名称含 ST {report.dataQuality.st_named_stocks} 只；含已退市股：{report.dataQuality.delisted_covered ? "是" : "否"}。</li>
+          <li>交易明细已导出：{Object.entries(report.tradeFiles).map(([label, file]) => `${label} → ${file}`).join("；") || "尚未写出"}</li>
+        </ul>
+      </div>
+      <div className="v2-card">
+        <h3>结论</h3>
+        <ol className="v2-list">{report.conclusions.map((line, index) => <li key={index}>{line}</li>)}</ol>
+      </div>
+      {report.variants.V4 && <div className="v2-card">
+        <h3>V4 样本外失败案例（最差 20 笔）</h3>
+        <div className="v2-table-wrap">
+          <table className="v2-table">
+            <thead><tr><th>代码</th><th>信号日</th><th>买入日 / 价</th><th>卖出日 / 价</th><th>净收益</th><th>MAE</th><th>20日-8%</th><th>退出原因</th></tr></thead>
+            <tbody>{report.variants.V4.worst_trades.map((trade, index) => <tr key={index}>
+              <td>{trade.code}</td><td>{trade.signal_date}</td><td>{trade.entry_date ?? "—"} / {price(trade.entry_price)}</td>
+              <td>{trade.exit_date ?? "—"} / {price(trade.exit_price)}</td><td className={netClass(trade.net_return)}>{pct(trade.net_return, 2)}</td>
+              <td>{pct(trade.mae)}</td><td>{trade.touched_minus8_20d ? "是" : "否"}</td><td>{trade.exit_reason}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </div>}
+    </>}
+  </section>
+}
+
+function App() {
+  const [tab, setTab] = useState<TabKey>("select")
+  const [researchCode, setResearchCode] = useState<string>()
+  return <main className="v2-page">
+    <header className="v2-header">
+      <div>
+        <h1>智能买卖点 <span>V2</span></h1>
+        <p>成熟开源算法 + 真实历史验证 · 本地确定性计算，AI 负责研究与解释</p>
+      </div>
+      <nav className="v2-tabs">
+        {tabs.map(item => <button key={item.key} className={tab === item.key ? "v2-tab v2-tab-active" : "v2-tab"} onClick={() => setTab(item.key)}>{item.label}</button>)}
+      </nav>
+    </header>
+    {tab === "select" && <SelectTab onOpen={code => { setResearchCode(code); setTab("research") }} />}
+    {tab === "research" && <ResearchTab initialCode={researchCode} />}
+    {tab === "validation" && <ValidationTab />}
+  </main>
+}
+
+createRoot(document.getElementById("root")!).render(<App />)

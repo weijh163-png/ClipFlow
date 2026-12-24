@@ -1295,6 +1295,7 @@ function App() {
         {!office.covered &&
         <button className="sr-button" aria-expanded={settings} onClick={() => setSettings(!settings)}>研判设置</button>
         }
+        {!office.covered && <button className="sr-button" onClick={() => void invoke("stock_v2_open").catch(reason => showError(String(reason)))}>智能买卖点 V2</button>}
       </div>
     </header>
     {office.covered && <section className="sr-panel">

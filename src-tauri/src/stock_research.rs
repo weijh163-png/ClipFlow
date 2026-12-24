@@ -16,6 +16,9 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 mod czsc_engine;
+mod v2_indicators;
+mod v2_signal;
+mod v2_backtest;
 mod model_matching;
 mod market_index;
 mod market_odds;
@@ -1153,6 +1156,94 @@ pub async fn stock_quick_selection(
     let dir = root(window.app_handle())?;
     tauri::async_runtime::spawn_blocking(move || structure_index::selection_refresh(&dir, pool, known_generation.as_deref(), prices_only.unwrap_or(false)).map_err(err))
         .await.map_err(err)?
+}
+
+const V2_WINDOW: &str = "stock-v2";
+
+#[tauri::command]
+pub async fn stock_v2_open(app: AppHandle) -> Result<(), String> {
+    let _access = STOCK_WINDOW_ACCESS.lock().await;
+    if let Some(window) = app.get_webview_window(V2_WINDOW) {
+        window.unminimize().map_err(err)?;
+        window.show().map_err(err)?;
+        return window.set_focus().map_err(err);
+    }
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        V2_WINDOW,
+        tauri::WebviewUrl::App("stock-v2.html".into()),
+    )
+    .title("智能买卖点 V2")
+    .inner_size(1180.0, 860.0)
+    .min_inner_size(860.0, 600.0)
+    .center()
+    .build()
+    .map_err(err)?;
+    Ok(())
+}
+
+fn require_v2_window(window: &WebviewWindow) -> Result<(), String> {
+    if matches!(window.label(), WINDOW | V2_WINDOW) {
+        Ok(())
+    } else {
+        Err("请在股票研判窗口使用。".into())
+    }
+}
+
+#[tauri::command]
+pub async fn stock_v2_validation(window: WebviewWindow, force: Option<bool>) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        v2_backtest::validate(&dir, force.unwrap_or(false)).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_v2_analysis(
+    window: WebviewWindow,
+    code: String,
+    variant: Option<String>,
+) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let code = code.trim().to_string();
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("请输入 6 位 A 股代码。".into());
+    }
+    let dir = root(window.app_handle())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        v2_backtest::stock_analysis(&dir, &code, variant.as_deref()).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_v2_select(
+    window: WebviewWindow,
+    options: Option<v2_backtest::SelectOptions>,
+) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    let options = options.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || v2_backtest::select(&dir, &options).map_err(err))
+        .await
+        .map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stock_v2_report(window: WebviewWindow, code: String) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let code = code.trim().to_string();
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("请输入 6 位 A 股代码。".into());
+    }
+    let dir = root(window.app_handle())?;
+    tauri::async_runtime::spawn_blocking(move || v2_backtest::latest_report(&dir, &code))
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]

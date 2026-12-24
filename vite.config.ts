@@ -26,6 +26,7 @@ export default defineConfig({
         note: resolve(__dirname, 'note.html'),
         council: resolve(__dirname, 'council.html'),
         'stock-research': resolve(__dirname, 'stock-research.html'),
+        'stock-v2': resolve(__dirname, 'stock-v2.html'),
       }
     }
   }
