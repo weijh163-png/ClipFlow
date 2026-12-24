@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client"
 import { useEffect, useMemo, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { CartesianGrid, ComposedChart, Line, ReferenceDot, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
+import { KlineChart } from "./stock-kline"
 import "./stock-v2.css"
 
 type Signal = {
@@ -40,6 +40,7 @@ type Analysis = {
   drawdown120: number | null; drawdown250: number | null
   pricePercentile: { below: number; samples: number; through: string | null }
   finalState: string; signals: Signal[]; trades: Trade[]; dataNotes: string[]; valuation: Valuation; notices: NoticesInfo
+  odds?: { available: boolean; net: number | null; target?: number; downside?: number; stop?: number; price?: number; ceilingFor1_2?: number; refPrices?: Record<string, number>; distancePctToRef?: Record<string, number>; note?: string; formula?: string }
   deepResearch?: DeepResearch | null; formalBuy?: FormalBuy; industry?: string | null
   valuationPolicy?: { metric: string; label: string; category: string; reason: string }
   signalOdds?: { id: string; confirmDate: string; signalPrice: number; netAtSignal: number | null; ceilingFor1_2?: number; reaches1_2?: boolean; note: string }[]
@@ -357,9 +358,10 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
       await search(analysis.code)
     } catch (reason) { setError(String(reason)) } finally { setResearchBusy(false) }
   }
-  const chartData = useMemo(() => analysis?.bars.map(bar => ({ ...bar, label: bar.time.slice(5) })) ?? [], [analysis])
   const signalsOnChart = useMemo(() => (analysis?.signals ?? []).filter(signal => signal.confirm_date >= (analysis?.bars[0]?.time ?? "")), [analysis])
   const latest = analysis?.signals.at(-1)
+  const localOdds = analysis?.odds
+  const shownOdds = odds?.net ?? localOdds?.net ?? null
   return <section className="v2-section">
     <form className="v2-card v2-filters" onSubmit={event => { event.preventDefault(); void search() }}>
       <label>股票代码 <input value={code} maxLength={6} onChange={event => setCode(event.target.value)} placeholder="例如 600000" /></label>
@@ -391,7 +393,12 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
             <li><span>120 日回撤</span><b>{pct(analysis.drawdown120)}</b></li>
             <li><span>250 日回撤</span><b>{pct(analysis.drawdown250)}</b></li>
             <li><span>近 1 年价格分位</span><b>{analysis.pricePercentile.samples ? `${(analysis.pricePercentile.below / analysis.pricePercentile.samples * 100).toFixed(0)}%（${analysis.pricePercentile.below}/${analysis.pricePercentile.samples}）` : "—"}</b></li>
-            <li><span>值博率（同一统计日）</span><b>{odds ? `${odds.net.toFixed(2)}（全市场排名 ${odds.rank ?? "—"}）` : "未准备快照"}</b></li>
+            <li><span>当前值博率（直接按原公式计算）</span><b>{shownOdds != null ? `${shownOdds.toFixed(2)} 倍（${shownOdds >= 2 ? "★★ 特殊关注" : shownOdds >= 1.5 ? "★ 重点关注" : shownOdds >= 1.2 ? "达到基础关注门槛" : "低于 1.2 默认门槛"}）` : (localOdds?.note ?? "资料不足")}</b></li>
+            <li><span>全市场值博率排名 / 分位</span><b>{odds ? `${odds.rank ?? "—"} 名（快照同日可比）` : "全市场快照未覆盖该股，不影响本股值博率"}</b></li>
+            {localOdds?.available && localOdds.refPrices && <>
+              {(["1.2", "1.5", "2.0"] as const).map(key => <li key={key}><span>值博率 {key} 倍参考关注价</span><b>{price(localOdds.refPrices![key])}{localOdds.distancePctToRef?.[key] ? `（现价高出 ${localOdds.distancePctToRef[key].toFixed(1)}%）` : "（当前已满足）"}</b></li>)}
+              <li><span>潜在收益空间 / 风险空间</span><b>{localOdds.target != null && localOdds.price ? `上行 ${((localOdds.target / localOdds.price - 1) * 100).toFixed(1)}% / 下行 ${((localOdds.downside! / localOdds.price - 1) * 100).toFixed(1)}%（阻力 ${price(localOdds.target)}，支撑 ${price(localOdds.downside)}）` : "—"}</b></li>
+            </>}
             <li><span>当前 PE_TTM / PB_MRQ</span><b>{analysis.valuation?.available ? `${analysis.valuation.peNegative ? `${analysis.valuation.pe?.toFixed(2)}（负值）` : analysis.valuation.pe?.toFixed(2) ?? "—"} / ${analysis.valuation.pb?.toFixed(2) ?? "—"}` : "资料不足"}</b></li>
             <li><span>历史估值分位（主口径）</span><b>{analysis.valuation?.available && analysis.valuation.primary?.percentile != null ? `${pct(analysis.valuation.primary.percentile, 0)}（${analysis.valuation.primary.years} 年 ${analysis.valuation.primary.metric}）` : analysis.valuation?.available ? "不可比（见右侧说明）" : "资料不足"}</b></li>
           </ul>
@@ -428,19 +435,7 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
 
       <div className="v2-card">
         <h3>K 线与历史信号 <span className="v2-muted">（黄=观察，红=买入，绿=卖出 · 点击圆点或下方标签查看详情）</span></h3>
-        <div className="v2-chart">
-          <ResponsiveContainer width="100%" height={300}>
-            <ComposedChart data={chartData} margin={{ top: 12, right: 12, bottom: 4, left: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e5eaf0" />
-              <XAxis dataKey="label" tick={{ fontSize: 11 }} minTickGap={28} />
-              <YAxis domain={["auto", "auto"]} tick={{ fontSize: 11 }} width={52} />
-              <Tooltip formatter={(value: unknown) => Number(value).toFixed(2)} labelFormatter={label => `日期 ${label}`} />
-              <Line type="monotone" dataKey="close" stroke="#3b4a5a" dot={false} strokeWidth={1.6} name="收盘价" />
-              {signalsOnChart.map(signal => <ReferenceDot key={signal.id} x={signal.confirm_date.slice(5)} y={signal.price} r={5}
-                fill={kindColor(signal.kind)} stroke="#fff" strokeWidth={1.5} className="v2-dot" onClick={() => setSelected(signal)} />)}
-            </ComposedChart>
-          </ResponsiveContainer>
-        </div>
+        <KlineChart bars={analysis.bars} signals={signalsOnChart.map(s => ({ id: s.id, kind: s.kind, confirm_date: s.confirm_date, price: s.price }))} selectedId={selected?.id} onSelect={id => { const hit = signalsOnChart.find(s => s.id === id); if (hit) setSelected(hit) }} />
         <div className="v2-signal-list">
           {signalsOnChart.slice().reverse().map(signal => <button key={signal.id} className={`v2-chip ${selected?.id === signal.id ? "v2-chip-active" : ""}`}
             style={{ borderColor: kindColor(signal.kind) }} onClick={() => setSelected(signal)}>

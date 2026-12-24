@@ -121,3 +121,5 @@
 .v2-subtab-active { background: #365e87; border-color: #365e87; color: #fff; }
 .v2-subtab-active b { color: #fff; }
 .v2-funnel { margin: 8px 0; background: #f8fafc; box-shadow: none; }
+.v2-kline-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.v2-kline { width: 100%; }

@@ -164,6 +164,24 @@ pub fn load_long_universe(root: &Path) -> Result<Option<(Vec<UniverseStock>, Str
 
 /// 单只股票行情（同样只用 `bars` 表）。
 pub fn load_stock(root: &Path, code: &str) -> Result<Option<UniverseStock>, String> {
+    // 统一权威行情：优先读取多年历史缓存 v2-history.sqlite3（约 745 万根），没有该股票时再回退日常行情库。
+    let history_path = root.join("v2-history.sqlite3");
+    if history_path.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(&history_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            let row: Option<(String, Vec<u8>)> = conn
+                .query_row("SELECT name, payload FROM bars WHERE code=?", [code], |row| Ok((row.get(0)?, row.get(1)?)))
+                .ok();
+            if let Some((name, payload)) = row {
+                let mut bars = decode_payload(&payload)?;
+                bars.retain(|bar| bar.valid() && [bar.open, bar.high, bar.low, bar.close, bar.volume].iter().all(|v| v.is_finite()));
+                bars.sort_by(|a, b| a.time.cmp(&b.time));
+                bars.dedup_by(|a, b| a.time == b.time);
+                if !bars.is_empty() {
+                    return Ok(Some(UniverseStock { code: code.to_string(), name, bars }));
+                }
+            }
+        }
+    }
     let db_path = root.join("market-library/daily.sqlite3");
     if !db_path.is_file() {
         return Err("未找到全市场行情库".into());
@@ -1779,6 +1797,29 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
     let industry = industry_book.codes.get(&stock.code).map(|entry| entry.industry.clone());
     let policy = valuation_policy(industry.as_deref().unwrap_or(""));
     let formal_buy = formal_buy_for(&stock.code, &stock.bars);
+    let odds_now = stock
+        .bars
+        .len()
+        .checked_sub(1)
+        .and_then(|index| odds_plan_at(&stock.bars, index));
+    let odds_json = match odds_now {
+        Some(plan) => {
+            let target = plan["target"].as_f64().unwrap_or(0.0);
+            let downside = plan["downside"].as_f64().unwrap_or(0.0);
+            let stop = plan["stop"].as_f64().unwrap_or(downside);
+            let price = plan["price"].as_f64().unwrap_or(0.0);
+            let ceiling = |threshold: f64| (((downside + (target - downside) / (1.0 + threshold)) / 1.002) * 100.0).floor() / 100.0;
+            let refs = json!({"1.2": ceiling(1.2), "1.5": ceiling(1.5), "2.0": ceiling(2.0)});
+            let distance = |value: f64| if value > 0.0 && price > value { (price / value - 1.0) * 100.0 } else { 0.0 };
+            json!({
+                "available": true, "net": plan["net"], "target": target, "downside": downside, "stop": stop,
+                "price": price, "ceilingFor1_2": ceiling(1.2), "refPrices": refs,
+                "distancePctToRef": {"1.2": distance(ceiling(1.2)), "1.5": distance(ceiling(1.5)), "2.0": distance(ceiling(2.0))},
+                "formula": "net=((target-price)/price-0.002)/((price-downside)/price+0.002)；参考价按当前目标/下行参数反解，代回同一公式可核对；参数会随价格变化，非未来预测",
+            })
+        }
+        None => json!({"available": false, "net": null, "note": "当前行情或结构参数不足以计算值博率（历史长度不足或计划无效），不强行给出参考价"}),
+    };
     let signal_odds: Vec<Value> = run
         .signals
         .iter()
@@ -1834,6 +1875,7 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
         "notices": notices,
         "deepResearch": super::v2_data::saved_research(root, &stock.code),
         "formalBuy": formal_buy,
+        "odds": odds_json,
         "industry": industry,
         "valuationPolicy": {
             "metric": policy.metric, "label": policy.label, "category": policy.category, "reason": policy.reason,
@@ -3294,4 +3336,25 @@ mod tests {
             eprintln!("  analysis {code} valuation={}", &text[..text.len().min(260)]);
         }
     }
+    #[test]
+    #[ignore]
+    fn long_analysis_probe() {
+        let Some(root) = market_root() else { eprintln!("skip"); return; };
+        let a = stock_analysis(&root, "600000", Some("V4")).expect("analysis");
+        eprintln!("600000 bars={} from={:?} pricePercentile={} odds={}", a["bars"].as_array().map(|x| x.len()).unwrap_or(0), a["from"], a["pricePercentile"], a["odds"]);
+        assert!(a["bars"].as_array().map(|x| x.len()).unwrap_or(0) > 500, "应使用多年历史而非260根");
+        let mut any = a["odds"]["available"] == true;
+        for code in ["001309", "002321", "600988", "000006"] {
+            let item = stock_analysis(&root, code, Some("V4")).expect("analysis");
+            eprintln!("{} bars={} odds={}", code, item["bars"].as_array().map(|x| x.len()).unwrap_or(0), item["odds"]);
+            if item["odds"]["available"] == true {
+                any = true;
+                let net = item["odds"]["net"].as_f64().unwrap_or(0.0);
+                let refp = item["odds"]["refPrices"]["1.2"].as_f64().unwrap_or(0.0);
+                eprintln!("  {} net={:.4} ref1.2={:.2}", code, net, refp);
+            }
+        }
+        assert!(any, "至少样本股应能独立计算值博率");
+    }
+
 }
