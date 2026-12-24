@@ -573,11 +573,121 @@ async fn fetch_financial_reports(client: &reqwest::Client, code: &str) -> Value 
             "operatingCashFlowYoYPercent": row["NETCASH_OPERATE_RATIO"].as_f64(),
         })).collect::<Vec<_>>()}));
     }
+    let balance_params = [
+        ("reportName", "RPT_DMSK_FN_BALANCE"), ("columns", "ALL"), ("pageSize", "8"), ("pageNumber", "1"),
+        ("source", "WEB"), ("client", "WEB"), ("sortColumns", "REPORT_DATE"), ("sortTypes", "-1"), ("filter", filter.as_str()),
+    ];
+    let balance_rows = match client.get(EM_VALUATION_URL).query(&balance_params).header("Referer", "https://data.eastmoney.com/").send().await {
+        Ok(response) => match response.json::<Value>().await {
+            Ok(payload) => payload["result"]["data"]
+                .as_array()
+                .map(|rows| rows.iter().map(|row| json!({
+                    "reportDate": valid_date_prefix(row["REPORT_DATE"].as_str()),
+                    "totalAssets": row["TOTAL_ASSETS"].as_f64(),
+                    "totalLiabilities": row["TOTAL_LIABILITIES"].as_f64(),
+                    "totalEquity": row["TOTAL_EQUITY"].as_f64(),
+                    "debtAssetRatioPercent": row["DEBT_ASSET_RATIO"].as_f64(),
+                    "totalAssetsYoYPercent": row["TOTAL_ASSETS_RATIO"].as_f64(),
+                    "totalLiabYoYPercent": row["TOTAL_LIAB_RATIO"].as_f64(),
+                })).collect::<Vec<_>>())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
     json!({
-        "source": "东方财富数据中心 RPT_DMSK_FN_INCOME / RPT_DMSK_FN_CASHFLOW（最近 10 期）",
-        "datasets": results,
-        "note": "按报告期倒序；含营收、归母净利、经营现金流净额及同比字段；不含资产负债表明细与分产品收入；一季报/中报/三季报为累计数",
+        "source": "东方财富数据中心 RPT_DMSK_FN_INCOME / RPT_DMSK_FN_CASHFLOW / RPT_DMSK_FN_BALANCE（最近 8~10 期）",
+        "income_and_cashflow": results,
+        "balance_sheet": balance_rows,
+        "note": "按报告期倒序；含营收、归母净利、经营现金流净额及同比，以及总资产/总负债/净资产/资产负债率；不含分产品收入明细；一季报/中报/三季报为累计数",
     })
+}
+
+async fn fetch_business_review(client: &reqwest::Client, code: &str) -> Value {
+    let filter = format!("(SECURITY_CODE=\"{code}\")");
+    let params = [
+        ("reportName", "RPT_F10_OP_BUSINESSANALYSIS"), ("columns", "ALL"), ("pageSize", "3"), ("pageNumber", "1"),
+        ("source", "WEB"), ("client", "WEB"), ("sortColumns", "REPORT_DATE"), ("sortTypes", "-1"), ("filter", filter.as_str()),
+    ];
+    let rows = match client.get(EM_VALUATION_URL).query(&params).header("Referer", "https://data.eastmoney.com/").send().await {
+        Ok(response) => match response.json::<Value>().await {
+            Ok(payload) => payload["result"]["data"].as_array().cloned().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+    let periods: Vec<Value> = rows.iter().filter_map(|row| {
+        let review = row["BUSINESS_REVIEW"].as_str().unwrap_or("");
+        let future = row["FUTURE_EXPECT"].as_str().unwrap_or("");
+        let composition = row["MAIN_BUSINESS_COMPOSITION"].as_str().unwrap_or("");
+        if review.is_empty() && future.is_empty() && composition.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "reportName": row["REPORT_NAME"],
+            "reportDate": valid_date_prefix(row["REPORT_DATE"].as_str()),
+            "businessReview": review.chars().take(2600).collect::<String>(),
+            "futureExpect": future.chars().take(1600).collect::<String>(),
+            "mainBusinessComposition": composition.chars().take(1200).collect::<String>(),
+        }))
+    }).collect();
+    json!({
+        "source": "东方财富 F10 主营构成/经营评述 RPT_F10_OP_BUSINESSANALYSIS（公司定期报告原文摘录）",
+        "periods": periods,
+        "note": if periods.is_empty() { "未取得公司经营评述/行业情况原文，资料不足" } else { "来自公司定期报告原文的行业形势、主营业务、经营情况与管理层展望摘录；可能不含完整分产品收入表" },
+    })
+}
+
+fn extract_pdf_text(bytes: &[u8]) -> Result<(String, usize, usize), String> {
+    if bytes.len() > 12 * 1024 * 1024 {
+        return Err("PDF 超过 12MB，未读取".into());
+    }
+    let doc = lopdf::Document::load_mem(bytes).map_err(|err| format!("PDF 解析失败: {err}"))?;
+    if doc.is_encrypted() {
+        return Err("PDF 已加密，未读取".into());
+    }
+    let pages = doc.get_pages();
+    let total_pages = pages.len();
+    let mut text = String::new();
+    for page in pages.keys().take(4) {
+        if let Ok(chunk) = doc.extract_text_with_limit(&[*page], 2 * 1024 * 1024) {
+            text.push_str(&chunk);
+            text.push('\n');
+        }
+        if text.chars().count() >= 6000 {
+            break;
+        }
+    }
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok((cleaned.chars().take(6000).collect(), total_pages, bytes.len()))
+}
+
+async fn fetch_pdf_attachment(client: &reqwest::Client, url: &str) -> Value {
+    let response = match client.get(url).header("Referer", "https://data.eastmoney.com/").timeout(Duration::from_secs(25)).send().await {
+        Ok(response) => response,
+        Err(error) => return json!({"pdfStatus": format!("下载失败：{error}"), "pdfChars": 0, "pdfPages": 0, "pdfText": ""}),
+    };
+    if !response.status().is_success() {
+        return json!({"pdfStatus": format!("下载失败：HTTP {}", response.status()), "pdfChars": 0, "pdfPages": 0, "pdfText": ""});
+    }
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(error) => return json!({"pdfStatus": format!("下载失败：{error}"), "pdfChars": 0, "pdfPages": 0, "pdfText": ""}),
+    };
+    let size = bytes.len();
+    match tokio::task::spawn_blocking(move || extract_pdf_text(&bytes)).await {
+        Ok(Ok((text, pages, bytes_len))) => {
+            let chars = text.chars().count();
+            let status = if chars == 0 {
+                "未提取到文字（可能为扫描件、图片型 PDF 或特殊字体编码），未读取附件内容".to_string()
+            } else {
+                format!("已提取前 4 页文字 {chars} 字（共 {pages} 页，PDF {bytes_len} 字节；仅前段摘录供研判）")
+            };
+            json!({"pdfStatus": status, "pdfChars": chars, "pdfPages": pages, "pdfBytes": size, "pdfText": text})
+        }
+        Ok(Err(error)) => json!({"pdfStatus": error, "pdfChars": 0, "pdfPages": 0, "pdfBytes": size, "pdfText": ""}),
+        Err(error) => json!({"pdfStatus": format!("PDF 解析线程失败：{error}"), "pdfChars": 0, "pdfPages": 0, "pdfBytes": size, "pdfText": ""}),
+    }
 }
 
 /// 第三级：个股深度研究资料 —— 拉取重要公告正文（真实资料），连同本地估值/行业/买点事实交给云端 AI。
@@ -601,7 +711,17 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
         if art.is_empty() {
             continue;
         }
-        let (content, attachments) = fetch_notice_content(&client, art).await.unwrap_or_else(|error| (format!("（正文抓取失败：{error}）"), Vec::new()));
+        let (content, mut attachments) = fetch_notice_content(&client, art).await.unwrap_or_else(|error| (format!("（正文抓取失败：{error}）"), Vec::new()));
+        // 对重要公告的前 2 个 PDF 附件实际下载并提取文本；扫描件/加密/失败都写入 pdfStatus 明示未读取内容。
+        for index in 0..attachments.len().min(2) {
+            let Some(url) = attachments[index]["url"].as_str().map(|text| text.to_string()) else { continue };
+            let pdf = fetch_pdf_attachment(&client, &url).await;
+            if let Some(obj) = attachments[index].as_object_mut() {
+                for (key, value) in pdf.as_object().cloned().unwrap_or_default() {
+                    obj.insert(key, value);
+                }
+            }
+        }
         docs.push(json!({
             "date": item["date"], "title": item["title"], "level": item["level"],
             "art": art, "link": item["link"], "attachments": attachments,
@@ -609,6 +729,7 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
         }));
     }
     let financials = fetch_financial_reports(&client, &code).await;
+    let business_review = fetch_business_review(&client, &code).await;
     let analysis = crate::stock_research::v2_backtest::stock_analysis(root, &code, None)?;
     let industry = fs::read_to_string(root.join(INDUSTRY_FILE)).ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -633,10 +754,11 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
         "industry": industry,
         "announcement_documents": docs,
         "financial_reports": financials,
+        "business_review": business_review,
         "policy_reference": POLICY_REFERENCE,
         "notice_catalog_complete": entry["complete"],
         "notice_window": {"from": entry["from"], "to": entry["to"]},
-        "instruction": "请基于以上真实公告正文摘录与本地估值/行情事实做深度研究；公告正文只是摘录，若需附件/完整原文请注明资料不足。十五五部分必须只依据 policy_reference 的官方要点摘录 + 公司公告/财报公开信息判断，区分已形成收入/已布局/潜在受益/仅概念/资料不足并给出依据；没有证据就写资料不足，不得把概念当作业绩。"
+        "instruction": "请基于以上真实公告正文/PDF附件摘录、公司定期报告经营评述与行业情况、财务报表、本地估值/行情事实做深度研究；行业供需、产能、公司主营业务与政策受益必须引用这些材料，缺证写资料不足；公告正文只是摘录，若需附件/完整原文请注明资料不足。十五五部分必须只依据 policy_reference 的官方要点摘录 + 公司公告/财报公开信息判断，区分已形成收入/已布局/潜在受益/仅概念/资料不足并给出依据；没有证据就写资料不足，不得把概念当作业绩。"
     });
     let body = json!({
         "model": cfg.model,
@@ -664,9 +786,17 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
         "model": cfg.model,
         "provider": cfg.provider,
         "generatedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        "documents": docs.iter().map(|doc| json!({"date": doc["date"], "title": doc["title"], "level": doc["level"], "art": doc["art"], "link": doc["link"], "chars": doc["content"].as_str().map(|t| t.chars().count()).unwrap_or(0), "attachments": doc["attachments"]})).collect::<Vec<_>>(),
+        "documents": docs.iter().map(|doc| json!({
+            "date": doc["date"], "title": doc["title"], "level": doc["level"], "art": doc["art"], "link": doc["link"],
+            "chars": doc["content"].as_str().map(|t| t.chars().count()).unwrap_or(0),
+            "attachments": doc["attachments"].as_array().map(|list| list.iter().map(|item| json!({
+                "seq": item["seq"], "type": item["type"], "sizeKb": item["sizeKb"], "url": item["url"],
+                "pdfStatus": item["pdfStatus"], "pdfChars": item["pdfChars"], "pdfPages": item["pdfPages"],
+            })).collect::<Vec<_>>()).unwrap_or_default(),
+        })).collect::<Vec<_>>(),
         "attachmentCount": docs.iter().map(|doc| doc["attachments"].as_array().map(|a| a.len()).unwrap_or(0)).sum::<usize>(),
-        "attachmentBoundary": "附件仅保存 PDF/文件链接与大小元数据，未解析附件全文；正文为公告正文接口的文本摘录",
+        "attachmentParsedChars": docs.iter().flat_map(|doc| doc["attachments"].as_array().cloned().unwrap_or_default()).map(|item| item["pdfChars"].as_u64().unwrap_or(0) as usize).sum::<usize>(),
+        "attachmentBoundary": "对重要公告的 PDF 附件实际下载并用 lopdf 提取前 4 页文字（最多 6000 字/附件）；扫描件、加密或解析失败会在 pdfStatus 标明未读取，不谎称已读附件",
         "docCount": docs.len(),
         "noticeComplete": entry["complete"],
         "noticeCounts": entry["counts"],

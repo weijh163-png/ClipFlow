@@ -25,6 +25,7 @@ use super::v2_signal::{
 const REPORT_FILE: &str = "v2-validation-report.json";
 const CONTEXT_FILE: &str = "v2-market-context.json";
 const PORTFOLIO_CAPITAL: f64 = 500_000.0;
+const MAX_PORTFOLIO_POSITIONS: usize = 10;
 
 #[derive(Clone)]
 pub struct UniverseStock {
@@ -444,7 +445,7 @@ fn portfolio_of(
             let entry_price = trade.entry_price.unwrap_or(0.0);
             let gross = trade.shares as f64 * entry_price;
             let cost = gross + buy_fee(gross);
-            if cash >= cost && cost > 0.0 {
+            if cash >= cost && cost > 0.0 && open.len() < MAX_PORTFOLIO_POSITIONS {
                 cash -= cost;
                 out.trades_taken += 1;
                 open.push(OpenPosition {
@@ -697,10 +698,25 @@ pub fn run_v0(code: &str, bars: &[Bar]) -> Vec<V2Trade> {
         })
         .collect();
     ordered.sort_by(|a, b| a.confirmed.cmp(&b.confirmed).then(a.kind.cmp(&b.kind)));
+    // 同一确认日只取一个信号（净值博率最高者），避免同一股票同日多个买点重复下单。
+    let mut by_day: BTreeMap<String, &super::structure::Signal> = BTreeMap::new();
     for signal in ordered {
+        let replace = by_day
+            .get(&signal.confirmed)
+            .is_none_or(|current| signal.net.unwrap_or(f64::NEG_INFINITY) > current.net.unwrap_or(f64::NEG_INFINITY));
+        if replace {
+            by_day.insert(signal.confirmed.clone(), signal);
+        }
+    }
+    // 单仓约束：持仓未退出前不再接受新的旧算法信号（与 V1~V4/R1/R2 同口径）。
+    let mut next_free = 0usize;
+    for signal in by_day.values().copied() {
         let Some(&confirm_idx) = index_by_date.get(signal.confirmed.as_str()) else {
             continue;
         };
+        if confirm_idx < next_free {
+            continue;
+        }
         let Some(entry_idx) = confirm_idx.checked_add(1).filter(|idx| *idx < n) else {
             continue;
         };
@@ -798,10 +814,7 @@ pub fn run_v0(code: &str, bars: &[Bar]) -> Vec<V2Trade> {
             .iter()
             .map(|bar| bar.high / entry_price - 1.0)
             .fold(0.0f64, f64::max);
-        let touch_end = (entry_idx + 19).min(sample_end);
-        let touched8 = bars[entry_idx..=touch_end]
-            .iter()
-            .any(|bar| bar.low <= entry_price * 0.92);
+        let touched8 = super::v2_signal::touched_minus8_20d(bars, entry_idx, entry_price).unwrap_or(false);
         let Some((exit_idx, exit_raw, reason)) = exit else {
             trades.push(V2Trade {
                 code: code.to_string(),
@@ -821,6 +834,7 @@ pub fn run_v0(code: &str, bars: &[Bar]) -> Vec<V2Trade> {
                 exit_index: None,
                 ..V2Trade::default()
             });
+            next_free = n;
             continue;
         };
         let exit_price = exit_raw * (1.0 - 0.001);
@@ -854,6 +868,7 @@ pub fn run_v0(code: &str, bars: &[Bar]) -> Vec<V2Trade> {
             entry_index: Some(entry_idx),
             exit_index: Some(exit_idx),
         });
+        next_free = exit_idx;
     }
     trades
 }
@@ -911,8 +926,17 @@ fn variant_report(
             .iter()
             .filter(|trade| trade.segment == name)
             .collect();
-        // 组合按分段单独起算（各段均以 50 万初始资金独立运行）。
-        portfolio.insert(name.to_string(), portfolio_of(&subset, dates, closes));
+        // 组合按分段单独起算（各段均以 50 万初始资金独立运行），日期也严格限制在该分段内。
+        let seg_dates: Vec<String> = dates
+            .iter()
+            .filter(|date| match name {
+                "dev(前60%)" => date.as_str() <= dev_end,
+                "validation(中20%)" => date.as_str() > dev_end && date.as_str() <= val_end,
+                _ => date.as_str() > val_end,
+            })
+            .cloned()
+            .collect();
+        portfolio.insert(name.to_string(), portfolio_of(&subset, &seg_dates, closes));
     }
     let mut settled: Vec<&V2Trade> = trades
         .iter()

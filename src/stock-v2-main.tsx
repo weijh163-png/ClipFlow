@@ -52,8 +52,8 @@ type FormalBuy = {
 type DeepResearch = {
   code: string; markdown: string; model?: string; provider?: string; generatedAt?: string
   docCount?: number; noticeComplete?: boolean; noticeCounts?: { major: number; watch: number }
-  attachmentCount?: number; attachmentBoundary?: string
-  documents?: { date: string; title: string; level: string; art: string; link: string; chars: number; attachments?: { seq?: number; type?: string; sizeKb?: number; url: string }[] }[]
+  attachmentCount?: number; attachmentParsedChars?: number; attachmentBoundary?: string
+  documents?: { date: string; title: string; level: string; art: string; link: string; chars: number; attachments?: { seq?: number; type?: string; sizeKb?: number; url: string; pdfStatus?: string; pdfChars?: number; pdfPages?: number }[] }[]
   note?: string
 }
 type SelectRow = {
@@ -192,6 +192,7 @@ function SelectTab({ onOpen }: { onOpen: (code: string) => void }) {
       <b>买入机会</b>（在潜力观察之上，要求旧算法正式买点有效未失效 + 当前价不高于旧算法买入上限 + 值博率达标 + 个股公告核查完整且无重大风险，允许为 0 只）。
       值博率门槛只作用于<b>当前值博率</b>，不是信号确认时值博率；不改公式、不降 1.2 门槛、不自动放宽。
       新算法 V4 仅后台验证，不进入这两个区域；十五五只作信息列。
+      <b>所有观察/买入/卖出均为量化研究信号，不是收益保证；当前新旧算法均未通过可靠性验收，买入机会不代表可靠盈利建议。</b>
     </p>
     {error && <p className="v2-error">{error}</p>}
     {checking && <p className="v2-note">{checking}</p>}
@@ -265,6 +266,7 @@ function SelectTab({ onOpen }: { onOpen: (code: string) => void }) {
         {!rows.length && <p className="v2-note">
           买入机会当前为 0 只属于正常结果，系统不会自动降低 1.2 门槛或跳过风险核查。主要卡点通常是：旧算法当前没有有效买点（已有买点多数已跌破失效价或超过 20 个交易日），或该股公告核查尚未完成（「买入机会」要求已完成必要核查）。
           可点击上方「核查候选公告风险」补充候选股公告；核查完成后仍为 0 就保持 0，不凑数。
+          <b>该区域使用尚未通过有效性验收的旧算法买点，仅作量化研究展示，不构成可靠买入建议。</b>
         </p>}
         {rows.length > 0 && <div className="v2-table-wrap">
           <table className="v2-table">
@@ -378,7 +380,7 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
           ? <p><b style={{ color: kindColor(latest.kind) }}>最新信号：{kindLabel(latest.kind)}</b>（{latest.confirm_date} 确认，收盘 {latest.price.toFixed(2)}）— {latest.reason}</p>
           : <p className="v2-muted">全库区间内没有形成已确认的观察信号。</p>}
         {analysis.formalBuy && <p className="v2-note">正式算法（旧算法 structure-5-confirmed）买点状态：<b className={analysis.formalBuy.active ? "v2-red" : ""}>{analysis.formalBuy.status}</b>{analysis.formalBuy.hasSignal ? ` · 失效价 ${price(analysis.formalBuy.stop)} · 买入上限 ${price(analysis.formalBuy.ceiling)} · 目标 ${price(analysis.formalBuy.target)}` : ""}。新算法尚未通过验收，下方 K 线与信号只作后台研究，不代替正式买点。</p>}
-        <p className="v2-note">正式状态：{analysis.production.startsWith("V4") ? "新算法已通过样本外验收（正式算法 V4）" : "新算法未通过样本外验收，旧算法仍为正式算法；本页展示新算法研究结果，不构成替换"}。</p>
+        <p className="v2-note">正式状态：{analysis.production.startsWith("V4") ? "新算法已通过样本外验收（正式算法 V4）" : "新算法未通过样本外验收，旧算法仍为正式算法；本页展示新算法研究结果，不构成替换"}。页面上的观察/买入/卖出均为量化研究信号，不是收益保证；旧算法同样未证明具备可靠盈利能力。</p>
       </div>
 
       <div className="v2-grid2">
@@ -513,10 +515,10 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
         </div>
         {fieldNote && <p className="v2-note">{fieldNote}</p>}
         {analysis.deepResearch && <div className="v2-saved">
-          <h4>已保存的 AI 深度研判（{analysis.deepResearch.generatedAt} · {analysis.deepResearch.provider}/{analysis.deepResearch.model} · 读取 {analysis.deepResearch.docCount} 条公告正文 / {analysis.deepResearch.attachmentCount ?? 0} 个附件链接）</h4>
+          <h4>已保存的 AI 深度研判（{analysis.deepResearch.generatedAt} · {analysis.deepResearch.provider}/{analysis.deepResearch.model} · 读取 {analysis.deepResearch.docCount} 条公告正文 / {analysis.deepResearch.attachmentCount ?? 0} 个附件，已解析附件文字 {analysis.deepResearch.attachmentParsedChars ?? 0} 字）</h4>
           <p className="v2-muted">{analysis.deepResearch.note}</p>
           {analysis.deepResearch.documents && analysis.deepResearch.documents.length > 0 && <details className="v2-expert"><summary>本次读取的公告正文清单（{analysis.deepResearch.documents.length} 条）</summary>
-            <ul className="v2-list">{analysis.deepResearch.documents.map(doc => <li key={doc.art}><b>{doc.date}</b> [{doc.level === "major" ? "重大" : "关注"}] {doc.title}（正文 {doc.chars} 字）{(doc.attachments?.length ?? 0) > 0 && <div className="v2-muted">附件：{doc.attachments!.map(item => `${item.sizeKb ?? "?"}KB ${item.url}`).join("；")}（仅链接元数据，未解析 PDF 全文）</div>}</li>)}</ul>
+            <ul className="v2-list">{analysis.deepResearch.documents.map(doc => <li key={doc.art}><b>{doc.date}</b> [{doc.level === "major" ? "重大" : "关注"}] {doc.title}（正文 {doc.chars} 字）{(doc.attachments?.length ?? 0) > 0 && <div className="v2-muted">附件：{doc.attachments!.map(item => `${item.sizeKb ?? "?"}KB ${item.url} [${item.pdfStatus ?? "未解析"}]`).join("；")}</div>}</li>)}</ul>
           </details>}
           <pre className="v2-markdown">{analysis.deepResearch.markdown}</pre>
         </div>}

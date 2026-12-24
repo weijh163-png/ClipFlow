@@ -354,6 +354,16 @@ impl Phase {
     }
 }
 
+/// 统一 20 个交易日风险口径：从买入日起最多 20 个交易日内最低价是否触及 -8%，
+/// 与持仓期间是否提前退出无关（否则早退策略会被系统性低估风险）。
+pub fn touched_minus8_20d(bars: &[Bar], entry_idx: usize, entry_price: f64) -> Option<bool> {
+    if entry_idx >= bars.len() || !(entry_price > 0.0) || !entry_price.is_finite() {
+        return None;
+    }
+    let end = (entry_idx + 19).min(bars.len() - 1);
+    Some(bars[entry_idx..=end].iter().any(|bar| bar.low <= entry_price * 0.92))
+}
+
 fn settle(
     code: &str,
     variant: &str,
@@ -389,7 +399,7 @@ fn settle(
         exit_reason: reason.to_string(),
         delayed_days: pos.delayed_days,
         unfilled_reason: None,
-        touched_minus8_20d: Some(pos.touched8),
+        touched_minus8_20d: touched_minus8_20d(bars, pos.entry_idx, pos.entry_price),
         buy_reason: pos.buy_reason.clone(),
         exit_signal_date,
         segment: String::new(),
@@ -429,7 +439,7 @@ fn pending_trade(pos: &Position, code: &str, variant: &str, bars: &[Bar], reason
         mfe: Some(pos.mfe),
         exit_reason: reason.to_string(),
         delayed_days: pos.delayed_days,
-        touched_minus8_20d: Some(pos.touched8),
+        touched_minus8_20d: touched_minus8_20d(bars, pos.entry_idx, pos.entry_price),
         buy_reason: pos.buy_reason.clone(),
         segment: String::new(),
         entry_index: Some(pos.entry_idx),
@@ -1047,6 +1057,7 @@ pub fn run_decline_reference(code: &str, name: &str, bars: &[Bar], variant: &str
                 shares,
                 fees: fees_buy,
                 mae: Some(mae),
+                touched_minus8_20d: touched_minus8_20d(bars, entry_idx, entry_price),
                 exit_reason: "数据结束时 20 日持有期未结束".to_string(),
                 buy_reason: "120 日回撤 ≥30%".to_string(),
                 entry_index: Some(entry_idx),
@@ -1135,7 +1146,7 @@ pub fn run_ma10_reference(code: &str, name: &str, bars: &[Bar], variant: &str) -
                             holding_days: Some(i - entry_idx),
                             exit_reason: "跌破 10 日均线".to_string(),
                             delayed_days: i - confirm_idx - 1,
-                            touched_minus8_20d: Some(touched8),
+                            touched_minus8_20d: touched_minus8_20d(bars, entry_idx, entry_price),
                             buy_reason: "收盘上穿 10 日均线".to_string(),
                             entry_index: Some(entry_idx),
                             exit_index: Some(i),
@@ -1222,7 +1233,7 @@ pub fn run_ma10_reference(code: &str, name: &str, bars: &[Bar], variant: &str) -
             mae: Some(mae),
             exit_reason: "数据结束时仍持仓".to_string(),
             buy_reason: "收盘上穿 10 日均线".to_string(),
-            touched_minus8_20d: Some(touched8),
+            touched_minus8_20d: touched_minus8_20d(bars, entry_idx, entry_price),
             entry_index: Some(entry_idx),
             ..V2Trade::default()
         });
