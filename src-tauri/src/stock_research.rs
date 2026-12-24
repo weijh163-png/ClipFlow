@@ -1276,6 +1276,13 @@ pub async fn stock_v2_check_notices(window: WebviewWindow, codes: Vec<String>) -
 }
 
 #[tauri::command]
+pub async fn stock_v2_refresh_notice_index(window: WebviewWindow, days: Option<u32>) -> Result<Value, String> {
+    require_v2_window(&window)?;
+    let dir = root(window.app_handle())?;
+    v2_data::refresh_notice_index(&dir, days).await
+}
+
+#[tauri::command]
 pub async fn stock_v2_deep_research(window: WebviewWindow, code: String) -> Result<Value, String> {
     require_v2_window(&window)?;
     let code = code.trim().to_string();

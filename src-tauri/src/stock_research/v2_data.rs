@@ -19,6 +19,7 @@ const INDUSTRY_FILE: &str = "v2-industry.json";
 const VALUATION_FILE: &str = "v2-valuation.json";
 const NOTICES_FILE: &str = "v2-notices.json";
 const RESEARCH_FILE: &str = "v2-deep-research.json";
+const NOTICE_INDEX_FILE: &str = "v2-notices-index.json";
 const EM_VALUATION_URL: &str = "https://datacenter-web.eastmoney.com/api/data/v1/get";
 const EM_NOTICE_URL: &str = "https://np-anotice-stock.eastmoney.com/api/security/ann";
 const EM_CONTENT_URL: &str = "https://np-cnotice-stock.eastmoney.com/api/content/ann";
@@ -394,6 +395,104 @@ pub async fn check_notices(root: &Path, codes: &[String]) -> Result<Value, Strin
     doc["count"] = json!(count);
     write_json(&root.join(NOTICES_FILE), &doc)?;
     Ok(json!({"checked": checked, "failed": failed, "covered": valid, "declared": count, "windowFrom": start, "windowTo": end}))
+}
+
+/// 第一级：全市场公告按日期增量获取，建立统一公告索引（标题规则分级）。
+/// 与第二级「候选个股 180 天完整核查」互补：索引用于每日增量扫描，不替代候选个股完整核查。
+pub async fn refresh_notice_index(root: &Path, days: Option<u32>) -> Result<Value, String> {
+    let days = days.unwrap_or(5).clamp(1, 30);
+    let today = today_east8();
+    let end = today.format("%Y-%m-%d").to_string();
+    let start = (today - ChronoDuration::days(i64::from(days - 1))).format("%Y-%m-%d").to_string();
+    let client = client()?;
+    let mut findings: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    let mut total = 0i64;
+    let mut scanned = 0usize;
+    let mut complete = true;
+    let mut issue: Option<String> = None;
+    for page in 1..=150u32 {
+        let params = [
+            ("sr", "-1"), ("page_size", "100"), ("page_index", &page.to_string()), ("ann_type", "A"),
+            ("client_source", "web"), ("f_node", "0"), ("s_node", "0"),
+            ("begin_time", start.as_str()), ("end_time", end.as_str()),
+        ];
+        let response = match client.get(EM_NOTICE_URL).query(&params).header("Referer", "https://data.eastmoney.com/").send().await {
+            Ok(response) => response,
+            Err(error) => { issue = Some(error.to_string()); complete = false; break; }
+        };
+        if !response.status().is_success() {
+            issue = Some(format!("HTTP {}", response.status()));
+            complete = false;
+            break;
+        }
+        let payload: Value = match response.json().await {
+            Ok(value) => value,
+            Err(error) => { issue = Some(error.to_string()); complete = false; break; }
+        };
+        let items = payload["data"]["list"].as_array().cloned().unwrap_or_default();
+        total = payload["data"]["total_hits"].as_i64().unwrap_or(total);
+        if items.is_empty() {
+            break;
+        }
+        scanned += items.len();
+        for item in &items {
+            let stamp = valid_date_prefix(item["notice_date"].as_str()).unwrap_or_default();
+            if stamp.is_empty() || stamp < start || stamp > end {
+                continue;
+            }
+            let title = item["title_ch"].as_str().or_else(|| item["title"].as_str()).unwrap_or("").trim().to_string();
+            let art = item["art_code"].as_str().unwrap_or("").to_string();
+            let Some(level) = classify(&title) else { continue };
+            if art.is_empty() {
+                continue;
+            }
+            if let Some(list) = item["codes"].as_array() {
+                for entry in list {
+                    let code = entry["stock_code"].as_str().unwrap_or("");
+                    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+                        continue;
+                    }
+                    findings.entry(code.to_string()).or_default().insert(
+                        art.clone(),
+                        json!({
+                            "date": stamp, "title": title.chars().take(180).collect::<String>(), "level": level,
+                            "art": art, "link": format!("https://data.eastmoney.com/notices/detail/{code}/{art}.html"),
+                        }),
+                    );
+                }
+            }
+        }
+        if (page * 100) as i64 >= total {
+            break;
+        }
+        if page == 150 {
+            complete = false;
+        }
+    }
+    let mut codes: BTreeMap<String, Value> = BTreeMap::new();
+    for (code, map) in findings {
+        let mut list: Vec<Value> = map.into_values().collect();
+        list.sort_by(|a, b| {
+            (b["level"] == "major").cmp(&(a["level"] == "major")).then_with(|| b["date"].as_str().cmp(&a["date"].as_str()))
+        });
+        let major = list.iter().filter(|item| item["level"] == "major").count();
+        let watch = list.iter().filter(|item| item["level"] == "watch").count();
+        codes.insert(code, json!({"counts": {"major": major, "watch": watch}, "findings": list}));
+    }
+    let payload = json!({
+        "builtAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "source": "东方财富全市场公告目录（按日期增量，标题规则分级）",
+        "from": start, "to": end, "total": total.max(0), "scanned": scanned,
+        "complete": complete && issue.is_none(),
+        "issue": issue,
+        "codes": codes,
+    });
+    write_json(&root.join(NOTICE_INDEX_FILE), &payload)?;
+    Ok(json!({
+        "from": start, "to": end, "total": payload["total"], "scanned": scanned,
+        "complete": payload["complete"], "issue": payload["issue"],
+        "codesWithRisk": payload["codes"].as_object().map(|map| map.len()).unwrap_or(0),
+    }))
 }
 
 fn strip_tags(input: &str) -> String {
@@ -834,10 +933,15 @@ pub fn data_status(root: &Path) -> Value {
             doc
         });
     let _ = research;
+    let index = fs::read_to_string(root.join(NOTICE_INDEX_FILE)).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|doc| json!({"builtAt": doc["builtAt"], "from": doc["from"], "to": doc["to"], "total": doc["total"], "scanned": doc["scanned"], "complete": doc["complete"]}))
+        .unwrap_or_else(|| json!({"total": 0}));
     json!({
         "valuation": valuation,
         "industry": industry,
         "notices": {"builtAt": notices["builtAt"], "covered": notice_valid, "mode": "per-stock"},
+        "noticeIndex": index,
         "research": {"count": research_count},
     })
 }
@@ -907,6 +1011,19 @@ mod tests {
                     assert!(!text.is_empty());
                 }
                 Err(error) => eprintln!("deep research error: {error}"),
+            }
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn notice_index_probe() {
+        let Some(root) = data_root() else { eprintln!("skip"); return; };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            match refresh_notice_index(&root, Some(1)).await {
+                Ok(value) => eprintln!("notice index ok {}", value),
+                Err(error) => eprintln!("notice index error: {error}"),
             }
         });
     }

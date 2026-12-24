@@ -1304,6 +1304,7 @@ pub fn run() {
             stock_research::stock_v2_refresh_industry,
             stock_research::stock_v2_refresh_valuation,
             stock_research::stock_v2_check_notices,
+            stock_research::stock_v2_refresh_notice_index,
             stock_research::stock_v2_deep_research,
             stock_research::stock_v2_saved_research,
             stock_research::stock_odds_reference,

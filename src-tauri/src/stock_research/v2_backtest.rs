@@ -153,7 +153,8 @@ pub fn load_long_universe(root: &Path) -> Result<Option<(Vec<UniverseStock>, Str
         }
         stocks.push(UniverseStock { code, name, bars });
     }
-    if stocks.len() < 4500 || total_bars < stocks.len() * 600 {
+    let min_codes = std::env::var("STOCK_V2_LONG_MIN").ok().and_then(|text| text.trim().parse::<usize>().ok()).unwrap_or(4500);
+    if stocks.len() < min_codes || total_bars < stocks.len() * 600 {
         return Ok(None);
     }
     let version = format!("history-{}-{}-{}-{}", from, to, stocks.len(), total_bars);
@@ -1096,10 +1097,18 @@ pub fn validate(root: &Path, force: bool) -> Result<Value, String> {
             }
         }
     }
-    let (stocks, data_version) = match load_long_universe(root)? {
+    let (mut stocks, data_version) = match load_long_universe(root)? {
         Some(pair) => pair,
         None => load_universe(root)?,
     };
+    // 仅用于开发期小样本计时，不作为正式验收口径；正式运行不设置该环境变量。
+    if let Ok(text) = std::env::var("STOCK_V2_VALIDATION_LIMIT") {
+        if let Ok(limit) = text.trim().parse::<usize>() {
+            if limit >= 100 && limit < stocks.len() {
+                stocks.truncate(limit);
+            }
+        }
+    }
     if stocks.len() < 100 {
         return Err("全市场行情样本不足，无法验证".into());
     }
@@ -1136,7 +1145,7 @@ pub fn validate(root: &Path, force: bool) -> Result<Value, String> {
         quality.has_corporate_actions = quality.has_unadjusted_price;
         if let Some(first) = quality.warnings.first_mut() {
             *first = format!(
-                "多年历史缓存 v2-history.sqlite3：{} 只、{} 根日线（{} 至 {}，约 {:.1} 年），时间切分 60/20/20 后样本外约 {} 个交易日，覆盖多轮涨跌周期。",
+                "多年历史缓存 v2-history.sqlite3：{} 只、{} 根日线（{} 至 {}，跨度约 {:.1} 年；其中 10 只自 2016 起，其余主要自 2021-01 起），时间切分 60/20/20 后样本外约 {} 个交易日，覆盖多轮涨跌周期。",
                 quality.stocks,
                 quality.total_bars,
                 quality.first_date,
@@ -1184,34 +1193,61 @@ pub fn validate(root: &Path, force: bool) -> Result<Value, String> {
         }
     }
 
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let chunk = stocks.len().div_ceil(threads).max(1);
+    let partials: Vec<(BTreeMap<String, Vec<V2Trade>>, Vec<(String, StockSummary)>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = stocks
+            .chunks(chunk)
+            .map(|part| {
+                let ctx = &ctx;
+                let dev_end = dev_end.as_str();
+                let val_end = val_end.as_str();
+                scope.spawn(move || {
+                    let mut out: BTreeMap<String, Vec<V2Trade>> = BTreeMap::new();
+                    let mut sums: Vec<(String, StockSummary)> = Vec::with_capacity(part.len());
+                    for stock in part {
+                        let runs = [
+                            run_stock(&stock.code, &stock.name, &stock.bars, ctx, V2Config::V1),
+                            run_stock(&stock.code, &stock.name, &stock.bars, ctx, V2Config::V2),
+                            run_stock(&stock.code, &stock.name, &stock.bars, ctx, V2Config::V3),
+                            run_stock(&stock.code, &stock.name, &stock.bars, ctx, V2Config::V4),
+                        ];
+                        sums.push((stock.code.clone(), summarize_stock(stock, &runs[3])));
+                        for (offset, run) in runs.iter().enumerate() {
+                            let label = ["V1", "V2", "V3", "V4"][offset];
+                            let target = out.entry(label.to_string()).or_default();
+                            for trade in &run.trades {
+                                let mut trade = trade.clone();
+                                trade.segment = segment_for(&trade.signal_date, dev_end, val_end).to_string();
+                                target.push(trade);
+                            }
+                        }
+                        for mut trade in run_v0(&stock.code, &stock.bars) {
+                            trade.segment = segment_for(&trade.signal_date, dev_end, val_end).to_string();
+                            out.entry("V0".to_string()).or_default().push(trade);
+                        }
+                        for mut trade in run_ma10_reference(&stock.code, &stock.name, &stock.bars, "R1") {
+                            trade.segment = segment_for(&trade.signal_date, dev_end, val_end).to_string();
+                            out.entry("R1".to_string()).or_default().push(trade);
+                        }
+                        for mut trade in run_decline_reference(&stock.code, &stock.name, &stock.bars, "R2") {
+                            trade.segment = segment_for(&trade.signal_date, dev_end, val_end).to_string();
+                            out.entry("R2".to_string()).or_default().push(trade);
+                        }
+                    }
+                    (out, sums)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().expect("validation worker panicked")).collect()
+    });
     let mut summaries: BTreeMap<String, StockSummary> = BTreeMap::new();
-    for stock in stocks.iter() {
-        let mut runs: [StockRun; 4] = [
-            run_stock(&stock.code, &stock.name, &stock.bars, &ctx, V2Config::V1),
-            run_stock(&stock.code, &stock.name, &stock.bars, &ctx, V2Config::V2),
-            run_stock(&stock.code, &stock.name, &stock.bars, &ctx, V2Config::V3),
-            run_stock(&stock.code, &stock.name, &stock.bars, &ctx, V2Config::V4),
-        ];
-        summaries.insert(stock.code.clone(), summarize_stock(stock, &runs[3]));
-        for (offset, run) in runs.iter_mut().enumerate() {
-            let label = ["V1", "V2", "V3", "V4"][offset];
-            for trade in run.trades.drain(..) {
-                let mut trade = trade;
-                trade.segment = segment_for(&trade.signal_date, &dev_end, &val_end).to_string();
-                variants.get_mut(label).unwrap().push(trade);
-            }
+    for (out, sums) in partials {
+        for (label, list) in out {
+            variants.entry(label).or_default().extend(list);
         }
-        for mut trade in run_v0(&stock.code, &stock.bars) {
-            trade.segment = segment_for(&trade.signal_date, &dev_end, &val_end).to_string();
-            variants.get_mut("V0").unwrap().push(trade);
-        }
-        for mut trade in run_ma10_reference(&stock.code, &stock.name, &stock.bars, "R1") {
-            trade.segment = segment_for(&trade.signal_date, &dev_end, &val_end).to_string();
-            variants.get_mut("R1").unwrap().push(trade);
-        }
-        for mut trade in run_decline_reference(&stock.code, &stock.name, &stock.bars, "R2") {
-            trade.segment = segment_for(&trade.signal_date, &dev_end, &val_end).to_string();
-            variants.get_mut("R2").unwrap().push(trade);
+        for (code, summary) in sums {
+            summaries.insert(code, summary);
         }
     }
 
@@ -1368,7 +1404,10 @@ fn build_conclusions(
         ));
     }
     out.push(format!(
-        "数据限制：行情只有约 1 年前复权日线且不含退市股，样本外仅 {} 个交易日，结论的统计显著性与跨市场环境代表性有限；正式采用前应持续滚动验证。",
+        "数据范围：{} 至 {} 共 {} 个交易日的前复权日线（不含已退市股票与历史 ST 变更、未接入逐日真实涨跌停价与公司行为明细），样本外 {} 个交易日；结论仍受幸存者偏差与基准/成交近似限制，正式采用前应持续滚动验证。",
+        dates.first().cloned().unwrap_or_default(),
+        dates.last().cloned().unwrap_or_default(),
+        dates.len(),
         dates.len() * 2 / 10
     ));
     out
