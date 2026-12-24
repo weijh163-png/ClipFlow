@@ -26,6 +26,9 @@ from uuid import uuid4
 STOCK_LIST_URL = "http://www.cninfo.com.cn/new/data/szse_stock.json"
 SEARCH_URL = "http://www.cninfo.com.cn/new/information/topSearch/query"
 QUERY_URL = "http://www.cninfo.com.cn/new/hisAnnouncement/query"
+EM_NOTICE_URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
+EM_SOURCE = "东方财富个股公告目录（近 180 天，标题规则分级）"
+CN_SOURCE = "巨潮资讯公告全文检索（近 180 天，标题规则分级）"
 ORG_BASE = "http://static.cninfo.com.cn/"
 LOOKBACK_DAYS = 180
 PAGE_SIZE = 30
@@ -167,6 +170,73 @@ def fetch_notices(code: str, org_id: str, start: str, end: str, attempts: int = 
     raise RuntimeError(str(last_error))
 
 
+def fetch_page_em(code: str, page: int, start: str, end: str):
+    params = {
+        "sr": -1, "page_size": 100, "page_index": page, "ann_type": "A",
+        "client_source": "web", "f_node": "0", "s_node": "0",
+        "stock_list": code, "begin_time": start, "end_time": end,
+    }
+    request = Request(EM_NOTICE_URL + "?" + urlencode(params), headers={"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"})
+    with urlopen(request, timeout=15) as reply:
+        payload = json.loads(reply.read(3_000_000))
+    data = payload.get("data") or {}
+    items = data.get("list")
+    total = data.get("total_hits")
+    if not isinstance(items, list) or not isinstance(total, int) or total < 0:
+        raise ValueError("公告目录返回格式无效")
+    return items, total
+
+
+def fetch_notices_em(code: str, start: str, end: str, attempts: int = 5):
+    last_error = None
+    backoff = (3, 8, 20, 45, 60)
+    for attempt in range(attempts):
+        try:
+            findings = {}
+            total = None
+            scanned = 0
+            complete = True
+            for page in range(1, MAX_PAGES + 1):
+                items, total = fetch_page_em(code, page, start, end)
+                scanned += len(items)
+                for item in items:
+                    stamp = valid_date(item.get("notice_date"))
+                    title = (item.get("title_ch") or item.get("title") or "").strip()
+                    art = item.get("art_code") or ""
+                    codes = item.get("codes") or []
+                    if not stamp or not (start <= stamp <= end) or not title or not art:
+                        continue
+                    if not any(isinstance(entry, dict) and entry.get("stock_code") == code for entry in codes):
+                        continue
+                    level = classify(title)
+                    if level is None:
+                        continue
+                    findings[art] = {
+                        "date": stamp, "title": title[:180], "level": level, "art": art,
+                        "link": f"https://data.eastmoney.com/notices/detail/{code}/{art}.html",
+                    }
+                if page * 100 >= total:
+                    break
+                if page == MAX_PAGES:
+                    complete = False
+            ordered = sorted(findings.values(), key=lambda item: (item["level"] == "major", item["date"]), reverse=True)
+            return {
+                "from": start, "to": end, "total": total or 0, "scanned": scanned,
+                "complete": complete, "fetchedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "counts": {
+                    "major": sum(1 for item in ordered if item["level"] == "major"),
+                    "watch": sum(1 for item in ordered if item["level"] == "watch"),
+                },
+                "findings": ordered[:60],
+            }
+        except Exception as error:  # noqa: BLE001
+            last_error = error
+            text = str(error)
+            limited = any(mark in text for mark in ("567", "429", "403", "timed out", "remote end", "Connection reset"))
+            time.sleep(backoff[min(attempt, len(backoff) - 1)] if limited else 0.8 * (attempt + 2))
+    raise RuntimeError(str(last_error))
+
+
 def load_universe(db_path: Path):
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     codes = [row[0] for row in db.execute("SELECT DISTINCT code FROM bars ORDER BY code")]
@@ -194,11 +264,13 @@ def atomic_write(path: Path, payload):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=os.path.expandvars(r"%LOCALAPPDATA%\com.xiaomishu.efficiency-tools\stock-research"))
-    parser.add_argument("--threads", type=int, default=5)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--source", choices=("eastmoney", "cninfo"), default="eastmoney")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--retry-failed", action="store_true")
-    parser.add_argument("--delay", type=float, default=0.2)
+    parser.add_argument("--delay", type=float, default=0.45)
     args = parser.parse_args()
+    source = EM_SOURCE if args.source == "eastmoney" else CN_SOURCE
     root = Path(args.root)
     db_path = root / "market-library" / "daily.sqlite3"
     if not db_path.is_file():
@@ -208,14 +280,14 @@ def main():
     end_day = date.fromisoformat(session) if session else date.today()
     end = end_day.isoformat()
     start = (end_day - timedelta(days=LOOKBACK_DAYS)).isoformat()
-    org_map = load_org_map()
-    print(f"universe={len(codes)} session={session} window={start}~{end} org_ids={len(org_map)}", flush=True)
+    org_map = load_org_map() if args.source == "cninfo" else {}
+    print(f"universe={len(codes)} session={session} window={start}~{end} source={args.source} org_ids={len(org_map)}", flush=True)
 
     existing = {}
     if output.is_file():
         try:
             data = json.loads(output.read_text(encoding="utf-8"))
-            if str(data.get("source", "")).startswith("巨潮资讯"):
+            if data.get("source") == source:
                 existing = data.get("codes", {})
         except (OSError, ValueError):
             existing = {}
@@ -238,9 +310,9 @@ def main():
     def work(code):
         if args.delay:
             time.sleep(args.delay)
-        org_id = org_map.get(code)
-        if not org_id:
-            org_id = search_org(code)
+        if args.source == "eastmoney":
+            return code, fetch_notices_em(code, start, end)
+        org_id = org_map.get(code) or search_org(code)
         if not org_id:
             raise RuntimeError("未找到巨潮 orgId")
         return code, fetch_notices(code, org_id, start, end)
@@ -248,7 +320,7 @@ def main():
     def save():
         payload = {
             "builtAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "source": "巨潮资讯公告全文检索（近 180 天，标题规则分级）",
+            "source": source,
             "session": session, "from": start, "to": end,
             "rule": {"major": list(RISK_TERMS), "watch": list(WATCH_TERMS), "mitigation": list(MITIGATION_TERMS)},
             "count": len(codes), "codes": entries,
