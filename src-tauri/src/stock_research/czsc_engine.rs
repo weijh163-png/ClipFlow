@@ -4,10 +4,10 @@
 //! 输入为本项目统一的 `Bar` 日线，输出可序列化的结构摘要，供信号引擎使用。
 
 use chrono::NaiveDate;
+use czsc_core::analyze::utils::get_zs_seq;
 use czsc_core::analyze::CZSC;
 use czsc_core::objects::bar::{RawBar, Symbol};
 use czsc_core::objects::freq::Freq;
-use czsc_core::objects::zs::ZS;
 use serde::Serialize;
 
 use super::structure::Bar;
@@ -106,21 +106,17 @@ pub fn analyze(symbol: &str, bars: &[Bar]) -> Option<CzscSummary> {
         })
         .collect();
 
-    // 中枢：CZSC 核心只提供 ZS::new(bis)，按最近 3 笔及以上构造并校验。
-    let mut pivots = Vec::new();
-    if czsc.bi_list.len() >= 3 {
-        let recent = czsc.bi_list[czsc.bi_list.len().saturating_sub(6)..].to_vec();
-        if recent.len() >= 3 {
-            let zs = ZS::new(recent);
-            pivots.push(CzscPivot {
-                start: zs.sdt.format("%Y-%m-%d").to_string(),
-                end: zs.edt.format("%Y-%m-%d").to_string(),
-                zg: zs.zg,
-                zd: zs.zd,
-                valid: zs.is_valid(),
-            });
-        }
-    }
+    // 中枢：复用 czsc-core 的 get_zs_seq，按连续笔自动划分中枢序列。
+    let pivots = get_zs_seq(&czsc.bi_list)
+        .iter()
+        .map(|zs| CzscPivot {
+            start: zs.sdt.format("%Y-%m-%d").to_string(),
+            end: zs.edt.format("%Y-%m-%d").to_string(),
+            zg: zs.zg,
+            zd: zs.zd,
+            valid: zs.is_valid(),
+        })
+        .collect();
 
     Some(CzscSummary {
         bars: count,
@@ -176,5 +172,56 @@ mod tests {
         assert_eq!(summary.bars, 30);
         // 结构识别成功即可（具体笔数依赖算法细节，不做脆弱断言）。
         assert!(!summary.bis.is_empty());
+    }
+
+    #[test]
+    fn real_market_library_structure() {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+        use std::path::PathBuf;
+
+        let base = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("com.xiaomishu.efficiency-tools/stock-research/market-library/daily.sqlite3");
+        let path = std::env::var("STOCK_MARKET_DB")
+            .map(PathBuf::from)
+            .unwrap_or(base);
+        if !path.is_file() {
+            eprintln!("skip: market db not found at {}", path.display());
+            return;
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open market db");
+        let mut checked = 0usize;
+        for code in ["600000", "000001", "300750", "000926"] {
+            let blob: Vec<u8> = match conn.query_row(
+                "SELECT payload FROM bars WHERE code=?",
+                [code],
+                |row| row.get(0),
+            ) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let mut json = Vec::new();
+            ZlibDecoder::new(blob.as_slice())
+                .take(32 * 1024 * 1024)
+                .read_to_end(&mut json)
+                .expect("unzip payload");
+            let bars: Vec<Bar> = serde_json::from_slice(&json).expect("decode bars");
+            let summary = analyze(code, &bars).expect("summary");
+            assert_eq!(summary.bars, bars.len());
+            eprintln!(
+                "{code}: bars={} bis={} pivots={}",
+                summary.bars,
+                summary.bis.len(),
+                summary.pivots.len()
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no sample stock decoded");
     }
 }

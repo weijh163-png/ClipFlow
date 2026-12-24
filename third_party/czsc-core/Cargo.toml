@@ -1,0 +1,36 @@
+# czsc-core 1.0.3 精简副本（MIT License，原作者 zengbin93，https://github.com/waditu/czsc）
+# 仅保留价格结构核心：K线/分型/笔/中枢/CZSC 分析器。
+# 相对上游的改动：
+#   1. 移除 polars 依赖（上游仅用于 DataFrame 导入导出与 Position 模块）
+#   2. 移除 python / pyo3 绑定与 Position / Event / Signal / Operate / State 交易模块
+#   3. 保留全部分析算法源码与默认参数，不改动结构判定逻辑
+[package]
+name = "czsc-core"
+version = "1.0.3"
+edition = "2024"
+license = "MIT"
+description = "Core analyzer of the czsc framework (trimmed: FX, BI, ZS, CZSC analyzer; no polars, no python)."
+repository = "https://github.com/waditu/czsc"
+readme = "README.md"
+
+[lib]
+name = "czsc_core"
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("python"))'] }
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+czsc-derive = "=1.0.3"
+derive_builder = "0.20"
+hex = "0.4"
+log = "0.4"
+md5 = "0.8"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+sha2 = "0.11"
+strum = "0.28"
+strum_macros = "0.28"
+thiserror = "2"

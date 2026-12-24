@@ -62,13 +62,14 @@
 - [x] 现有 Python sidecar（tradingagents / a-stock-data）保留不动；新算法全部 Rust 实现
 - [x] CZSC 1.0.3 核实：MIT 许可，Rust workspace 9 个 crate，核心 `czsc-core`（FX/BI/ZS/CZSC）；强制依赖 `polars 0.52`，重量待实测
 
-### S1.2 CZSC 接入（进行中）
+### S1.2 CZSC 接入（已完成 2026-12-24 21:20）
 - [x] 引入 `czsc-core` 1.0.3（MIT），Cargo.toml 已加；依赖树拉动 `polars 0.52` 全家桶（24 个 polars crate），首次 `cargo check` 2m5s
 - [x] 适配层 `stock_research/czsc_engine.rs`：本地 `Bar` → `RawBar` → `CZSC::new` → 笔/中枢摘要（可序列化）
 - [x] 修复依赖引入触发的既有类型推断错误：`decision_council/quality_gate.rs` `out` 标注 `Vec<f64>`（一行，不涉逻辑）
 - [x] 合成序列单测通过：`stock_research::czsc_engine` 2/2（空/单根返回 None；锯齿序列识别出笔）
 - [x] 构建镜像落盘：`src-tauri/.cargo/config.toml` 使用 rsproxy（因 crates.io 直连 502）
-- [ ] 真实日线数据的结构验证（从 `market-library/daily.sqlite3` 解码后跑 CZSC）
+- [x] 轻量化：`polars` 已彻底移除，Cargo.lock 中 0 条 polars；改为 `third_party/czsc-core` 精简副本（MIT，保留 CZSC/FX/BI/ZS 与 `get_zs_seq`，剔除 polars、python 绑定、Position/Event/Signal/Operate/State；结构判定源码与默认参数未改）
+- [x] 真实日线结构识别通过：读取 `market-library/daily.sqlite3` 样本 600000/000001/300750/000926（各 260 根）→ 16~23 笔、2~5 中枢
 - [ ] 包体 / 运行耗时实测（release 构建后记录）
 
 ### S1.3 统一信号引擎（未开始）
