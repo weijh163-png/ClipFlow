@@ -52,7 +52,8 @@ type FormalBuy = {
 type DeepResearch = {
   code: string; markdown: string; model?: string; provider?: string; generatedAt?: string
   docCount?: number; noticeComplete?: boolean; noticeCounts?: { major: number; watch: number }
-  documents?: { date: string; title: string; level: string; art: string; link: string; chars: number }[]
+  attachmentCount?: number; attachmentBoundary?: string
+  documents?: { date: string; title: string; level: string; art: string; link: string; chars: number; attachments?: { seq?: number; type?: string; sizeKb?: number; url: string }[] }[]
   note?: string
 }
 type SelectRow = {
@@ -512,10 +513,10 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
         </div>
         {fieldNote && <p className="v2-note">{fieldNote}</p>}
         {analysis.deepResearch && <div className="v2-saved">
-          <h4>已保存的 AI 深度研判（{analysis.deepResearch.generatedAt} · {analysis.deepResearch.provider}/{analysis.deepResearch.model} · 读取 {analysis.deepResearch.docCount} 条公告正文）</h4>
+          <h4>已保存的 AI 深度研判（{analysis.deepResearch.generatedAt} · {analysis.deepResearch.provider}/{analysis.deepResearch.model} · 读取 {analysis.deepResearch.docCount} 条公告正文 / {analysis.deepResearch.attachmentCount ?? 0} 个附件链接）</h4>
           <p className="v2-muted">{analysis.deepResearch.note}</p>
           {analysis.deepResearch.documents && analysis.deepResearch.documents.length > 0 && <details className="v2-expert"><summary>本次读取的公告正文清单（{analysis.deepResearch.documents.length} 条）</summary>
-            <ul className="v2-list">{analysis.deepResearch.documents.map(doc => <li key={doc.art}><b>{doc.date}</b> [{doc.level === "major" ? "重大" : "关注"}] {doc.title}（正文 {doc.chars} 字）</li>)}</ul>
+            <ul className="v2-list">{analysis.deepResearch.documents.map(doc => <li key={doc.art}><b>{doc.date}</b> [{doc.level === "major" ? "重大" : "关注"}] {doc.title}（正文 {doc.chars} 字）{(doc.attachments?.length ?? 0) > 0 && <div className="v2-muted">附件：{doc.attachments!.map(item => `${item.sizeKb ?? "?"}KB ${item.url}`).join("；")}（仅链接元数据，未解析 PDF 全文）</div>}</li>)}</ul>
           </details>}
           <pre className="v2-markdown">{analysis.deepResearch.markdown}</pre>
         </div>}

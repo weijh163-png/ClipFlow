@@ -1,0 +1,53 @@
+{
+  "generatedAt": "2026-12-25 02:54:15",
+  "source": "v2-history.sqlite3（腾讯前复权日线分段）+ market-library/daily.sqlite3（当前名录）",
+  "universe": 5579,
+  "totalBars": 7451941,
+  "from": "2016-01-04",
+  "to": "2026-12-24",
+  "calendarDays": 1522,
+  "coverage": {
+    "rawUnadjustedBars": 0,
+    "hasUnadjustedPrice": false,
+    "hasAdjustmentFactor": false,
+    "hasCorporateActions": false,
+    "delistedStocks": 0,
+    "delistedCovered": false,
+    "historicalStStatus": false,
+    "currentStOrDelistNamed": 196,
+    "officialDailyLimitPrices": false,
+    "suspensionFlagFromVendor": false
+  },
+  "tradingStatusApprox": {
+    "suspensionDaysEstimatedByCalendarGap": 6309,
+    "stocksWithSuspensionGap": 927,
+    "zeroVolumeBars": 0,
+    "flatHighLowBars": 12355,
+    "boards": {
+      "主板": 3192,
+      "创业板": 1411,
+      "科创板": 618,
+      "北交所": 358
+    },
+    "extremeMovesAbsRetGe9_5pct": {
+      "主板": 116681,
+      "创业板": 46833,
+      "科创板": 19430,
+      "北交所": 11123
+    },
+    "nearLimitEventsByBoardRule": {
+      "主板": 133649,
+      "创业板": 17203,
+      "科创板": 4589,
+      "北交所": 1632
+    },
+    "note": "停牌日=历史库相对指数交易日历缺失的日期（腾讯接口不返回停牌日 K 线）；涨跌停附近事件按板块规则（主板10%/创业板科创板20%/北交所30%/当前ST 5%）用前复权收盘涨跌幅近似，缺少官方逐日涨跌停价，除权日前后可能误判。"
+  },
+  "gaps": [
+    "没有已退市股票名单与退市前行情：存在幸存者偏差（delistedCovered=false）",
+    "没有历史 ST/*ST 状态变更时点：仅能按当前证券简称统计（196 只）",
+    "没有不复权原始成交价与官方复权因子：历史库全部为前复权价，无法核对除权日真实报价",
+    "没有分红送股/配股/回购等公司行为明细：无法把复权因子变动拆解为具体事件",
+    "没有交易所逐日涨跌停价与停复牌标记：停牌用日历缺口近似、涨跌停用前复权涨幅近似"
+  ]
+}

@@ -513,7 +513,7 @@ fn strip_tags(input: &str) -> String {
         .split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-async fn fetch_notice_content(client: &reqwest::Client, art: &str) -> Result<String, String> {
+async fn fetch_notice_content(client: &reqwest::Client, art: &str) -> Result<(String, Vec<Value>), String> {
     let response = client
         .get(EM_CONTENT_URL)
         .query(&[("art_code", art), ("client_source", "web"), ("page_index", "1")])
@@ -522,60 +522,61 @@ async fn fetch_notice_content(client: &reqwest::Client, art: &str) -> Result<Str
         .await
         .map_err(|err| err.to_string())?;
     let payload: Value = response.json().await.map_err(|err| err.to_string())?;
-    let html = payload["data"]["notice_content"].as_str().unwrap_or("");
+    let data = &payload["data"];
+    let html = data["notice_content"].as_str().unwrap_or("");
     let text = strip_tags(html);
-    if text.is_empty() {
-        return Err("公告正文为空或需要查看附件 PDF".into());
+    // 附件：保存 PDF/文件链接与大小元数据；不解析附件全文，界面与研判提示会如实标注。
+    let attachments: Vec<Value> = data["attach_list"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| {
+                    let url = item["attach_url"].as_str()?;
+                    Some(json!({
+                        "seq": item["seq"], "type": item["attach_type"],
+                        "sizeKb": item["attach_size"], "url": url,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if text.is_empty() && attachments.is_empty() {
+        return Err("公告正文为空且无附件元数据".into());
     }
-    Ok(text.chars().take(2600).collect())
+    Ok((text.chars().take(5000).collect(), attachments))
 }
 
-/// 十五五政策参考（本地整理自官方公开文件，用于约束 AI 的政策关联分析，仅作信息展示）。
-pub const POLICY_REFERENCE: &str = "《中共中央关于制定国民经济和社会发展第十五个五年规划的建议》（2025-10-23 二十届四中全会通过，2025-10-28 新华社受权全文播发，中国政府网 https://www.gov.cn/zhengce/202510/content_7046050.htm）。官方公开要点：1) 建设现代化产业体系，坚持把发展经济着力点放在实体经济上，坚持智能化、绿色化、融合化，保持制造业合理比重，构建以先进制造业为骨干的现代化产业体系；2) 培育壮大新兴产业和未来产业：着力打造新兴支柱产业，推动量子科技、生物制造、氢能和核聚变能、脑机接口、具身智能、第六代移动通信等成为新的经济增长点；3) 全面实施「人工智能+」行动，以人工智能引领科研范式变革、赋能千行百业；4) 加快高水平科技自立自强，提升国家创新体系整体效能，催生新质生产力；5) 建设强大国内市场，坚持扩大内需，建设全国统一大市场；6) 加快经济社会发展全面绿色转型（碳达峰碳中和、降碳减污扩绿增长）；7) 统筹发展和安全，保障粮食、能源资源、重要产业链供应链、重大基础设施安全，加强战略性矿产资源勘探开发储备，有序化解房地产、地方政府债务、中小金融机构风险；8) 加快农业农村现代化与乡村全面振兴；9) 促进区域协调发展、以人为本的新型城镇化；10) 建设文化强国、提升民生保障。注意：以上为公开要点摘录，不含具体行业补贴/订单金额，也不代表任何上市公司已受益；判断公司关联时必须区分已形成收入/已布局/潜在受益/仅概念/资料不足。";
+/// 十五五政策参考（本地整理自官方公开文件，仅作信息展示，不参与评分）。
+pub const POLICY_REFERENCE: &str = "《中共中央关于制定国民经济和社会发展第十五个五年规划的建议》（2025-10-23 二十届四中全会通过，2025-10-28 新华社受权全文播发，中国政府网 https://www.gov.cn/zhengce/202510/content_7046050.htm）。官方公开要点：1) 建设现代化产业体系，把发展经济着力点放在实体经济，坚持智能化、绿色化、融合化，保持制造业合理比重；2) 培育壮大新兴产业和未来产业（量子科技、生物制造、氢能和核聚变能、脑机接口、具身智能、第六代移动通信）；3) 全面实施「人工智能+」行动；4) 加快高水平科技自立自强，催生新质生产力；5) 建设强大国内市场、扩大内需、全国统一大市场；6) 经济社会发展全面绿色转型（碳达峰碳中和）；7) 统筹发展和安全（粮食能源资源产业链供应链安全、战略性矿产、房地产/地方债/中小金融机构风险化解）；8) 农业农村现代化与乡村振兴；9) 区域协调发展与新型城镇化；10) 文化强国与民生保障。仅为公开要点摘录，不含具体补贴/订单金额，不代表任何公司已受益；须区分已形成收入/已布局/潜在受益/仅概念/资料不足。";
 
 async fn fetch_financial_reports(client: &reqwest::Client, code: &str) -> Value {
-    let fetch = |report_name: &'static str| {
-        let client = client.clone();
-        let code = code.to_string();
-        async move {
-            let filter = format!("(SECURITY_CODE=\"{code}\")");
-            let params = [
-                ("reportName", report_name), ("columns", "ALL"), ("pageSize", "12"), ("pageNumber", "1"),
-                ("source", "WEB"), ("client", "WEB"), ("sortColumns", "REPORT_DATE"), ("sortTypes", "-1"), ("filter", filter.as_str()),
-            ];
-            let response = client.get(EM_VALUATION_URL).query(&params).header("Referer", "https://data.eastmoney.com/").send().await.map_err(|err| err.to_string())?;
-            let payload: Value = response.json().await.map_err(|err| err.to_string())?;
-            Ok::<Vec<Value>, String>(payload["result"]["data"].as_array().cloned().unwrap_or_default())
-        }
-    };
-    let (income, cashflow) = tokio::join!(fetch("RPT_DMSK_FN_INCOME"), fetch("RPT_DMSK_FN_CASHFLOW"));
-    let income = income.unwrap_or_default();
-    let cashflow = cashflow.unwrap_or_default();
-    let mut cash_by_date: BTreeMap<String, &Value> = BTreeMap::new();
-    for row in &cashflow {
-        if let Some(stamp) = valid_date_prefix(row["REPORT_DATE"].as_str()) {
-            cash_by_date.insert(stamp, row);
-        }
-    }
-    let mut periods: Vec<Value> = Vec::new();
-    for row in income.iter().take(8) {
-        let Some(stamp) = valid_date_prefix(row["REPORT_DATE"].as_str()) else { continue };
-        let cash = cash_by_date.get(&stamp);
-        periods.push(json!({
-            "reportDate": stamp,
-            "noticeDate": valid_date_prefix(row["NOTICE_DATE"].as_str()),
+    let filter = format!("(SECURITY_CODE=\"{code}\")");
+    let mut results: Vec<Value> = Vec::new();
+    for report_name in ["RPT_DMSK_FN_INCOME", "RPT_DMSK_FN_CASHFLOW"] {
+        let params = [
+            ("reportName", report_name), ("columns", "ALL"), ("pageSize", "12"), ("pageNumber", "1"),
+            ("source", "WEB"), ("client", "WEB"), ("sortColumns", "REPORT_DATE"), ("sortTypes", "-1"), ("filter", filter.as_str()),
+        ];
+        let rows = match client.get(EM_VALUATION_URL).query(&params).header("Referer", "https://data.eastmoney.com/").send().await {
+            Ok(response) => match response.json::<Value>().await {
+                Ok(payload) => payload["result"]["data"].as_array().cloned().unwrap_or_default(),
+                Err(_) => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        results.push(json!({"reportName": report_name, "rows": rows.iter().take(10).map(|row| json!({
+            "reportDate": valid_date_prefix(row["REPORT_DATE"].as_str()),
             "totalOperatingIncome": row["TOTAL_OPERATE_INCOME"].as_f64(),
             "parentNetProfit": row["PARENT_NETPROFIT"].as_f64(),
-            "netProfitYoYPercent": row["PARENT_NETPROFIT_RATIO"].as_f64(),
-            "operatingCashFlowNet": cash.and_then(|item| item["NETCASH_OPERATE"].as_f64()),
-            "cashFlowYoYPercent": cash.and_then(|item| item["NETCASH_OPERATE_RATIO"].as_f64()),
-            "unit": "元（原始金额，未做同比口径换算；请按报告期类型解读，一季报/中报/三季报为累计数）",
-        }));
+            "parentNetProfitYoYPercent": row["PARENT_NETPROFIT_RATIO"].as_f64(),
+            "operatingCashFlowNet": row["NETCASH_OPERATE"].as_f64(),
+            "operatingCashFlowYoYPercent": row["NETCASH_OPERATE_RATIO"].as_f64(),
+        })).collect::<Vec<_>>()}));
     }
     json!({
-        "source": "东方财富数据中心 RPT_DMSK_FN_INCOME / RPT_DMSK_FN_CASHFLOW（最近 8 期）",
-        "periods": periods,
-        "note": if periods.is_empty() { "未取得财务报表数据，资料不足" } else { "按报告期倒序；仅含营业收入、归母净利润、经营现金流净额及同比字段，不含资产负债表明细" },
+        "source": "东方财富数据中心 RPT_DMSK_FN_INCOME / RPT_DMSK_FN_CASHFLOW（最近 10 期）",
+        "datasets": results,
+        "note": "按报告期倒序；含营收、归母净利、经营现金流净额及同比字段；不含资产负债表明细与分产品收入；一季报/中报/三季报为累计数",
     })
 }
 
@@ -600,11 +601,11 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
         if art.is_empty() {
             continue;
         }
-        let content = fetch_notice_content(&client, art).await.unwrap_or_default();
+        let (content, attachments) = fetch_notice_content(&client, art).await.unwrap_or_else(|error| (format!("（正文抓取失败：{error}）"), Vec::new()));
         docs.push(json!({
             "date": item["date"], "title": item["title"], "level": item["level"],
-            "art": art, "link": item["link"],
-            "content": if content.is_empty() { "（仅取得标题，正文需打开链接查看原文/附件）".to_string() } else { content },
+            "art": art, "link": item["link"], "attachments": attachments,
+            "content": if content.is_empty() { "（未取得正文，请打开原文链接查看）".to_string() } else { content },
         }));
     }
     let financials = fetch_financial_reports(&client, &code).await;
@@ -663,7 +664,9 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
         "model": cfg.model,
         "provider": cfg.provider,
         "generatedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        "documents": docs.iter().map(|doc| json!({"date": doc["date"], "title": doc["title"], "level": doc["level"], "art": doc["art"], "link": doc["link"], "chars": doc["content"].as_str().map(|t| t.chars().count()).unwrap_or(0)})).collect::<Vec<_>>(),
+        "documents": docs.iter().map(|doc| json!({"date": doc["date"], "title": doc["title"], "level": doc["level"], "art": doc["art"], "link": doc["link"], "chars": doc["content"].as_str().map(|t| t.chars().count()).unwrap_or(0), "attachments": doc["attachments"]})).collect::<Vec<_>>(),
+        "attachmentCount": docs.iter().map(|doc| doc["attachments"].as_array().map(|a| a.len()).unwrap_or(0)).sum::<usize>(),
+        "attachmentBoundary": "附件仅保存 PDF/文件链接与大小元数据，未解析附件全文；正文为公告正文接口的文本摘录",
         "docCount": docs.len(),
         "noticeComplete": entry["complete"],
         "noticeCounts": entry["counts"],
