@@ -60,5 +60,5 @@ qrcodegen = { path = "../third_party/qrcodegen-1.8.0" }
 czsc-core = { path = "../third_party/czsc-core" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_UI_Shell_Common","Win32_System_Ole"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell_Common", "Win32_System_Ole"] }
 windows-registry = "0.6"

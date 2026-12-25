@@ -129,3 +129,8 @@
 
 .v2-link { cursor: pointer; color: #365e87; }
 .v2-conclusion { background: #f4f8fc; border-left: 3px solid #365e87; padding: 8px 10px; border-radius: 6px; font-size: 13.5px; line-height: 1.7; }
+.v2-price-line b { font-size: 22px; }
+.v2-price-line span { font-size: 13px; margin-left: 6px; }
+.v2-price-card { border-color: #c9d9e8; background: #fbfdff; }
+.v2-price-card h3 { color: #27435f; }
+.v2-verdict { padding-bottom: 10px; }

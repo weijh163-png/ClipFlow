@@ -424,6 +424,9 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
     const riskLine = riskKnown ? "重大风险已完成必要核查暂未发现" : "重大风险资料尚不完整，仍不能排除风险"
     return `当前值博率 ${net.toFixed(2)} 倍，达到基础价格关注门槛，价格开始具有吸引力；${riskLine}。${analysis.formalBuy?.active ? "旧算法出现有效买点（研究信号，未通过可靠性验收），仅作时机参考。" : "尚无可确认的原始有效买点，先观察企稳，不急于买入。"}`
   })()
+  const changePct = analysis && analysis.bars.length > 1
+    ? (analysis.bars[analysis.bars.length - 1].close / analysis.bars[analysis.bars.length - 2].close - 1) * 100
+    : null
   return <section className="v2-section">
     <form className="v2-card v2-filters" onSubmit={event => { event.preventDefault(); void search() }}>
       <label>股票代码 <input value={code} maxLength={6} onChange={event => setCode(event.target.value)} placeholder="例如 600000" /></label>
@@ -437,22 +440,45 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
         <div className="v2-verdict-head">
           <div>
             <h2>{analysis.name || analysis.code} <span className="v2-muted">{analysis.code}</span></h2>
-            <p>最新收盘 <b>{price(analysis.lastClose)}</b> · 数据截至 {analysis.through} · 共 {analysis.bars.length} 根日线 · 算法 {analysis.algoVersion} · 数据 {analysis.dataVersion}</p>
+            <p className="v2-price-line">
+              <b>{price(analysis.lastClose)}</b>
+              <span className={netClass(changePct)}>{changePct == null ? "" : `${changePct >= 0 ? "+" : ""}${changePct.toFixed(2)}%`}</span>
+              <span className="v2-muted">数据截至 {analysis.through} · 共 {analysis.bars.length} 根日线</span>
+            </p>
           </div>
           <span className="v2-state-big" style={{ color: stateColor(analysis.finalState) }}>{analysis.finalState}</span>
         </div>
-        {latest
-          ? <p><b style={{ color: kindColor(latest.kind) }}>最新信号：{kindLabel(latest.kind)}</b>（{latest.confirm_date} 确认，收盘 {latest.price.toFixed(2)}）— {latest.reason}</p>
-          : <p className="v2-muted">全库区间内没有形成已确认的观察信号。</p>}
-        {analysis.formalBuy && <p className="v2-note">正式算法（旧算法 structure-5-confirmed）买点状态：<b className={analysis.formalBuy.active ? "v2-red" : ""}>{analysis.formalBuy.status}</b>{analysis.formalBuy.hasSignal ? ` · 失效价 ${price(analysis.formalBuy.stop)} · 买入上限 ${price(analysis.formalBuy.ceiling)} · 目标 ${price(analysis.formalBuy.target)}` : ""}。新算法尚未通过验收，下方 K 线与信号只作后台研究，不代替正式买点。</p>}
         {concise && <p className="v2-conclusion"><b>综合结论：</b>{concise}</p>}
-        {concise && <p className="v2-conclusion"><b>综合结论：</b>{concise}</p>}
-        <p className="v2-note">正式状态：{analysis.production.startsWith("V4") ? "新算法已通过样本外验收（正式算法 V4）" : "新算法未通过样本外验收，旧算法仍为正式算法；本页展示新算法研究结果，不构成替换"}。页面上的观察/买入/卖出均为量化研究信号，不是收益保证；旧算法同样未证明具备可靠盈利能力。</p>
+        <details className="v2-expert"><summary>算法信号与数据说明（技术细节，点击展开）</summary>
+          {latest
+            ? <p><b style={{ color: kindColor(latest.kind) }}>最新后台研究信号：{kindLabel(latest.kind)}</b>（{latest.confirm_date} 确认，收盘 {latest.price.toFixed(2)}）— {latest.reason}</p>
+            : <p className="v2-muted">全库区间内没有形成已确认的观察信号。</p>}
+          {analysis.formalBuy && <p className="v2-note">旧算法研究买点（structure-5-confirmed）：<b className={analysis.formalBuy.active ? "v2-red" : ""}>{analysis.formalBuy.status}</b>{analysis.formalBuy.hasSignal ? ` · 失效价 ${price(analysis.formalBuy.stop)} · 买入上限 ${price(analysis.formalBuy.ceiling)}` : ""}（未经可靠性验收，仅研究参考）。</p>}
+          <p className="v2-note">正式状态：{analysis.production.startsWith("V4") ? "V4（通过验收）" : "旧算法 structure-5-confirmed（新算法未通过验收，页面信号仅研究展示）"}；算法 {analysis.algoVersion}；数据 {analysis.dataVersion}；所有观察/买入/卖出均为量化研究信号，不是收益保证。</p>
+        </details>
+      </div>
+
+      <div className="v2-card">
+        <div className="v2-kline-tools">
+          <button className={chartMode === "kline" ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => setChartMode("kline")}>日/周/月 K线与历史信号</button>
+          <button className={chartMode === "intraday" ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => setChartMode("intraday")}>分时走势</button>
+          {chartMode === "intraday" && <button className="v2-chip" disabled={intradayBusy} onClick={() => void loadIntraday(analysis.code)}>{intradayBusy ? "刷新中…" : "刷新分时"}</button>}
+          <button className="v2-chip" disabled={historyBusy} onClick={() => void refreshHistory()}>{historyBusy ? "更新行情中…" : "更新行情（增量）"}</button>
+          <span className="v2-muted">{chartMode === "kline" ? "黄=观察，红=买入，绿=卖出 · 点击圆点或下方标签看详情" : "独立分时缓存 · 不阻塞历史K线"}</span>
+        </div>
+        {chartMode === "kline" ? <KlineChart bars={analysis.bars} signals={signalsOnChart.map(s => ({ id: s.id, kind: s.kind, confirm_date: s.confirm_date, price: s.price }))} selectedId={selected?.id} onSelect={id => { const hit = signalsOnChart.find(s => s.id === id); if (hit) setSelected(hit) }} /> : <IntradayChart data={intraday} />}
+        <div className="v2-signal-list">
+          {signalsOnChart.slice().reverse().map(signal => <button key={signal.id} className={`v2-chip ${selected?.id === signal.id ? "v2-chip-active" : ""}`}
+            style={{ borderColor: kindColor(signal.kind) }} onClick={() => setSelected(signal)}>
+            <span style={{ color: kindColor(signal.kind) }}>{kindLabel(signal.kind)}</span> {signal.confirm_date.slice(5)} · {signal.price.toFixed(2)}
+          </button>)}
+        </div>
+        {selected && <SignalDetail signal={selected} trades={analysis.trades} signalOdds={analysis.signalOdds} />}
       </div>
 
       <div className="v2-grid2">
-        <div className="v2-card">
-          <h3>价格吸引力区</h3>
+        <div className="v2-card v2-price-card">
+          <h3>核心价格指标（值博率优先）</h3>
           <ul className="v2-kv">
             <li><span>行业 / 估值口径</span><b>{analysis.industry ?? "行业未知"} · {analysis.valuationPolicy?.label ?? "PE 为主"}</b></li>
             <li><span>120 日回撤</span><b>{pct(analysis.drawdown120)}</b></li>
@@ -496,24 +522,6 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
             <li><span>成本</span><b>佣金万三最低 5 元 · 双边滑点各 0.1% · 印花税卖出 0.05%</b></li>
           </ul>
         </div>
-      </div>
-
-      <div className="v2-card">
-        <div className="v2-kline-tools">
-          <button className={chartMode === "kline" ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => setChartMode("kline")}>专业K线 / 历史信号</button>
-          <button className={chartMode === "intraday" ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => setChartMode("intraday")}>分时走势</button>
-          {chartMode === "intraday" && <button className="v2-chip" disabled={intradayBusy} onClick={() => void loadIntraday(analysis.code)}>{intradayBusy ? "刷新中…" : "刷新分时"}</button>}
-          <button className="v2-chip" disabled={historyBusy} onClick={() => void refreshHistory()}>{historyBusy ? "更新行情中…" : "更新行情（增量）"}</button>
-          <span className="v2-muted">{chartMode === "kline" ? "黄=观察，红=买入，绿=卖出 · 点击圆点或下方标签看详情" : "独立分时缓存 · 不阻塞历史K线"}</span>
-        </div>
-        {chartMode === "kline" ? <KlineChart bars={analysis.bars} signals={signalsOnChart.map(s => ({ id: s.id, kind: s.kind, confirm_date: s.confirm_date, price: s.price }))} selectedId={selected?.id} onSelect={id => { const hit = signalsOnChart.find(s => s.id === id); if (hit) setSelected(hit) }} /> : <IntradayChart data={intraday} />}
-        <div className="v2-signal-list">
-          {signalsOnChart.slice().reverse().map(signal => <button key={signal.id} className={`v2-chip ${selected?.id === signal.id ? "v2-chip-active" : ""}`}
-            style={{ borderColor: kindColor(signal.kind) }} onClick={() => setSelected(signal)}>
-            <span style={{ color: kindColor(signal.kind) }}>{kindLabel(signal.kind)}</span> {signal.confirm_date.slice(5)} · {signal.price.toFixed(2)}
-          </button>)}
-        </div>
-        {selected && <SignalDetail signal={selected} trades={analysis.trades} signalOdds={analysis.signalOdds} />}
       </div>
 
       <div className="v2-card">

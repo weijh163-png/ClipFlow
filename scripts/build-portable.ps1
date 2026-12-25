@@ -6,11 +6,16 @@ try {
     $vite = Join-Path $projectRoot 'node_modules/.bin/vite.cmd'
     if (-not (Test-Path -LiteralPath $vite)) { throw 'Local Vite is missing.' }
 
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     & $vite build
-    if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed; portable package was not created.' }
-
+    $viteCode = $LASTEXITCODE
     & cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
-    if ($LASTEXITCODE -ne 0) { throw 'Release build failed; portable package was not created.' }
+    $cargoCode = $LASTEXITCODE
+    $ErrorActionPreference = $previousPreference
+    if ($viteCode -ne 0) { throw 'Frontend build failed; portable package was not created.' }
+    if ($cargoCode -ne 0) { throw 'Release build failed; portable package was not created.' }
+
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $folder = Join-Path $buildRoot "finance-assistant-portable-$stamp"
