@@ -1808,7 +1808,34 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
     let notice_book = load_notices(root);
     let notices = notices_json(notice_book.codes.get(&stock.code), &notice_book);
     let industry_book = load_industry(root);
-    let industry = industry_book.codes.get(&stock.code).map(|entry| entry.industry.clone());
+    let industry_entry = industry_book.codes.get(&stock.code);
+    let industry = industry_entry.map(|entry| entry.industry.clone());
+    let last_bar = stock.bars.last();
+    let prev_bar = stock.bars.len().checked_sub(2).map(|i| &stock.bars[i]);
+    let quote_metrics = match last_bar {
+        Some(last) => {
+            let prev_close = prev_bar.map(|bar| bar.close);
+            let change = prev_close.map(|value| last.close - value);
+            let change_pct = prev_close.filter(|value| *value > 0.0).map(|value| (last.close / value - 1.0) * 100.0);
+            let amount_approx = Some(last.volume * 100.0 * (last.open + last.close + last.high + last.low) / 4.0);
+            json!({
+                "date": last.time, "price": last.close, "open": last.open, "high": last.high, "low": last.low,
+                "prevClose": prev_close, "change": change, "changePct": change_pct,
+                "volumeLots": last.volume, "amountApproxYuan": amount_approx, "amountNote": "成交量单位按行情源（手），成交额为按当日均价×成交量近似，非交易所逐笔成交额",
+                "turnoverPct": Value::Null, "volumeRatio": Value::Null,
+                "totalMarketCapWan": industry_entry.and_then(|entry| entry.mktcap_wan),
+                "floatMarketCapWan": industry_entry.and_then(|entry| entry.nmc_wan),
+                "snapshotPe": industry_entry.and_then(|entry| entry.pe),
+                "snapshotPb": industry_entry.and_then(|entry| entry.pb),
+                "priceBasis": "腾讯前复权日线",
+                "barSource": "v2-history.sqlite3 多年库 + market-library/daily.sqlite3 中更晚交易日",
+                "snapshotBuiltAt": industry_book.built_at,
+                "snapshotSource": industry_book.source,
+                "marketDataNote": "本页行情指标、K线、历史信号价、值博率输入价均取自同一份前复权日线；历史信号价是信号确认日的前复权收盘价，与最新价不同是日期差异而非复权口径差异。分时走势来自腾讯分时接口（不复权实时报价），与前复权日线在除权后可能不一致，已单独标注。换手率/量比/实时成交额需实时行情快照，本轮未接入实时详情接口，缺失如实标注；市值/快照PE/PB来自行业快照并注明构建时间",
+            })
+        }
+        None => Value::Null,
+    };
     let policy = valuation_policy(industry.as_deref().unwrap_or(""));
     let formal_buy = formal_buy_for(&stock.code, &stock.bars);
     let odds_now = stock
@@ -1827,6 +1854,7 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
             let distance = |value: f64| if value > 0.0 && price > value { (price / value - 1.0) * 100.0 } else { 0.0 };
             json!({
                 "available": true, "net": plan["net"], "target": target, "downside": downside, "stop": stop,
+                "date": plan["date"], "priceBasis": "腾讯前复权日线（与K线同一份）",
                 "price": price, "ceilingFor1_2": ceiling(1.2), "refPrices": refs,
                 "distancePctToRef": {"1.2": distance(ceiling(1.2)), "1.5": distance(ceiling(1.5)), "2.0": distance(ceiling(2.0))},
                 "formula": "net=((target-price)/price-0.002)/((price-downside)/price+0.002)；参考价按当前目标/下行参数反解，代回同一公式可核对；参数会随价格变化，非未来预测",
@@ -1889,6 +1917,7 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
         "notices": notices,
         "deepResearch": super::v2_data::saved_research(root, &stock.code),
         "formalBuy": formal_buy,
+        "quoteMetrics": quote_metrics,
         "odds": odds_json,
         "industry": industry,
         "valuationPolicy": {
@@ -2221,6 +2250,10 @@ pub struct IndustryEntry {
     pub pe: Option<f64>,
     #[serde(default)]
     pub pb: Option<f64>,
+    #[serde(default)]
+    pub mktcap_wan: Option<f64>,
+    #[serde(default)]
+    pub nmc_wan: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]

@@ -40,10 +40,21 @@ type Analysis = {
   drawdown120: number | null; drawdown250: number | null
   pricePercentile: { below: number; samples: number; through: string | null }
   finalState: string; signals: Signal[]; trades: Trade[]; dataNotes: string[]; valuation: Valuation; notices: NoticesInfo
-  odds?: { available: boolean; net: number | null; target?: number; downside?: number; stop?: number; price?: number; ceilingFor1_2?: number; refPrices?: Record<string, number>; distancePctToRef?: Record<string, number>; note?: string; formula?: string }
+  odds?: { available: boolean; net: number | null; date?: string; priceBasis?: string; target?: number; downside?: number; stop?: number; price?: number; ceilingFor1_2?: number; refPrices?: Record<string, number>; distancePctToRef?: Record<string, number>; note?: string; formula?: string }
+  quoteMetrics?: QuoteMetrics | null
   deepResearch?: DeepResearch | null; formalBuy?: FormalBuy; industry?: string | null
   valuationPolicy?: { metric: string; label: string; category: string; reason: string }
   signalOdds?: { id: string; confirmDate: string; signalPrice: number; netAtSignal: number | null; ceilingFor1_2?: number; reaches1_2?: boolean; note: string }[]
+}
+type QuoteMetrics = {
+  date?: string; price?: number; open?: number; high?: number; low?: number
+  prevClose?: number | null; change?: number | null; changePct?: number | null
+  volumeLots?: number; amountApproxYuan?: number | null
+  turnoverPct?: number | null; volumeRatio?: number | null
+  totalMarketCapWan?: number | null; floatMarketCapWan?: number | null
+  snapshotPe?: number | null; snapshotPb?: number | null
+  priceBasis?: string; barSource?: string; snapshotBuiltAt?: string; snapshotSource?: string
+  amountNote?: string; marketDataNote?: string
 }
 type FormalBuy = {
   hasSignal: boolean; active: boolean; kind: string; confirmed: string; ageBars: number
@@ -337,12 +348,12 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
   const [code, setCode] = useState(initialCode ?? "")
   const [analysis, setAnalysis] = useState<Analysis>()
   const [selected, setSelected] = useState<Signal>()
+  const [popup, setPopup] = useState<Signal>()
   const [odds, setOdds] = useState<{ net: number; rank: number | null; price: number }>()
   const [saved, setSaved] = useState<SavedReport>()
   const [busy, setBusy] = useState(false)
   const [noticeBusy, setNoticeBusy] = useState(false)
   const [researchBusy, setResearchBusy] = useState(false)
-  const [chartMode, setChartMode] = useState<"kline" | "intraday">("kline")
   const [intraday, setIntraday] = useState<Parameters<typeof IntradayChart>[0]["data"]>()
   const [intradayBusy, setIntradayBusy] = useState(false)
   const [historyBusy, setHistoryBusy] = useState(false)
@@ -351,7 +362,8 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
   const search = async (value?: string) => {
     const target = (value ?? code).trim()
     if (!/^\d{6}$/.test(target)) { setError("请输入 6 位 A 股代码"); return }
-    setBusy(true); setError(""); setSaved(undefined); setOdds(undefined); setSelected(undefined)
+    setBusy(true); setError(""); setSaved(undefined); setOdds(undefined); setSelected(undefined); setPopup(undefined)
+    setIntraday(undefined)
     try {
       const result = await invoke<Analysis>("stock_v2_analysis", { code: target, variant: "V4" })
       setAnalysis(result); setCode(target)
@@ -369,7 +381,8 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
     catch (reason) { setIntraday({ available: false, note: String(reason) }) }
     finally { setIntradayBusy(false) }
   }
-  useEffect(() => { if (analysis && chartMode === "intraday" && !intraday) void loadIntraday(analysis.code) }, [analysis, chartMode])
+  // 分时独立异步加载，不阻塞下方 K 线（K线直接用研判返回的日线数据渲染）。
+  useEffect(() => { if (analysis && !intraday && !intradayBusy) void loadIntraday(analysis.code) }, [analysis])
   const addToWatch = () => {
     if (!analysis || !localOdds?.available) { setFieldNote("当前无法计算值博率，暂不能加入价格观察名单"); return }
     const items = loadWatch().filter(item => item.code !== analysis.code)
@@ -411,7 +424,12 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
   const signalsOnChart = useMemo(() => (analysis?.signals ?? []).filter(signal => signal.confirm_date >= (analysis?.bars[0]?.time ?? "")), [analysis])
   const latest = analysis?.signals.at(-1)
   const localOdds = analysis?.odds
-  const shownOdds = odds?.net ?? localOdds?.net ?? null
+  // 价格口径统一：当前值博率一律用与 K 线同一份前复权日线在本地算出的值；
+  // 全市场快照只用于排名/分位对照，不用它覆盖当前值博率，避免不同日期的价格混用。
+  const shownOdds = localOdds?.net ?? null
+  const snapshotPriceGap = odds && analysis?.lastClose != null
+    ? Math.abs(odds.price - analysis.lastClose) > 0.005 : false
+  const qm = analysis?.quoteMetrics ?? null
   const concise = (() => {
     if (!analysis) return ""
     const net = shownOdds
@@ -441,9 +459,10 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
           <div>
             <h2>{analysis.name || analysis.code} <span className="v2-muted">{analysis.code}</span></h2>
             <p className="v2-price-line">
-              <b>{price(analysis.lastClose)}</b>
-              <span className={netClass(changePct)}>{changePct == null ? "" : `${changePct >= 0 ? "+" : ""}${changePct.toFixed(2)}%`}</span>
-              <span className="v2-muted">数据截至 {analysis.through} · 共 {analysis.bars.length} 根日线</span>
+              <b>{price(qm?.price ?? analysis.lastClose)}</b>
+              <span className={netClass(qm?.changePct ?? changePct)}>{(qm?.changePct ?? changePct) == null ? "" : `${(qm?.changePct ?? changePct)! >= 0 ? "+" : ""}${(qm?.changePct ?? changePct)!.toFixed(2)}%`}</span>
+              <span className={netClass(qm?.change ?? null)}>{qm?.change == null ? "" : `${qm.change >= 0 ? "+" : ""}${qm.change.toFixed(2)} 元`}</span>
+              <span className="v2-muted">数据截至 {qm?.date ?? analysis.through} · 共 {analysis.bars.length} 根前复权日线</span>
             </p>
           </div>
           <span className="v2-state-big" style={{ color: stateColor(analysis.finalState) }}>{analysis.finalState}</span>
@@ -458,22 +477,75 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
         </details>
       </div>
 
-      <div className="v2-card">
+      {/* 上方：左侧分时走势图，右侧紧凑完整指标面板。两个图表独立加载、互不阻塞。 */}
+      <div className="v2-chart-row">
+        <div className="v2-card v2-intraday-card">
+          <div className="v2-kline-tools">
+            <b>分时走势</b>
+            <button className="v2-chip" disabled={intradayBusy} onClick={() => void loadIntraday(analysis.code)}>{intradayBusy ? "刷新中…" : "刷新分时"}</button>
+            <span className="v2-muted">独立缓存 · 不阻塞下方 K 线</span>
+          </div>
+          <IntradayChart data={intraday} />
+          <p className="v2-note">分时来自腾讯分时接口，是<b>不复权实时报价</b>；下方 K 线、行情指标、历史信号价、值博率均来自<b>同一份腾讯前复权日线</b>。除权除息后两者可能不一致，这里如实标注，不改写数字掩盖差异。</p>
+        </div>
+        <div className="v2-card v2-quote-panel">
+          <h3>行情与价格指标 <span className="v2-muted">（{qm?.priceBasis ?? "前复权日线"}）</span></h3>
+          <div className="v2-odds-hero">
+            <span>当前值博率（核心价格指标）</span>
+            <b className={shownOdds != null && shownOdds >= 1.2 ? "v2-red" : ""}>{shownOdds != null ? `${shownOdds.toFixed(2)} 倍` : "—"}</b>
+            <small>{shownOdds == null ? (localOdds?.note ?? "资料不足") : shownOdds >= 2 ? "★★ 特殊关注" : shownOdds >= 1.5 ? "★ 重点关注" : shownOdds >= 1.2 ? "达到基础关注门槛 1.2" : "低于 1.2 默认门槛，耐心等"}</small>
+            <small>1.2 倍参考关注价 {price(localOdds?.available ? localOdds.refPrices?.["1.2"] : null)} 元</small>
+          </div>
+          <dl className="v2-quote-grid">
+            <div><dt>最新价</dt><dd className={netClass(qm?.changePct ?? changePct)}>{price(qm?.price ?? analysis.lastClose)}</dd></div>
+            <div><dt>涨跌额 / 涨跌幅</dt><dd className={netClass(qm?.changePct ?? changePct)}>{qm?.change == null ? "—" : `${qm.change >= 0 ? "+" : ""}${qm.change.toFixed(2)}`} / {(qm?.changePct ?? changePct) == null ? "—" : `${(qm?.changePct ?? changePct)! >= 0 ? "+" : ""}${(qm?.changePct ?? changePct)!.toFixed(2)}%`}</dd></div>
+            <div><dt>今开 / 昨收</dt><dd>{price(qm?.open)} / {price(qm?.prevClose)}</dd></div>
+            <div><dt>最高 / 最低</dt><dd>{price(qm?.high)} / {price(qm?.low)}</dd></div>
+            <div><dt>成交量</dt><dd>{qm?.volumeLots == null ? "—" : `${(qm.volumeLots / 10000).toFixed(2)} 万手`}</dd></div>
+            <div><dt>成交额</dt><dd title={qm?.amountNote}>{qm?.amountApproxYuan == null ? "—" : `${(qm.amountApproxYuan / 100000000).toFixed(2)} 亿元（近似）`}</dd></div>
+            <div><dt>换手率</dt><dd className="v2-muted" title="需实时行情快照，本轮未接入，缺失如实标注">—</dd></div>
+            <div><dt>量比</dt><dd className="v2-muted" title="需实时行情快照，本轮未接入，缺失如实标注">—</dd></div>
+            <div><dt>总市值</dt><dd>{qm?.totalMarketCapWan == null ? "—" : `${(qm.totalMarketCapWan / 10000).toFixed(2)} 亿元`}</dd></div>
+            <div><dt>流通市值</dt><dd>{qm?.floatMarketCapWan == null ? "—" : `${(qm.floatMarketCapWan / 10000).toFixed(2)} 亿元`}</dd></div>
+            <div><dt>市盈率 TTM</dt><dd>{analysis.valuation?.available && analysis.valuation.pe != null ? `${analysis.valuation.pe.toFixed(2)}${analysis.valuation.peNegative ? "（负）" : ""}` : qm?.snapshotPe != null ? `${qm.snapshotPe.toFixed(2)}（快照）` : "—"}</dd></div>
+            <div><dt>市净率 PB</dt><dd>{analysis.valuation?.available && analysis.valuation.pb != null ? analysis.valuation.pb.toFixed(2) : qm?.snapshotPb != null ? `${qm.snapshotPb.toFixed(2)}（快照）` : "—"}</dd></div>
+            <div><dt>涨停价 / 跌停价</dt><dd className="v2-muted" title="本地无官方逐日涨跌停价，不伪造">无官方数据</dd></div>
+            <div><dt>数据截至</dt><dd>{qm?.date ?? analysis.through}</dd></div>
+            <div><dt>历史股价分位</dt><dd>{analysis.pricePercentile.samples ? `${(analysis.pricePercentile.below / analysis.pricePercentile.samples * 100).toFixed(0)}%（${analysis.pricePercentile.below}/${analysis.pricePercentile.samples}）` : "—"}<small>库内全区间前复权收盘，非上市以来</small></dd></div>
+            <div><dt>历史估值分位（主口径）</dt><dd>{analysis.valuation?.available && analysis.valuation.primary?.percentile != null ? `${pct(analysis.valuation.primary.percentile, 0)}（${analysis.valuation.primary.years}年 ${analysis.valuation.primary.metric}）` : "不可比 / 资料不足"}</dd></div>
+            <div><dt>阶段回撤 120 / 250 日</dt><dd>{pct(analysis.drawdown120)} / {pct(analysis.drawdown250)}</dd></div>
+            <div><dt>全市场值博率排名 / 分位</dt><dd>{odds ? `${odds.rank ?? "—"} 名（快照同日可比）` : "快照未覆盖该股"}{snapshotPriceGap && <small className="v2-red">快照价 {price(odds?.price)} 与最新K线价 {price(analysis.lastClose)} 不同，快照值博率不作为当前值博率</small>}</dd></div>
+          </dl>
+          <details className="v2-expert"><summary>价格口径与缺失项说明（点击展开）</summary>
+            <p className="v2-note">{qm?.marketDataNote}</p>
+            <p className="v2-note">当前值博率按 {localOdds?.date ?? qm?.date ?? "最新K线日"} 的前复权收盘价 {price(localOdds?.price ?? qm?.price)} 用原公式计算，与 K 线、行情指标、历史信号价同一口径；历史信号价是信号确认日的前复权收盘价，与最新价不同属于日期差异，不是复权方式混用。分时走势为不复权实时报价，单独标注，不参与值博率计算。行业快照市值/PE/PB 构建于 {qm?.snapshotBuiltAt || "—"}，来源 {qm?.snapshotSource || "—"}。</p>
+            <p className="v2-note">{qm?.amountNote}。换手率、量比、涨停/跌停价本地没有权威来源，显示「—」「无官方数据」，不填 0、不估算冒充。</p>
+          </details>
+        </div>
+      </div>
+
+      {/* 下方：独立专业 K 线 */}
+      <div className="v2-card v2-kline-card">
         <div className="v2-kline-tools">
-          <button className={chartMode === "kline" ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => setChartMode("kline")}>日/周/月 K线与历史信号</button>
-          <button className={chartMode === "intraday" ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => setChartMode("intraday")}>分时走势</button>
-          {chartMode === "intraday" && <button className="v2-chip" disabled={intradayBusy} onClick={() => void loadIntraday(analysis.code)}>{intradayBusy ? "刷新中…" : "刷新分时"}</button>}
+          <b>日 / 周 / 月 K 线</b>
           <button className="v2-chip" disabled={historyBusy} onClick={() => void refreshHistory()}>{historyBusy ? "更新行情中…" : "更新行情（增量）"}</button>
-          <span className="v2-muted">{chartMode === "kline" ? "黄=观察，红=买入，绿=卖出 · 点击圆点或下方标签看详情" : "独立分时缓存 · 不阻塞历史K线"}</span>
+          <span className="v2-muted">K线上文字标签：B=买点、S=卖点、观察=观察信号；点击标签看详情</span>
         </div>
-        {chartMode === "kline" ? <KlineChart bars={analysis.bars} signals={signalsOnChart.map(s => ({ id: s.id, kind: s.kind, confirm_date: s.confirm_date, price: s.price }))} selectedId={selected?.id} onSelect={id => { const hit = signalsOnChart.find(s => s.id === id); if (hit) setSelected(hit) }} /> : <IntradayChart data={intraday} />}
-        <div className="v2-signal-list">
-          {signalsOnChart.slice().reverse().map(signal => <button key={signal.id} className={`v2-chip ${selected?.id === signal.id ? "v2-chip-active" : ""}`}
-            style={{ borderColor: kindColor(signal.kind) }} onClick={() => setSelected(signal)}>
-            <span style={{ color: kindColor(signal.kind) }}>{kindLabel(signal.kind)}</span> {signal.confirm_date.slice(5)} · {signal.price.toFixed(2)}
-          </button>)}
-        </div>
-        {selected && <SignalDetail signal={selected} trades={analysis.trades} signalOdds={analysis.signalOdds} />}
+        <KlineChart bars={analysis.bars} signals={signalsOnChart.map(s => ({ id: s.id, kind: s.kind, confirm_date: s.confirm_date, price: s.price }))} selectedId={selected?.id} onSelect={id => { const hit = signalsOnChart.find(s => s.id === id); if (hit) { setSelected(hit); setPopup(hit) } }} />
+        {popup && <div className="v2-popover">
+          <div className="v2-popover-head"><b>信号详情</b><button className="v2-chip" onClick={() => setPopup(undefined)}>关闭</button></div>
+          <SignalDetail signal={popup} trades={analysis.trades} signalOdds={analysis.signalOdds} />
+        </div>}
+        <details className="v2-expert v2-history-signals">
+          <summary>历史买卖及观察信号记录（{signalsOnChart.length} 条，默认收起）</summary>
+          <p className="v2-note">以下为 V4 量化研究信号，不是尚未恢复的原始 B/S/观察算法。点击任一条或在上方 K 线点击文字标签，弹出简洁详情。</p>
+          <div className="v2-signal-list">
+            {signalsOnChart.slice().reverse().map(signal => <button key={signal.id} className={`v2-chip ${selected?.id === signal.id ? "v2-chip-active" : ""}`}
+              style={{ borderColor: kindColor(signal.kind) }} onClick={() => { setSelected(signal); setPopup(signal) }}>
+              <span style={{ color: kindColor(signal.kind) }}>{signal.kind === "buy" ? "B 买点" : signal.kind === "sell" ? "S 卖点" : "观察"}</span> {signal.confirm_date} · {signal.price.toFixed(2)}
+            </button>)}
+          </div>
+        </details>
       </div>
 
       <div className="v2-grid2">
@@ -513,19 +585,19 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
             <p className="v2-note">{analysis.valuationPolicy?.reason ?? analysis.valuation.primary?.note}。统计日 {analysis.valuation.asOf}，样本区间自 {analysis.valuation.from}，来源：{analysis.valuation.source}。主口径只按行业规则选择 PE 或 PB 之一，辅助分位不单独作为通过条件；负 PE 不作低估值优势。</p>
           </> : <p className="v2-note">{analysis.valuation?.note ?? "资料不足"}</p>}
         </div>
-        <div className="v2-card">
-          <h3>交易纪律</h3>
+        <details className="v2-card v2-expert">
+          <summary>交易纪律与算法参数（技术说明，默认收起）</summary>
           <ul className="v2-kv">
             <li><span>购买确认</span><b>收盘确认，最早下一交易日尝试执行</b></li>
             <li><span>不追高</span><b>停牌 / 开盘涨停不虚构成交，5 个交易日内无法成交则失效</b></li>
             <li><span>卖出两条路径</span><b>CZSC 结构性退出 · Chandelier Exit（ATR22 / 22日最高 / 3倍）</b></li>
             <li><span>成本</span><b>佣金万三最低 5 元 · 双边滑点各 0.1% · 印花税卖出 0.05%</b></li>
           </ul>
-        </div>
+        </details>
       </div>
 
-      <div className="v2-card">
-        <h3>个股历史验证（同一算法 V4）</h3>
+      <details className="v2-card v2-expert">
+        <summary>个股历史验证明细（同一算法 V4，共 {analysis.trades.length} 笔，默认收起）</summary>
         <div className="v2-table-wrap">
           <table className="v2-table">
             <thead><tr><th>状态</th><th>信号日</th><th>成交日 / 价格</th><th>卖出日 / 价格</th><th>净收益</th><th>最大不利偏移</th><th>20日内-8%</th><th>持有天数</th><th>退出 / 未成交原因</th></tr></thead>
@@ -548,7 +620,7 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
         <p className="v2-note">
           {analysis.dataNotes.join("；")}。失败案例同样保留在上表（负收益、未成交、延迟均在列），不删除、不修饰。
         </p>
-      </div>
+      </details>
 
       <div className="v2-card">
         <h3>公告与重大风险（近 180 天 · {analysis.notices.windowFrom || "—"} ~ {analysis.notices.windowTo || "—"}）</h3>

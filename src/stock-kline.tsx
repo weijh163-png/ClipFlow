@@ -45,14 +45,14 @@ export function KlineChart({ bars, signals, selectedId, onSelect }: Props) {
   const [hover, setHover] = useState<number | null>(null)
   const drag = useRef<{ x: number; start: number } | null>(null)
   const [offset, setOffset] = useState(0)
-  const W = 900
-  const H = 360
+  const W = 1200
+  const H = 420
   const PL = 46
   const PR = 12
   const PT = 16
-  const PH = 232
+  const PH = 272
   const VG = 10
-  const VH = 62
+  const VH = 72
   const all = useMemo(() => aggregate(bars, period), [bars, period])
   const visible = useMemo(() => {
     const total = all.length
@@ -72,12 +72,31 @@ export function KlineChart({ bars, signals, selectedId, onSelect }: Props) {
   const xOf = (i: number) => PL + (i + 0.5) * step
   const yOf = (p: number) => PT + (high - p) / span * PH
   const hovered = hover != null ? data[hover] : null
-  const signalMarks = signals
-    .map(sig => {
-      const idx = data.findIndex(bar => period === "day" ? bar.time === sig.confirm_date : (period === "week" ? isoWeekKey(sig.confirm_date) === isoWeekKey(bar.time) : sig.confirm_date.slice(0, 7) === bar.time.slice(0, 7)))
-      return idx >= 0 ? { sig, idx } : null
+  const signalMarks = (() => {
+    const hits = signals
+      .map(sig => {
+        const idx = data.findIndex(bar => period === "day" ? bar.time === sig.confirm_date : (period === "week" ? isoWeekKey(sig.confirm_date) === isoWeekKey(bar.time) : sig.confirm_date.slice(0, 7) === bar.time.slice(0, 7)))
+        return idx >= 0 ? { sig, idx } : null
+      })
+      .filter(Boolean) as { sig: Sig; idx: number }[]
+    // 同一根K线（含相邻一根）上的标签做垂直避让，方向按信号类型优先，不靠颜色区分。
+    const placed: { x: number; y: number }[] = []
+    return hits.map(({ sig, idx }) => {
+      const x = xOf(idx)
+      const base = Math.max(PT + 8, Math.min(PT + PH - 8, yOf(sig.price)))
+      const preferUp = sig.kind === "sell"
+      const label = sig.kind === "buy" ? "B" : sig.kind === "sell" ? "S" : "观察"
+      let y = base + (preferUp ? -16 : 16)
+      for (let guard = 0; guard < 12; guard += 1) {
+        const clash = placed.some(p => Math.abs(p.x - x) < (label === "观察" ? 34 : 20) && Math.abs(p.y - y) < 15)
+        if (!clash) break
+        y += preferUp ? -15 : 15
+      }
+      y = Math.max(PT + 10, Math.min(PT + PH - 8, y))
+      placed.push({ x, y })
+      return { sig, idx, x, y, base, label }
     })
-    .filter(Boolean) as { sig: Sig; idx: number }[]
+  })()
   const onMove = (event: ReactMouseEvent<SVGSVGElement>) => {
     const rect = event.currentTarget.getBoundingClientRect()
     const x = (event.clientX - rect.left) / rect.width * W
@@ -98,9 +117,11 @@ export function KlineChart({ bars, signals, selectedId, onSelect }: Props) {
       {(["day", "week", "month"] as const).map(p => <button key={p} className={period === p ? "v2-subtab v2-subtab-active" : "v2-subtab"} onClick={() => { setPeriod(p); setOffset(0) }}>{p === "day" ? "日K" : p === "week" ? "周K" : "月K"}</button>)}
       <span style={{ marginLeft: 8 }} />
       {RANGES.map(([label, count]) => <button key={label} className={range === count ? "v2-chip v2-chip-active" : "v2-chip"} onClick={() => { setRange(count); setOffset(0) }}>{label}</button>)}
-      <span className="v2-muted">共 {bars.length} 根日线 · 当前显示 {data.length} 根{period !== "day" ? "（本地聚合）" : ""} · 滚轮缩放/拖动平移</span>
+      <span className="v2-muted">共 {bars.length} 根前复权日线 · 当前显示 {data.length} 根{period !== "day" ? "（本地聚合）" : ""} · 滚轮缩放/拖动平移</span>
+      <span className="v2-signal-legend"><b className="v2-tag-b">B</b> 买点（下方） <b className="v2-tag-s">S</b> 卖点（上方） <b className="v2-tag-o">观察</b> 观察信号</span>
+      <span className="v2-muted">以上为 V4 量化研究信号，不是尚未恢复的原始 B/S/观察算法，也不构成买卖建议</span>
     </div>
-    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: 360, display: "block", userSelect: "none" }} onMouseMove={onMove} onMouseLeave={() => { setHover(null); drag.current = null }} onMouseDown={e => { drag.current = { x: e.clientX, start: offset } }} onMouseUp={() => { drag.current = null }} onWheel={onWheel}>
+    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMidYMid meet" style={{ width: "100%", height: "auto", display: "block", userSelect: "none" }} onMouseMove={onMove} onMouseLeave={() => { setHover(null); drag.current = null }} onMouseDown={e => { drag.current = { x: e.clientX, start: offset } }} onMouseUp={() => { drag.current = null }} onWheel={onWheel}>
       {[0, 0.5, 1].map(r => <g key={r}><line x1={PL} x2={W - PR} y1={PT + PH * r} y2={PT + PH * r} stroke="#e5eaf0" /><text x={4} y={PT + PH * r + 4} fontSize={10} fill="#7b8a9a">{(high - span * r).toFixed(2)}</text></g>)}
       <line x1={PL} x2={W - PR} y1={PT + PH + VG} y2={PT + PH + VG} stroke="#cfdae5" />
       <text x={4} y={PT + PH + VG + 10} fontSize={9} fill="#7b8a9a">量</text>
@@ -119,18 +140,21 @@ export function KlineChart({ bars, signals, selectedId, onSelect }: Props) {
           <rect x={x - bodyW / 2} y={PT + PH + VG + (VH - vh)} width={bodyW} height={Math.max(0.5, vh)} fill={color} opacity={0.65} />
         </g>
       })}
-      {signalMarks.map(({ sig, idx }) => {
-        const x = xOf(idx)
-        const y = Math.max(PT + 6, Math.min(PT + PH - 4, yOf(sig.price)))
+      {signalMarks.map(({ sig, x, y, base, label }) => {
         const active = selectedId === sig.id
+        const color = kindColor(sig.kind)
+        const w = label === "观察" ? 30 : 16
         return <g key={sig.id} onClick={event => { event.stopPropagation(); onSelect(sig.id) }} style={{ cursor: "pointer" }}>
-          <circle cx={x} cy={y} r={active ? 6 : 4.5} fill={kindColor(sig.kind)} stroke="#fff" strokeWidth={1.5} />
-          <title>{`${sig.kind === "buy" ? "买入" : sig.kind === "sell" ? "卖出" : "观察"} ${sig.confirm_date} ${sig.price.toFixed(2)}`}</title>
+          <line x1={x} x2={x} y1={base} y2={y} stroke={color} strokeWidth={0.9} strokeDasharray="2 2" opacity={0.75} />
+          <circle cx={x} cy={base} r={active ? 3.6 : 2.2} fill={color} stroke="#fff" strokeWidth={1} />
+          <rect x={x - w / 2} y={y - 8} width={w} height={16} rx={4} fill={active ? color : "#fff"} stroke={color} strokeWidth={active ? 1.6 : 1.2} />
+          <text x={x} y={y + 3.6} fontSize={label === "观察" ? 10 : 11} fontWeight={700} textAnchor="middle" fill={active ? "#fff" : color}>{label}</text>
+          <title>{`${sig.kind === "buy" ? "买点 B" : sig.kind === "sell" ? "卖点 S" : "观察"} · ${sig.confirm_date} · 前复权收盘 ${sig.price.toFixed(2)} · 点击查看信号详情`}</title>
         </g>
       })}
       {hovered && hover != null && <g pointerEvents="none">
         <line x1={xOf(hover)} x2={xOf(hover)} y1={PT} y2={H - 6} stroke="#9aa8b6" strokeDasharray="3 3" />
-        <text x={Math.min(W - 210, xOf(hover) + 6)} y={PT + 12} fontSize={10.5} fill="#27435f">{hovered.time} 开{hovered.open.toFixed(2)} 高{hovered.high.toFixed(2)} 低{hovered.low.toFixed(2)} 收{hovered.close.toFixed(2)} 量{(hovered.volume / 10000).toFixed(1)}万</text>
+        <text x={Math.min(W - 210, xOf(hover) + 6)} y={PT + 12} fontSize={10.5} fill="#27435f">{hovered.time} 开{hovered.open.toFixed(2)} 高{hovered.high.toFixed(2)} 低{hovered.low.toFixed(2)} 收{hovered.close.toFixed(2)} 量{(hovered.volume / 10000).toFixed(1)}万手</text>
       </g>}
     </svg>
   </div>
@@ -141,7 +165,7 @@ export function IntradayChart({ data }: { data?: { available?: boolean; name?: s
   const [hover, setHover] = useState<number | null>(null)
   const pts = data?.points ?? []
   if (!data || !data.available || !pts.length) return <div className="v2-muted">{data?.note ?? "暂无分时数据（非交易日可手动刷新获取最近交易日分时）"}</div>
-  const W = 900, H = 360, PL = 46, PR = 12, PT = 18, PH = 232, VG = 10, VH = 58
+  const W = 700, H = 300, PL = 46, PR = 12, PT = 18, PH = 190, VG = 10, VH = 48
   const prev = data.prevClose ?? pts[0].price
   const maxDev = Math.max(...pts.map(p => Math.abs(p.price - prev)), Math.abs(pts[0].avg - prev), prev * 0.01)
   const lo = prev - maxDev * 1.05, hi = prev + maxDev * 1.05
@@ -157,7 +181,7 @@ export function IntradayChart({ data }: { data?: { available?: boolean; name?: s
     <div className="v2-kline-tools">
       <span className="v2-muted">{data.date} 分时 · 昨收 {prev.toFixed(2)} · 最新 {data.lastPrice?.toFixed(2) ?? last.price.toFixed(2)} · 更新时间 {data.updatedAt || "—"}{data.cached ? "（缓存）" : ""}</span>
     </div>
-    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: 360, display: "block", userSelect: "none" }} onMouseMove={e => { const r = e.currentTarget.getBoundingClientRect(); const px = (e.clientX - r.left) / r.width * W; setHover(Math.max(0, Math.min(pts.length - 1, Math.round((px - PL) / (W - PL - PR) * (pts.length - 1))))) }} onMouseLeave={() => setHover(null)}>
+    <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMidYMid meet" style={{ width: "100%", height: "auto", display: "block", userSelect: "none" }} onMouseMove={e => { const r = e.currentTarget.getBoundingClientRect(); const px = (e.clientX - r.left) / r.width * W; setHover(Math.max(0, Math.min(pts.length - 1, Math.round((px - PL) / (W - PL - PR) * (pts.length - 1))))) }} onMouseLeave={() => setHover(null)}>
       {[hi, prev, lo].map(p => <g key={p}><line x1={PL} x2={W - PR} y1={y(p)} y2={y(p)} stroke={p === prev ? "#9aa8b6" : "#e5eaf0"} strokeDasharray={p === prev ? "4 4" : undefined} /><text x={4} y={y(p) + 4} fontSize={10} fill={p === prev ? "#5b6b7c" : "#7b8a9a"}>{p.toFixed(2)}</text></g>)}
       <line x1={PL} x2={W - PR} y1={PT + PH + VG} y2={PT + PH + VG} stroke="#cfdae5" />
       <path d={`${path} L${x(pts.length - 1)},${PT + PH} L${PL},${PT + PH} Z`} fill="#365e87" opacity={0.08} />
