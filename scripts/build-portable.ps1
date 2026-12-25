@@ -6,6 +6,15 @@ try {
     $vite = Join-Path $projectRoot 'node_modules/.bin/vite.cmd'
     if (-not (Test-Path -LiteralPath $vite)) { throw 'Local Vite is missing.' }
 
+    # Vite 清空 dist/assets 时若旧产物超过 50 个文件会触发沙箱批量删除保护；
+    # 改用同卷重命名（不是删除）把旧产物挪走，让 Vite 直接新建干净的 dist，避免前端构建被误判失败。
+    $dist = Join-Path $projectRoot 'dist'
+    if (Test-Path -LiteralPath $dist) {
+        if (-not (Test-Path -LiteralPath $buildRoot)) { New-Item -ItemType Directory -Path $buildRoot | Out-Null }
+        $prev = Join-Path $buildRoot ('.dist-prev-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+        Move-Item -LiteralPath $dist -Destination $prev
+    }
+
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     & $vite build

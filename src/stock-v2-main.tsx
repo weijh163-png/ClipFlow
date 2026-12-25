@@ -55,6 +55,7 @@ type QuoteMetrics = {
   snapshotPe?: number | null; snapshotPb?: number | null
   priceBasis?: string; barSource?: string; snapshotBuiltAt?: string; snapshotSource?: string
   amountNote?: string; marketDataNote?: string
+  turnoverNote?: string; volumeRatioNote?: string
 }
 type FormalBuy = {
   hasSignal: boolean; active: boolean; kind: string; confirmed: string; ageBars: number
@@ -503,8 +504,8 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
             <div><dt>最高 / 最低</dt><dd>{price(qm?.high)} / {price(qm?.low)}</dd></div>
             <div><dt>成交量</dt><dd>{qm?.volumeLots == null ? "—" : `${(qm.volumeLots / 10000).toFixed(2)} 万手`}</dd></div>
             <div><dt>成交额</dt><dd title={qm?.amountNote}>{qm?.amountApproxYuan == null ? "—" : `${(qm.amountApproxYuan / 100000000).toFixed(2)} 亿元（近似）`}</dd></div>
-            <div><dt>换手率</dt><dd className="v2-muted" title="需实时行情快照，本轮未接入，缺失如实标注">—</dd></div>
-            <div><dt>量比</dt><dd className="v2-muted" title="需实时行情快照，本轮未接入，缺失如实标注">—</dd></div>
+            <div><dt>换手率</dt><dd title={qm?.turnoverNote}>{qm?.turnoverPct == null ? "—" : `${qm.turnoverPct.toFixed(2)}%（估算）`}</dd></div>
+            <div><dt>量比</dt><dd title={qm?.volumeRatioNote}>{qm?.volumeRatio == null ? "—" : `${qm.volumeRatio.toFixed(2)}（近似）`}</dd></div>
             <div><dt>总市值</dt><dd>{qm?.totalMarketCapWan == null ? "—" : `${(qm.totalMarketCapWan / 10000).toFixed(2)} 亿元`}</dd></div>
             <div><dt>流通市值</dt><dd>{qm?.floatMarketCapWan == null ? "—" : `${(qm.floatMarketCapWan / 10000).toFixed(2)} 亿元`}</dd></div>
             <div><dt>市盈率 TTM</dt><dd>{analysis.valuation?.available && analysis.valuation.pe != null ? `${analysis.valuation.pe.toFixed(2)}${analysis.valuation.peNegative ? "（负）" : ""}` : qm?.snapshotPe != null ? `${qm.snapshotPe.toFixed(2)}（快照）` : "—"}</dd></div>
@@ -519,7 +520,7 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
           <details className="v2-expert"><summary>价格口径与缺失项说明（点击展开）</summary>
             <p className="v2-note">{qm?.marketDataNote}</p>
             <p className="v2-note">当前值博率按 {localOdds?.date ?? qm?.date ?? "最新K线日"} 的前复权收盘价 {price(localOdds?.price ?? qm?.price)} 用原公式计算，与 K 线、行情指标、历史信号价同一口径；历史信号价是信号确认日的前复权收盘价，与最新价不同属于日期差异，不是复权方式混用。分时走势为不复权实时报价，单独标注，不参与值博率计算。行业快照市值/PE/PB 构建于 {qm?.snapshotBuiltAt || "—"}，来源 {qm?.snapshotSource || "—"}。</p>
-            <p className="v2-note">{qm?.amountNote}。换手率、量比、涨停/跌停价本地没有权威来源，显示「—」「无官方数据」，不填 0、不估算冒充。</p>
+            <p className="v2-note">{qm?.amountNote}。{qm?.turnoverNote}。{qm?.volumeRatioNote}。涨停/跌停价本地没有官方逐日数据（且无历史 ST 变更记录，不能按 ±10%/±5% 冒充），显示「无官方数据」，不填 0、不估算冒充。</p>
           </details>
         </div>
       </div>

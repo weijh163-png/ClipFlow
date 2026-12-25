@@ -1818,11 +1818,25 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
             let change = prev_close.map(|value| last.close - value);
             let change_pct = prev_close.filter(|value| *value > 0.0).map(|value| (last.close / value - 1.0) * 100.0);
             let amount_approx = Some(last.volume * 100.0 * (last.open + last.close + last.high + last.low) / 4.0);
+            // 换手率近似：成交股数(手×100) ÷ 由行业快照流通市值与最新价反推的流通股本。
+            // 只作可核对的近似指标，明确标注不是交易所口径；缺失时不填 0。
+            let float_cap = industry_entry.and_then(|entry| entry.nmc_wan);
+            let turnover_pct = float_cap
+                .filter(|cap| *cap > 0.0 && last.close > 0.0)
+                .map(|cap| last.volume * last.close / cap);
+            // 量比近似：当日成交量 ÷ 前 5 个交易日平均成交量（收盘后口径）。
+            let prior5 = stock.bars.len().checked_sub(6).map(|start| &stock.bars[start..stock.bars.len() - 1]);
+            let volume_ratio = prior5.and_then(|rows| {
+                let avg = rows.iter().map(|bar| bar.volume).sum::<f64>() / rows.len() as f64;
+                (avg > 0.0).then_some(last.volume / avg)
+            });
             json!({
                 "date": last.time, "price": last.close, "open": last.open, "high": last.high, "low": last.low,
                 "prevClose": prev_close, "change": change, "changePct": change_pct,
                 "volumeLots": last.volume, "amountApproxYuan": amount_approx, "amountNote": "成交量单位按行情源（手），成交额为按当日均价×成交量近似，非交易所逐笔成交额",
-                "turnoverPct": Value::Null, "volumeRatio": Value::Null,
+                "turnoverPct": turnover_pct, "volumeRatio": volume_ratio,
+                "turnoverNote": "按行业快照流通市值与最新前复权收盘价反推流通股本后估算的换手率，不是交易所逐笔口径；快照日期可能早于最新K线",
+                "volumeRatioNote": "当日成交量 ÷ 前5个交易日平均成交量（收盘后口径近似），不是盘中实时量比",
                 "totalMarketCapWan": industry_entry.and_then(|entry| entry.mktcap_wan),
                 "floatMarketCapWan": industry_entry.and_then(|entry| entry.nmc_wan),
                 "snapshotPe": industry_entry.and_then(|entry| entry.pe),
