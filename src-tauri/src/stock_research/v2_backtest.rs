@@ -1803,6 +1803,19 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
     let run = run_stock(&stock.code, &stock.name, &stock.bars, &ctx, config);
     let closes: Vec<f64> = stock.bars.iter().map(|bar| bar.close).collect();
     let drawdown_120 = drawdown(&closes, closes.len().saturating_sub(1), 120);
+    // 股价分位沿用 V1.0 口径：低于现价计 1，相同计半数，再除以全部样本。
+    // 样本是库内全部前复权日线（多年缓存），不是"近一年"，也不能冒充上市以来完整数据。
+    let position_price = closes.last().copied().unwrap_or(0.0);
+    let position_below = closes.iter().filter(|value| **value < position_price).count();
+    let position_equal = closes.iter().filter(|value| (**value - position_price).abs() < 1e-9).count();
+    let position_samples = closes.len();
+    let position_pct = if position_samples > 0 && position_price > 0.0 {
+        Some((position_below as f64 + position_equal as f64 * 0.5) / position_samples as f64)
+    } else {
+        None
+    };
+    let coverage_from = stock.bars.first().map(|bar| bar.time.clone());
+    let coverage_through = stock.bars.last().map(|bar| bar.time.clone());
     let book = load_valuation(root);
     let valuation = valuation_json(book.codes.get(&stock.code), &book);
     let notice_book = load_notices(root);
@@ -1916,9 +1929,17 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
         "drawdown120": drawdown_120,
         "drawdown250": drawdown(&closes, closes.len().saturating_sub(1), 250),
         "pricePercentile": {
-            "below": closes.iter().filter(|value| **value < *closes.last().unwrap_or(&0.0)).count(),
-            "samples": closes.len(),
-            "through": stock.bars.last().map(|bar| bar.time.clone()),
+            "below": position_below, "equal": position_equal, "samples": position_samples,
+            "percentile": position_pct, "price": position_price,
+            "from": coverage_from, "through": coverage_through,
+            "basis": "腾讯前复权日线收盘价（库内全区间）",
+            "coverageNote": "库内覆盖起止日期见 from / through；本地多年缓存并非上市以来完整历史，不足部分不冒充上市以来分位",
+        },
+        "coverage": {
+            "from": coverage_from, "through": coverage_through, "bars": stock.bars.len(),
+            "source": "v2-history.sqlite3 多年缓存 + market-library/daily.sqlite3 更晚交易日",
+            "fullListing": false,
+            "note": "实际历史行情覆盖范围；本地无上市日与退市股信息，不宣称覆盖上市以来",
         },
         "finalState": run.final_state,
         "bars": stock.bars.iter().map(|bar| json!({
@@ -1939,9 +1960,9 @@ pub fn stock_analysis(root: &Path, code: &str, variant: Option<&str>) -> Result<
         },
         "signalOdds": signal_odds,
         "dataNotes": [
-            "库内仅约 1 年前复权日线，价格分位与历史验证只代表这段区间",
-            "前复权收益计算包含分红再投资调整，但缺少不复权成交价与逐日涨跌停价",
-            "行情库不含已退市股票，存在幸存者偏差"
+            format!("库内前复权日线覆盖 {} 至 {} 共 {} 根，股价分位与历史验证只代表这段区间，不是近一年，也不是上市以来完整数据", coverage_from.clone().unwrap_or_default(), coverage_through.clone().unwrap_or_default(), stock.bars.len()),
+            "前复权收益计算包含分红再投资调整，但缺少不复权成交价与逐日涨跌停价".to_string(),
+            "行情库不含已退市股票，存在幸存者偏差".to_string()
         ],
     }))
 }
