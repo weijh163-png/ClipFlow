@@ -126,8 +126,17 @@ const netClass = (value: number | null | undefined) => value == null ? "" : valu
 const tabs = [
   { key: "select", label: "智能选股" },
   { key: "research", label: "个股研判" },
+  { key: "watch", label: "价格观察" },
   { key: "validation", label: "历史验证" },
 ] as const
+
+type WatchItem = {
+  code: string; name: string; threshold: number; addedAt: string
+  price?: number | null; net?: number | null; ref?: number | null; risk?: string; notified?: number | null
+}
+const WATCH_KEY = "v2-price-watchlist-v1"
+const loadWatch = (): WatchItem[] => { try { return JSON.parse(localStorage.getItem(WATCH_KEY) || "[]") } catch { return [] } }
+const saveWatch = (items: WatchItem[]) => localStorage.setItem(WATCH_KEY, JSON.stringify(items))
 type TabKey = typeof tabs[number]["key"]
 
 function SelectTab({ onOpen }: { onOpen: (code: string) => void }) {
@@ -361,6 +370,13 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
     finally { setIntradayBusy(false) }
   }
   useEffect(() => { if (analysis && chartMode === "intraday" && !intraday) void loadIntraday(analysis.code) }, [analysis, chartMode])
+  const addToWatch = () => {
+    if (!analysis || !localOdds?.available) { setFieldNote("当前无法计算值博率，暂不能加入价格观察名单"); return }
+    const items = loadWatch().filter(item => item.code !== analysis.code)
+    const threshold = 1.2
+    items.unshift({ code: analysis.code, name: analysis.name, threshold, addedAt: new Date().toLocaleString(), price: analysis.lastClose, net: localOdds.net, ref: localOdds.refPrices?.["1.2"] ?? null, notified: null })
+    saveWatch(items); setFieldNote(`已加入价格观察名单（门槛 ${threshold} 倍，参考价 ${localOdds.refPrices?.["1.2"]?.toFixed(2) ?? "—"}）`)
+  }
   const refreshHistory = async () => {
     if (!analysis) return
     setHistoryBusy(true)
@@ -396,11 +412,24 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
   const latest = analysis?.signals.at(-1)
   const localOdds = analysis?.odds
   const shownOdds = odds?.net ?? localOdds?.net ?? null
+  const concise = (() => {
+    if (!analysis) return ""
+    const net = shownOdds
+    const ref = localOdds?.available ? localOdds.refPrices?.["1.2"] : undefined
+    const riskKnown = analysis.notices?.available && analysis.notices?.complete
+    const riskMajor = (analysis.notices?.counts?.major ?? 0) > 0
+    if (net == null) return "当前行情或结构参数不足以计算值博率，无法判断价格是否值得关注；可先等待或检查行情是否最新。"
+    if (riskMajor) return "已发现已确认重大风险，暂不纳入买入考虑；先核实公告影响，宁可错过不可买错。"
+    if (net < 1.2) return `当前值博率 ${net.toFixed(2)} 倍，低于 1.2 默认关注门槛，价格还不够便宜；耐心等待回落至参考关注价${ref ? ` ${ref.toFixed(2)} 元附近` : "（暂无有效参考价）"}，不是追涨时点。`
+    const riskLine = riskKnown ? "重大风险已完成必要核查暂未发现" : "重大风险资料尚不完整，仍不能排除风险"
+    return `当前值博率 ${net.toFixed(2)} 倍，达到基础价格关注门槛，价格开始具有吸引力；${riskLine}。${analysis.formalBuy?.active ? "旧算法出现有效买点（研究信号，未通过可靠性验收），仅作时机参考。" : "尚无可确认的原始有效买点，先观察企稳，不急于买入。"}`
+  })()
   return <section className="v2-section">
     <form className="v2-card v2-filters" onSubmit={event => { event.preventDefault(); void search() }}>
       <label>股票代码 <input value={code} maxLength={6} onChange={event => setCode(event.target.value)} placeholder="例如 600000" /></label>
       <button className="v2-primary" disabled={busy}>{busy ? "计算中…" : "开始研判"}</button>
-      <span className="v2-muted">本地确定性计算（CZSC + 多周期 + 动能量价环境 + Chandelier Exit），不调用 AI，不改写正式历史买卖点。</span>
+      <button type="button" className="v2-button" onClick={() => addToWatch()}>加入价格观察名单</button>
+      <span className="v2-muted">本地计算值博率与历史信号；仅供研究，不是收益保证。</span>
     </form>
     {error && <p className="v2-error">{error}</p>}
     {analysis && <>
@@ -416,6 +445,8 @@ function ResearchTab({ initialCode }: { initialCode?: string }) {
           ? <p><b style={{ color: kindColor(latest.kind) }}>最新信号：{kindLabel(latest.kind)}</b>（{latest.confirm_date} 确认，收盘 {latest.price.toFixed(2)}）— {latest.reason}</p>
           : <p className="v2-muted">全库区间内没有形成已确认的观察信号。</p>}
         {analysis.formalBuy && <p className="v2-note">正式算法（旧算法 structure-5-confirmed）买点状态：<b className={analysis.formalBuy.active ? "v2-red" : ""}>{analysis.formalBuy.status}</b>{analysis.formalBuy.hasSignal ? ` · 失效价 ${price(analysis.formalBuy.stop)} · 买入上限 ${price(analysis.formalBuy.ceiling)} · 目标 ${price(analysis.formalBuy.target)}` : ""}。新算法尚未通过验收，下方 K 线与信号只作后台研究，不代替正式买点。</p>}
+        {concise && <p className="v2-conclusion"><b>综合结论：</b>{concise}</p>}
+        {concise && <p className="v2-conclusion"><b>综合结论：</b>{concise}</p>}
         <p className="v2-note">正式状态：{analysis.production.startsWith("V4") ? "新算法已通过样本外验收（正式算法 V4）" : "新算法未通过样本外验收，旧算法仍为正式算法；本页展示新算法研究结果，不构成替换"}。页面上的观察/买入/卖出均为量化研究信号，不是收益保证；旧算法同样未证明具备可靠盈利能力。</p>
       </div>
 
@@ -681,6 +712,62 @@ function ValidationTab() {
   </section>
 }
 
+function WatchTab({ onOpen }: { onOpen: (code: string) => void }) {
+  const [items, setItems] = useState<WatchItem[]>(() => loadWatch())
+  const [busy, setBusy] = useState(false)
+  const [alerts, setAlerts] = useState<string[]>([])
+  const [error, setError] = useState("")
+  const refresh = async () => {
+    const source = loadWatch(); if (!source.length) { setItems([]); return }
+    setBusy(true); setError("")
+    const next: WatchItem[] = []; const hits: string[] = []
+    for (const item of source) {
+      try {
+        const a = await invoke<Analysis>("stock_v2_analysis", { code: item.code, variant: "V4" })
+        const net = a.odds?.available ? a.odds.net ?? null : null
+        const key = item.threshold.toFixed(1)
+        const ref = a.odds?.available ? a.odds.refPrices?.[key] ?? a.odds.refPrices?.["1.2"] ?? null : null
+        const risk = a.notices?.available ? (a.notices.counts?.major ? "已确认重大风险" : a.formalBuy?.status ?? "已核查") : "资料不足，尚不能排除风险"
+        const reached = net != null && net >= item.threshold
+        const was = item.notified != null && item.notified >= item.threshold
+        if (reached && !was) hits.push(`${a.name || item.code}（${item.code}）达到 ${item.threshold} 倍门槛：当前值博率 ${net!.toFixed(2)}，参考价 ${ref != null ? ref.toFixed(2) : "—"}；仅为价格条件变化提醒，不是买入指令`)
+        next.push({ ...item, name: a.name || item.name, price: a.lastClose, net, ref, risk, notified: reached ? item.threshold : null })
+      } catch (reason) { next.push({ ...item, risk: `刷新失败：${String(reason)}` }) }
+    }
+    saveWatch(next); setItems(next); setAlerts(hits); setBusy(false)
+  }
+  useEffect(() => { void refresh() }, [])
+  const remove = (code: string) => { const next = items.filter(item => item.code !== code); saveWatch(next); setItems(next) }
+  const setThreshold = (code: string, threshold: number) => { const next = items.map(item => item.code === code ? { ...item, threshold, notified: null } : item); saveWatch(next); setItems(next) }
+  return <section className="v2-section">
+    <div className="v2-card v2-filters">
+      <button className="v2-primary" disabled={busy} onClick={() => void refresh()}>{busy ? "刷新中…" : "刷新观察名单"}</button>
+      <button className="v2-button" onClick={() => { setItems(loadWatch()) }}>重新读取</button>
+      <span className="v2-muted">价格观察名单保存在本机；打开本页或点击刷新时检查门槛，不后台常驻监控。参考关注价按当时参数动态重算。</span>
+    </div>
+    {error && <p className="v2-error">{error}</p>}
+    {alerts.map((text, index) => <div key={index} className="v2-card v2-empty"><b>价格条件提醒：</b>{text}</div>)}
+    {!items.length && <div className="v2-card v2-empty"><h3>价格观察名单为空</h3><p>在个股研判页点击「加入价格观察名单」，把好公司但当前价格偏贵的股票放进来，耐心等待值博率达到你设定的门槛。</p></div>}
+    {items.length > 0 && <div className="v2-card"><div className="v2-table-wrap"><table className="v2-table">
+      <thead><tr><th>代码/名称</th><th>现价</th><th>当前值博率</th><th>关注门槛</th><th>参考关注价</th><th>距参考价</th><th>风险状态</th><th>操作</th></tr></thead>
+      <tbody>{items.map(item => {
+        const key = item.threshold.toFixed(1)
+        const ref = item.ref ?? null
+        const dist = ref != null && item.price != null ? (item.price > ref ? `现价高出 ${((item.price / ref - 1) * 100).toFixed(1)}%` : "已达到/低于参考价") : "—"
+        const reached = item.net != null && item.net >= item.threshold
+        return <tr key={item.code}>
+          <td><a className="v2-link" onClick={() => onOpen(item.code)}><b>{item.code}</b> {item.name}</a></td>
+          <td>{price(item.price)}</td>
+          <td className={reached ? "v2-red" : ""}><b>{item.net != null ? item.net.toFixed(2) : "—"}</b></td>
+          <td><select value={item.threshold} onChange={e => setThreshold(item.code, Number(e.target.value))}>{[1.2, 1.5, 2.0].map(v => <option key={v} value={v}>{v} 倍</option>)}</select></td>
+          <td>{price(ref)}</td><td>{dist}</td><td>{item.risk ?? "—"}</td>
+          <td><button className="v2-chip" onClick={() => remove(item.code)}>移出</button></td>
+        </tr>
+      })}</tbody>
+    </table></div><p className="v2-note">提醒只说明价格条件从不达标变为达标，不代表自动买入，也不代表收益保证。缺少行情或参数时不会伪造参考价。</p></div>}
+  </section>
+}
+
 function App() {
   const [tab, setTab] = useState<TabKey>("select")
   const [researchCode, setResearchCode] = useState<string>()
@@ -696,6 +783,7 @@ function App() {
     </header>
     {tab === "select" && <SelectTab onOpen={code => { setResearchCode(code); setTab("research") }} />}
     {tab === "research" && <ResearchTab initialCode={researchCode} />}
+    {tab === "watch" && <WatchTab onOpen={code => { setResearchCode(code); setTab("research") }} />}
     {tab === "validation" && <ValidationTab />}
   </main>
 }

@@ -123,3 +123,9 @@
 .v2-funnel { margin: 8px 0; background: #f8fafc; box-shadow: none; }
 .v2-kline-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
 .v2-kline { width: 100%; }
+
+.v2-link { cursor: pointer; color: #365e87; }
+.v2-conclusion { background: #f4f8fc; border-left: 3px solid #365e87; padding: 8px 10px; border-radius: 6px; font-size: 13.5px; line-height: 1.7; }
+
+.v2-link { cursor: pointer; color: #365e87; }
+.v2-conclusion { background: #f4f8fc; border-left: 3px solid #365e87; padding: 8px 10px; border-radius: 6px; font-size: 13.5px; line-height: 1.7; }
