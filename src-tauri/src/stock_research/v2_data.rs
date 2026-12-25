@@ -691,6 +691,47 @@ async fn fetch_pdf_attachment(client: &reqwest::Client, url: &str) -> Value {
     }
 }
 
+
+fn key_excerpts(text:&str)->Vec<String>{
+    let words=["收入","利润","现金流","负债","诉讼","仲裁","减值","立案","调查","处罚","订单","中标","合同","补贴","产能","投产","扩产","价格","行业","十五五","停产","亏损","问询","回复","担保","质押","退市","风险"];
+    let mut sentences:Vec<(usize,String)>=text.split(|c|c=='。'||c=='；'||c=='\n').filter(|s|s.len()>8).map(|s|{let score=words.iter().filter(|w|s.contains(**w)).count();(score,s.trim().chars().take(220).collect::<String>())}).filter(|(s,_)|*s>0).collect();
+    sentences.sort_by(|a,b|b.0.cmp(&a.0));
+    sentences.into_iter().take(6).map(|(_,s)|s).collect()
+}
+
+async fn fetch_extra_docs(client:&reqwest::Client,code:&str,start:&str,end:&str,exclude:&[String],keywords:&[&str],reason:&str,limit:usize)->Vec<Value>{
+    let mut out=Vec::new(); let mut candidates:BTreeMap<String,Value>=BTreeMap::new();
+    for page in 1..=2u32{
+        let page_text=page.to_string();
+        let params=[("sr","-1"),("page_size","100"),("page_index",page_text.as_str()),("ann_type","A"),("client_source","web"),("f_node","0"),("s_node","0"),("stock_list",code),("begin_time",start),("end_time",end)];
+        let Ok(resp)=client.get(EM_NOTICE_URL).query(&params).header("Referer","https://data.eastmoney.com/").send().await else{break};
+        let Ok(payload)=resp.json::<Value>().await else{break};
+        let items=payload["data"]["list"].as_array().cloned().unwrap_or_default();
+        if items.is_empty(){break}
+        let total=payload["data"]["total_hits"].as_i64().unwrap_or(0); let n=items.len();
+        for item in items{
+            let art=item["art_code"].as_str().unwrap_or("").to_string(); let title=item["title_ch"].as_str().or_else(||item["title"].as_str()).unwrap_or("").to_string();
+            if art.is_empty()||title.is_empty()||exclude.contains(&art)||candidates.contains_key(&art){continue}
+            if !keywords.iter().any(|k|title.contains(k)){continue}
+            let Some(stamp)=valid_date_prefix(item["notice_date"].as_str()) else{continue};
+            let belongs=item["codes"].as_array().is_some_and(|l|l.iter().any(|c|c["stock_code"].as_str()==Some(code)));
+            if !belongs{continue}
+            candidates.insert(art.clone(),json!({"date":stamp,"title":title.chars().take(180).collect::<String>(),"level":"evidence","art":art,"link":format!("https://data.eastmoney.com/notices/detail/{code}/{art}.html")}));
+        }
+        if (page as usize)*100>=total as usize{break}
+    }
+    let mut chosen:Vec<Value>=candidates.into_values().collect(); chosen.sort_by(|a,b|b["date"].as_str().cmp(&a["date"].as_str())); chosen.truncate(limit);
+    for item in chosen{
+        let art=item["art"].as_str().unwrap_or("").to_string();
+        let (content,mut attachments)=fetch_notice_content(client,&art).await.unwrap_or_else(|e|(format!("（正文抓取失败：{e}）"),Vec::new()));
+        for i in 0..attachments.len().min(1){ if let Some(url)=attachments[i]["url"].as_str().map(|s|s.to_string()){ let pdf=fetch_pdf_attachment(client,&url).await; if let Some(obj)=attachments[i].as_object_mut(){ for (k,v) in pdf.as_object().cloned().unwrap_or_default(){obj.insert(k,v);} } } }
+        let pdf_text=attachments.iter().filter_map(|a|a["pdfText"].as_str()).collect::<Vec<_>>().join(" ");
+        let excerpts=key_excerpts(&format!("{content} {pdf_text}"));
+        out.push(json!({"date":item["date"],"title":item["title"],"level":"evidence","art":art,"link":item["link"],"reason":reason,"content":content,"attachments":attachments,"keyExcerpts":excerpts}));
+    }
+    out
+}
+
 /// 第三级：个股深度研究资料 —— 拉取重要公告正文（真实资料），连同本地估值/行业/买点事实交给云端 AI。
 pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
     let code = code.trim().to_string();
@@ -729,6 +770,23 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
             "content": if content.is_empty() { "（未取得正文，请打开原文链接查看）".to_string() } else { content },
         }));
     }
+    // 对初始公告提取关键章节；发现重大风险关键词时主动补充“后续进展/结果/回复”类公告；另主动检索订单/产能/价格/补贴等业务证据。
+    for doc in docs.iter_mut(){
+        let content=doc["content"].as_str().unwrap_or("");
+        let pdf=doc["attachments"].as_array().cloned().unwrap_or_default().iter().filter_map(|a|a["pdfText"].as_str()).collect::<Vec<_>>().join(" ");
+        let excerpts=key_excerpts(&format!("{content} {pdf}"));
+        if let Some(obj)=doc.as_object_mut(){obj.insert("keyExcerpts".into(),json!(excerpts));}
+    }
+    let existing_arts:Vec<String>=docs.iter().filter_map(|d|d["art"].as_str().map(|s|s.to_string())).collect();
+    let window_end=entry["to"].as_str().map(|s|s.to_string()).unwrap_or_else(||today_east8().format("%Y-%m-%d").to_string());
+    let window_start=entry["from"].as_str().map(|s|s.to_string()).unwrap_or_else(||(today_east8()-ChronoDuration::days(180)).format("%Y-%m-%d").to_string());
+    let risk_text=docs.iter().map(|d|format!("{} {}",d["title"].as_str().unwrap_or(""),d["content"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(" ");
+    let follow_terms=["进展","结果","回复","问询","处罚","判决","执行","受理","整改","进展公告"];
+    let follow_docs = if ["立案","调查","诉讼","仲裁","处罚","问询","减值","违约","冻结","退市","亏损"].iter().any(|k|risk_text.contains(k)) {
+        fetch_extra_docs(&client,&code,&window_start,&window_end,&existing_arts,&follow_terms,"重大风险后续进展",2).await
+    } else { Vec::new() };
+    let business_terms=["订单","中标","合同","补贴","产能","投产","扩产","价格","经营","业绩","合作","研发","投资者关系"];
+    let business_docs=fetch_extra_docs(&client,&code,&window_start,&window_end,&existing_arts,&business_terms,"业务/行业/政策受益证据",3).await;
     let financials = fetch_financial_reports(&client, &code).await;
     let business_review = fetch_business_review(&client, &code).await;
     let analysis = crate::stock_research::v2_backtest::stock_analysis(root, &code, None)?;
@@ -753,13 +811,16 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
         "code": code,
         "quote_and_local_facts": quote,
         "industry": industry,
-        "announcement_documents": docs,
+        "announcement_documents": docs.iter().map(|d| json!({"date":d["date"],"title":d["title"],"level":d["level"],"link":d["link"],"keyExcerpts":d["keyExcerpts"],"content":d["content"].as_str().unwrap_or("").chars().take(1200).collect::<String>()})).collect::<Vec<_>>(),
+        "risk_followup_documents": follow_docs.iter().map(|d| json!({"date":d["date"],"title":d["title"],"reason":d["reason"],"link":d["link"],"keyExcerpts":d["keyExcerpts"],"content":d["content"].as_str().unwrap_or("").chars().take(1200).collect::<String>()})).collect::<Vec<_>>(),
+        "business_evidence_documents": business_docs.iter().map(|d| json!({"date":d["date"],"title":d["title"],"reason":d["reason"],"link":d["link"],"keyExcerpts":d["keyExcerpts"],"content":d["content"].as_str().unwrap_or("").chars().take(1200).collect::<String>()})).collect::<Vec<_>>(),
+        "independent_industry_evidence_boundary": "本地未接入独立第三方行业供需/产能/产品价格数据库；如行业数据只来自公司定期报告（管理层表述），必须标明来源局限，不得当作独立第三方证据",
         "financial_reports": financials,
         "business_review": business_review,
         "policy_reference": POLICY_REFERENCE,
         "notice_catalog_complete": entry["complete"],
         "notice_window": {"from": entry["from"], "to": entry["to"]},
-        "instruction": "请基于以上真实公告正文/PDF附件摘录、公司定期报告经营评述与行业情况、财务报表、本地估值/行情事实做深度研究；行业供需、产能、公司主营业务与政策受益必须引用这些材料，缺证写资料不足；公告正文只是摘录，若需附件/完整原文请注明资料不足。十五五部分必须只依据 policy_reference 的官方要点摘录 + 公司公告/财报公开信息判断，区分已形成收入/已布局/潜在受益/仅概念/资料不足并给出依据；没有证据就写资料不足，不得把概念当作业绩。"
+        "instruction": "请基于以上真实公告正文/PDF附件摘录、风险后续公告、业务证据公告、公司定期报告经营评述与行业情况、财务报表、本地估值/行情事实做主动深度研究；必须明确回答：1 公司是否值得关注 2 当前价格贵不贵 3 值博率是否有合理依据 4 股价下跌是否有基本面恶化原因 5 是否存在重大基本面风险（含金额、进展、一次性或长期影响）6 应该继续等待吗 7 需要等待什么价格或条件；每个关键判断标注[已核实事实]/[基于证据的分析]/[不确定推断]/[资料不足]，缺第三方行业数据要如实说明；行业供需、产能、公司主营业务与政策受益必须引用这些材料，缺证写资料不足；公告正文只是摘录，若需附件/完整原文请注明资料不足。十五五部分必须只依据 policy_reference 的官方要点摘录 + 公司公告/财报公开信息判断，区分已形成收入/已布局/潜在受益/仅概念/资料不足并给出依据；没有证据就写资料不足，不得把概念当作业绩。"
     });
     let body = json!({
         "model": cfg.model,
@@ -768,7 +829,7 @@ pub async fn deep_research(root: &Path, code: &str) -> Result<Value, String> {
             {"role": "user", "content": user_payload.to_string()},
         ],
         "temperature": 0.2,
-        "max_tokens": 1600,
+        "max_tokens": 2200,
     });
     let reply = crate::ai_provider::chat(&cfg, body, 150).await?;
     let markdown = reply["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
