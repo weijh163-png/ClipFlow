@@ -217,9 +217,9 @@ const PriceChart = memo(function PriceChart({ snapshot, cards, value, major, arc
   const [sessionNotice,setSessionNotice] = useState("")
   const [guides, setGuides] = useState(false)
   const [structureOn,setStructureOn] = useState(()=>readLocal("stock-structure-markers",true))
-  const [simpleOn,setSimpleOn] = useState<boolean>(()=>focus?.simple ?? (focus?.id ? false : readLocal<boolean>("stock-simple-markers",true)))
+  const [simpleOn,setSimpleOn] = useState<boolean>(()=>focus?.simple ?? (focus?.id ? false : readLocal<boolean>("stock-chart-simple-v2",false)))
   const [simpleResult,setSimpleResult] = useState<{code:string;session?:string;fresh:boolean;ready:boolean;rows:Row[]}>()
-  const [showStructures,setShowStructures] = useState(true)
+  const [showStructures,setShowStructures] = useState(false)
   const [showObservations,setShowObservations] = useState(false)
   useEffect(()=>{
     if(!focus || (focus.simple===undefined && !focus.id))return
@@ -283,8 +283,8 @@ const PriceChart = memo(function PriceChart({ snapshot, cards, value, major, arc
     const rank=(event:Event)=>event.id===focus?.id?10:priced(event)?5:structural(event)?1:["观察","结构","风险","S","S+","买形","B","B+"].indexOf(event.level)
     let structures=0,patterns=0,graded=0,sells=0,totalBuys=0
     for (const event of structure.study?.events ?? []) {
-      if(structural(event) && !showStructures && event.id!==focus?.id)continue
       if(structural(event) || priced(event) || event.level.startsWith("B"))totalBuys++
+      if(structural(event) && !showStructures && event.id!==focus?.id)continue
       if (event.level==="观察" && !showObservations && event.id!==focus?.id && !currentObservation(event,structure.study?.through)) continue
       const stamp=(value:string)=>grain==="valueMonth"?value.slice(0,7):value
       const date=stamp(event.confirmed)
@@ -384,10 +384,10 @@ const PriceChart = memo(function PriceChart({ snapshot, cards, value, major, arc
         writeLocal("stock-structure-markers",!structureOn)
       }}>智能买卖点 · {structureOn?"开":"关"}</button>
       {structureOn && <button type="button" className="sr-button" aria-pressed={simpleOn} onClick={()=>{
-        setSimpleOn(!simpleOn);writeLocal("stock-simple-markers",!simpleOn)
+        setSimpleOn(!simpleOn);writeLocal("stock-chart-simple-v2",!simpleOn)
       }}>{simpleOn?"极简买卖 · 开":"极简买卖 · 关"}</button>}
       {structureOn && !simpleOn && adjustedDaily && <button type="button" className="sr-button" aria-pressed={showStructures}
-        onClick={()=>setShowStructures(value=>!value)}>结构 B 点 · {showStructures?"开":"关"}</button>}
+        onClick={()=>setShowStructures(value=>!value)}>形态观察 · {showStructures?"开":"关"}</button>}
       {structureOn && !simpleOn && <button type="button" className="sr-button" aria-pressed={showObservations}
         onClick={()=>setShowObservations(enabled=>!enabled)}>其他观察</button>}
     </div>
@@ -420,10 +420,10 @@ const PriceChart = memo(function PriceChart({ snapshot, cards, value, major, arc
       <div className="sr-actions">本区间
         <strong style={{color:"#3973a5"}}>◇ 结构观察 {markers.structures} 个</strong>
         <strong style={{color:"#ae3544"}}>△ 价位达标 {markers.patterns} 个</strong>
-        <span>▲ B / B+ 验证记录 {markers.graded} 个</span>
+        <span>B 买点验证记录 {markers.graded} 个</span>
         <strong style={{color:"#147455"}}>▼ 卖出提醒 {markers.sells}</strong>
       </div>
-      <p>B1 下跌减弱 · B2 回踩企稳 · B3 突破回踩。标在确认日，◇ 只说明走出了形态，△ 另过了技术价位门槛，▲ 才有验证记录。</p>
+      <p>B 标在确认日。空心 B 为技术价位达标、尚待验证，实心 B 为已有验证记录。开启形态观察可查看其他候选。点击信号查看依据和状态。</p>
       {markers.structures+markers.graded+markers.patterns===0 && (markers.totalBuys>0
         ? <button type="button" className="sr-button" onClick={()=>chooseRange(historyBars?.length?"valueDay":"day",{all:true})}>查看全区间 {markers.totalBuys} 个标记</button>
         : <p>这段数据没有符合条件的买点。可打开「其他观察」查看未达标的形态。</p>)}
@@ -491,8 +491,7 @@ const PriceChart = memo(function PriceChart({ snapshot, cards, value, major, arc
           const priced = event.level==="买形" || (!!event.screening && currentObservation(event,structure.study?.through))
           const color = shape ? "#3973a5" : priced ? "#b53642" : event.state==="已失效" || event.state==="已过期" ? "#77838d"
             : event.level==="观察" ? "#607284" : buy ? "#b53642" : event.level==="S+" ? "#13735b" : event.level==="S" ? "#a65c12" : "#745304"
-          const tag = event.period==="day" ? setupTag(event.kind) : undefined
-          const label = shape ? "◇ "+(tag??"B") : priced ? "△ "+(tag??"B") : event.level==="风险" ? "⚠ 风险" : event.level==="观察" ? "○ "+(tag??"")+"观察" : `${buy?"▲":"▼"} ${event.level}`
+          const label = shape ? "◇ 观察" : priced ? "B" : event.level==="风险" ? "⚠ 风险" : event.level==="观察" ? "○ 观察" : buy ? "B" : event.level
           return <ReferenceDot key={event.id} yAxisId="price" x={time} y={y} r={event.id===focus?.id ? 5 : 3}
             fill={shape || priced?"white":color} stroke={color} label={markers.labels.has(event.id)?{value:label,position:buy?"bottom":"top",fill:color,fontSize:11}:undefined} />
         })}

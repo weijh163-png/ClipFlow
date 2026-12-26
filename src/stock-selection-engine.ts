@@ -17,8 +17,7 @@ export function setupTag(kind:string) {
   }
 }
 export function setupName(kind:string) {
-  const tag=setupTag(kind)
-  return tag ? tag+" "+(kind==="二买"?"企稳回升":kind) : kind
+  return kind==="二买"?"企稳回升":kind
 }
 
 export const isBuy = (r:Row) => r.buy?.state==="日线通过"
